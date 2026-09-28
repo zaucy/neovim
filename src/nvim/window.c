@@ -66,6 +66,7 @@
 #include "nvim/pos_defs.h"
 #include "nvim/quickfix.h"
 #include "nvim/search.h"
+#include "nvim/slice.h"
 #include "nvim/state.h"
 #include "nvim/state_defs.h"
 #include "nvim/statusline.h"
@@ -3052,6 +3053,9 @@ int win_close(win_T *win, bool free_buf, bool force)
   if (bufref.br_buf && bufref_valid(&bufref) && bufref.br_buf->terminal) {
     terminal_check_size(bufref.br_buf->terminal);
   }
+  if (bufref.br_buf && bufref_valid(&bufref) && buf_is_slice(bufref.br_buf)) {
+    slice_update_headers(bufref.br_buf);
+  }
 
   if (close_curwin) {
     win_enter_ext(wp, WEE_CURWIN_INVALID | WEE_TRIGGER_ENTER_AUTOCMDS
@@ -3292,6 +3296,9 @@ bool win_close_othertab(win_T *win, int free_buf, tabpage_T *tp, bool force)
 
   if (bufref.br_buf && bufref_valid(&bufref) && bufref.br_buf->terminal) {
     terminal_check_size(bufref.br_buf->terminal);
+  }
+  if (bufref.br_buf && bufref_valid(&bufref) && buf_is_slice(bufref.br_buf)) {
+    slice_update_headers(bufref.br_buf);
   }
   if (free_tp_idx > 0) {
     free_tabpage(tp);
@@ -7085,6 +7092,9 @@ void win_set_inner_size(win_T *wp, bool valid_cursor)
       }
     }
     redraw_later(wp, UPD_NOT_VALID);
+    if (!is_ctx_win(wp) && wp->w_buffer != NULL && buf_is_slice(wp->w_buffer)) {
+      slice_update_headers_win(wp->w_buffer, wp);
+    }
   }
 
   if (wp->w_buffer->terminal) {

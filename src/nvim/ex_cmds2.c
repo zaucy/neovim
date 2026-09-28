@@ -46,6 +46,7 @@
 #include "nvim/pos_defs.h"
 #include "nvim/quickfix.h"
 #include "nvim/runtime.h"
+#include "nvim/slice.h"
 #include "nvim/types_defs.h"
 #include "nvim/ui.h"
 #include "nvim/undo.h"
@@ -154,6 +155,20 @@ bool check_changed(buf_T *buf, int flags)
   bool forceit = (flags & CCGD_FORCEIT);
   bufref_T bufref;
   set_bufref(&bufref, buf);
+
+  if (buf_is_slice(buf)) {
+    if (!bufIsChanged(buf)) {
+      return false;
+    }
+    if (!forceit && (flags & CCGD_AW) && (p_aw || p_awa) && p_write) {
+      exarg_T ea;
+      CLEAR_FIELD(ea);
+      if (buf_write(buf, NULL, NULL, 1, buf->b_ml.ml_line_count,
+                    &ea, false, forceit, true, false) == OK) {
+        return false;
+      }
+    }
+  }
 
   if (!forceit
       && bufIsChanged(buf)
@@ -357,6 +372,10 @@ bool check_changed_any(bool hidden, bool unload)
   for (i = 0; i < bufnum; i++) {
     buf = buflist_findnr(bufnrs[i]);
     if (buf == NULL) {
+      continue;
+    }
+    // Slices buffers are virtual views; their underlying file buffers are checked directly.
+    if (buf_is_slice(buf)) {
       continue;
     }
     if ((!hidden || buf->b_nwindows == 0) && bufIsChanged(buf)) {

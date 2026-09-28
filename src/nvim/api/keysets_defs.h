@@ -505,3 +505,28 @@ typedef struct {
   Integer c;
   String f;
 } Dict(_shada_buflist_item);
+
+typedef struct {
+  OptionalKeys is_set__create_mbuf_;
+  String header;
+  String separator;
+} Dict(create_mbuf);
+
+typedef struct {
+  OptionalKeys is_set__set_mbuf_;
+  String header;
+  String separator;
+} Dict(set_mbuf);
+
+typedef struct {
+  OptionalKeys is_set__add_slice_;
+  String header;
+} Dict(add_slice);
+
+typedef struct {
+  OptionalKeys is_set__del_slice_;
+} Dict(del_slice);
+
+typedef struct {
+  OptionalKeys is_set__resize_slice_;
+} Dict(resize_slice);

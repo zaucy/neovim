@@ -89,6 +89,7 @@
 #include "nvim/os/time_defs.h"
 #include "nvim/path.h"
 #include "nvim/pos_defs.h"
+#include "nvim/slice.h"
 #include "nvim/spell.h"
 #include "nvim/statusline.h"
 #include "nvim/strings.h"
@@ -1925,6 +1926,9 @@ static char *ml_get_buf_impl(buf_T *buf, linenr_T lnum, bool will_change)
 {
   static int recursive = 0;
   static char questions[4];
+  if (buf_is_slice(buf)) {
+    return slice_ml_get_buf(buf, lnum, will_change);
+  }
 
   if (buf->b_ml.ml_mfp == NULL) {       // there are no lines
     buf->b_ml.ml_line_textlen = 1;
@@ -2488,6 +2492,10 @@ int ml_append(linenr_T lnum, char *line, colnr_T len, bool newfile)
 /// @return  FAIL for failure, OK otherwise
 int ml_append_flags(linenr_T lnum, char *line, colnr_T len, int flags)
 {
+  if (buf_is_slice(curbuf)) {
+    return slice_ml_append_buf(curbuf, lnum, line, len, (flags & ML_APPEND_NEW) != 0);
+  }
+
   // When starting up, we might still need to create the memfile
   if (curbuf->b_ml.ml_mfp == NULL && open_buffer(false, NULL, 0) == FAIL) {
     return FAIL;
@@ -2506,6 +2514,10 @@ int ml_append_flags(linenr_T lnum, char *line, colnr_T len, int flags)
 int ml_append_buf(buf_T *buf, linenr_T lnum, char *line, colnr_T len, bool newfile)
   FUNC_ATTR_NONNULL_ARG(1)
 {
+  if (buf_is_slice(buf)) {
+    return slice_ml_append_buf(buf, lnum, line, len, newfile);
+  }
+
   if (buf->b_ml.ml_mfp == NULL) {
     return FAIL;
   }
@@ -2580,6 +2592,10 @@ int ml_replace_buf_len(buf_T *buf, linenr_T lnum, char *line_arg, size_t len_arg
     return FAIL;
   }
 
+  if (buf_is_slice(buf)) {
+    return slice_ml_replace_buf_len(buf, lnum, line_arg, len_arg, copy, noalloc);
+  }
+
   // When starting up, we might still need to create the memfile
   if (buf->b_ml.ml_mfp == NULL && open_buffer(false, NULL, 0) == FAIL) {
     return FAIL;
@@ -2638,9 +2654,13 @@ int ml_delete_buf(buf_T *buf, linenr_T lnum, bool message)
 ///               ML_DEL_UNDO this is called from undo.
 ///
 /// @return  FAIL for failure, OK otherwise
-static int ml_delete_int(buf_T *buf, linenr_T lnum, int flags)
+int ml_delete_int(buf_T *buf, linenr_T lnum, int flags)
   FUNC_ATTR_NONNULL_ALL
 {
+  if (buf_is_slice(buf)) {
+    return slice_ml_delete_int(buf, lnum, flags);
+  }
+
   if (lowest_marked && lowest_marked > lnum) {
     lowest_marked--;
   }
@@ -2890,11 +2910,11 @@ size_t ml_flush_deleted_bytes(buf_T *buf, size_t *codepoints, size_t *codeunits)
 }
 
 /// flush ml_line if necessary
-static void ml_flush_line(buf_T *buf, bool noalloc)
+void ml_flush_line(buf_T *buf, bool noalloc)
 {
   static bool entered = false;
 
-  if (buf->b_ml.ml_line_lnum == 0 || buf->b_ml.ml_mfp == NULL) {
+  if (buf_is_slice(buf) || buf->b_ml.ml_line_lnum == 0 || buf->b_ml.ml_mfp == NULL) {
     return;             // nothing to do
   }
   if (buf->b_ml.ml_flags & ML_LINE_DIRTY) {

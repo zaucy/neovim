@@ -44,6 +44,7 @@
 #include "nvim/regexp.h"
 #include "nvim/regexp_defs.h"
 #include "nvim/runtime.h"
+#include "nvim/slice.h"
 #include "nvim/strings.h"
 #include "nvim/syntax.h"
 #include "nvim/types_defs.h"
@@ -321,14 +322,24 @@ void syntax_start(win_T *wp, linenr_T lnum)
 
   current_sub_char = NUL;
 
+  buf_T *target_buf = wp->w_buffer;
+  if (buf_is_slice(wp->w_buffer)) {
+    FOR_ALL_BUFFERS(b) {
+      if (&b->b_s == wp->w_s) {
+        target_buf = b;
+        break;
+      }
+    }
+  }
+
   // After switching buffers, invalidate current_state.
   // Also do this when a change was made, the current state may be invalid
   // then.
   if (syn_block != wp->w_s
-      || syn_buf != wp->w_buffer
+      || syn_buf != target_buf
       || changedtick != buf_get_changedtick(syn_buf)) {
     invalidate_current_state();
-    syn_buf = wp->w_buffer;
+    syn_buf = target_buf;
     syn_block = wp->w_s;
   }
   changedtick = buf_get_changedtick(syn_buf);

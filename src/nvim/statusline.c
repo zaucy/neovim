@@ -45,6 +45,7 @@
 #include "nvim/pos_defs.h"
 #include "nvim/sign.h"
 #include "nvim/sign_defs.h"
+#include "nvim/slice.h"
 #include "nvim/state_defs.h"
 #include "nvim/statusline.h"
 #include "nvim/strings.h"
@@ -759,7 +760,11 @@ int build_statuscol_str(win_T *wp, linenr_T lnum, int relnum, int virtnum, CharB
                         statuscol_T *stcp)
 {
   if (relnum >= 0) {
-    set_vim_var_nr(VV_LNUM, lnum);
+    linenr_T v_lnum = lnum;
+    if (buf_is_slice(wp->w_buffer)) {
+      v_lnum = slice_get_source_lnum(wp->w_buffer, lnum);
+    }
+    set_vim_var_nr(VV_LNUM, v_lnum);
     set_vim_var_nr(VV_RELNUM, relnum);
   }
   set_vim_var_nr(VV_VIRTNUM, virtnum);

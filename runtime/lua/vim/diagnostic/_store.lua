@@ -201,6 +201,38 @@ function M.get_diagnostics(bufnr, opts, clamp)
     end
   end
 
+  local resolved = bufnr and vim._resolve_bufnr(bufnr)
+  if resolved and vim.api.nvim_buf_is_valid(resolved) and vim.bo[resolved].buftype == 'mbuf' then
+    local groups = vim.api.nvim_buf_get_mbuf(resolved)
+    for _, group in ipairs(groups) do
+      local src_buf = group.buf
+      if vim.api.nvim_buf_is_valid(src_buf) then
+        local src_diags = M.get_diagnostics(src_buf, {
+          namespace = opts.namespace,
+          severity = opts.severity,
+          enabled = opts.enabled,
+        }, clamp)
+        for _, s in ipairs(group.slices) do
+          for _, d in ipairs(src_diags) do
+            local d_lnum = d.lnum + 1
+            if d_lnum >= s.src_start and d_lnum <= s.src_end then
+              local mapped_lnum = s.slice_start - 1 + (d.lnum - (s.src_start - 1))
+              local mapped_end_lnum = d.end_lnum and (s.slice_start - 1 + (d.end_lnum - (s.src_start - 1))) or mapped_lnum
+              if not opts.lnum or (opts.lnum >= mapped_lnum and opts.lnum <= mapped_end_lnum) then
+                local md = vim.deepcopy(d, true)
+                md.bufnr = resolved
+                md.lnum = mapped_lnum
+                md.end_lnum = mapped_end_lnum
+                table.insert(diagnostics, md)
+              end
+            end
+          end
+        end
+      end
+    end
+    return diagnostics
+  end
+
   if not namespace and not bufnr then
     for buf, ns_diags in pairs(diagnostic_cache) do
       for _, diags in pairs(ns_diags) do
@@ -208,7 +240,7 @@ function M.get_diagnostics(bufnr, opts, clamp)
       end
     end
   elseif not namespace then
-    bufnr = vim._resolve_bufnr(bufnr)
+    bufnr = resolved
     for iter_namespace in pairs(diagnostic_cache[bufnr]) do
       add_all_diags(bufnr, diagnostic_cache[bufnr][iter_namespace])
     end
@@ -219,7 +251,7 @@ function M.get_diagnostics(bufnr, opts, clamp)
       end
     end
   else
-    bufnr = vim._resolve_bufnr(bufnr)
+    bufnr = resolved
     for _, iter_namespace in ipairs(namespace) do
       add_all_diags(bufnr, diagnostic_cache[bufnr][iter_namespace] or {})
     end

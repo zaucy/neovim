@@ -89,6 +89,7 @@
 #include "nvim/regexp.h"
 #include "nvim/regexp_defs.h"
 #include "nvim/search.h"
+#include "nvim/slice.h"
 #include "nvim/spell.h"
 #include "nvim/state_defs.h"
 #include "nvim/strings.h"
@@ -448,6 +449,15 @@ void ex_sort(exarg_T *eap)
   // Sorting one line is really quick!
   if (count <= 1) {
     return;
+  }
+
+  if (buf_is_slice(curbuf)) {
+    buf_interval_T *it1 = slice_find_interval(curbuf, eap->line1, NULL);
+    buf_interval_T *it2 = slice_find_interval(curbuf, eap->line2, NULL);
+    if (it1 == NULL || it2 == NULL || it1 != it2) {
+      emsg(_("Cannot sort across slice boundaries"));
+      return;
+    }
   }
 
   if (u_save((linenr_T)(eap->line1 - 1), (linenr_T)(eap->line2 + 1)) == FAIL) {
@@ -900,6 +910,18 @@ int do_move(linenr_T line1, linenr_T line2, linenr_T dest)
     return FAIL;
   }
 
+  if (buf_is_slice(curbuf)) {
+    buf_interval_T *it1 = slice_find_interval(curbuf, line1, NULL);
+    buf_interval_T *it2 = slice_find_interval(curbuf, line2, NULL);
+    buf_interval_T *it_dest = (dest >= 1) ? slice_find_interval(curbuf, dest, NULL) : NULL;
+    if (it1 == NULL || it2 == NULL || it1 != it2
+        || (dest > 0 && it_dest != it1)
+        || (dest == 0 && (it1->slice_start != 1))) {
+      emsg(_("Cannot move across slice boundaries"));
+      return FAIL;
+    }
+  }
+
   // Do nothing if we are not actually moving any lines.  This will prevent
   // the 'modified' flag from being set without cause.
   if (dest == line1 - 1 || dest == line2) {
@@ -1044,6 +1066,18 @@ void ex_copy(linenr_T line1, linenr_T line2, linenr_T n)
     curbuf->b_op_start.lnum = n + 1;
     curbuf->b_op_end.lnum = n + count;
     curbuf->b_op_start.col = curbuf->b_op_end.col = 0;
+  }
+
+  if (buf_is_slice(curbuf)) {
+    buf_interval_T *it1 = slice_find_interval(curbuf, line1, NULL);
+    buf_interval_T *it2 = slice_find_interval(curbuf, line2, NULL);
+    buf_interval_T *it_n = (n >= 1) ? slice_find_interval(curbuf, n, NULL) : NULL;
+    if (it1 == NULL || it2 == NULL || it1 != it2
+        || (n > 0 && it_n != it1)
+        || (n == 0 && (it1->slice_start != 1))) {
+      emsg(_("Cannot copy across slice boundaries"));
+      return;
+    }
   }
 
   // there are three situations:
@@ -1889,6 +1923,12 @@ int do_write(exarg_T *eap)
     }
   }
 
+  if (buf_is_slice(curbuf) && !other) {
+    retval = buf_write(curbuf, NULL, NULL, eap->line1, eap->line2,
+                       eap, eap->append, eap->forceit, true, false);
+    goto theend;
+  }
+
   // Writing to the current file is not allowed in readonly mode
   // and a file name is required.
   // "nofile" and "nowrite" buffers cannot be written implicitly either.
@@ -2424,8 +2464,17 @@ int do_ecmd(int fnum, char *ffname, char *sfname, exarg_T *eap, linenr_T newlnum
     }
   }
 
-  // Re-editing a terminal buffer: skip most buffer re-initialization.
-  if (!other_file && curbuf->terminal) {
+  // Re-editing a terminal or slice buffer: skip file reloading.
+  if (!other_file && (curbuf->terminal || buf_is_slice(curbuf))) {
+    if (buf_is_slice(curbuf)) {
+      if (apply_autocmds_exarg(EVENT_BUFREADCMD, NULL, curbuf->b_fname,
+                               false, curbuf, eap)) {
+        retval = OK;
+        goto theend;
+      }
+      slice_update_headers(curbuf);
+      redraw_buf_later(curbuf, UPD_NOT_VALID);
+    }
     check_arg_idx(curwin);  // Needed when called from do_argfile().
     maketitle();            // Title may show the arg index, e.g. "(2 of 5)".
     retval = OK;

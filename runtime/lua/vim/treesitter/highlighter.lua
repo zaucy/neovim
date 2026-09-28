@@ -592,6 +592,39 @@ function TSHighlighter._on_start()
       -- last line that is at least partially visible.
       local botline = vim.fn.line('w$', win) + 1
       table.insert(buf_ranges[buf], { topline, botline })
+    elseif vim.bo[buf].buftype == 'mbuf' then
+      local ok, groups = pcall(api.nvim_buf_get_mbuf, buf)
+      if ok and groups then
+        local w0 = vim.fn.line('w0', win)
+        local wdollar = vim.fn.line('w$', win)
+        for _, g in ipairs(groups) do
+          if vim.api.nvim_buf_is_valid(g.buf) and vim.api.nvim_buf_is_loaded(g.buf) then
+            if not TSHighlighter.active[g.buf] then
+              pcall(vim.treesitter.start, g.buf)
+            end
+            local hl = TSHighlighter.active[g.buf]
+            if hl and #hl.tree:trees() == 0 then
+              pcall(function() hl.tree:parse() end)
+            end
+          end
+          if TSHighlighter.active[g.buf] then
+            if not buf_ranges[g.buf] then
+              buf_ranges[g.buf] = {}
+            end
+            for _, sl in ipairs(g.slices or {}) do
+              local m_start = sl[3] or sl[1]
+              local m_end = sl[4] or sl[2]
+              if not (m_end < w0 or m_start > wdollar) then
+                local vis_start = math.max(m_start, w0)
+                local vis_end = math.min(m_end, wdollar)
+                local src_start = sl[1] + (vis_start - m_start)
+                local src_end = sl[1] + (vis_end - m_start)
+                table.insert(buf_ranges[g.buf], { src_start - 1, src_end })
+              end
+            end
+          end
+        end
+      end
     end
   end
   for buf, ranges in pairs(buf_ranges) do
@@ -600,14 +633,18 @@ function TSHighlighter._on_start()
       table.sort(ranges, function(a, b)
         return a[1] < b[1]
       end)
-      highlighter.parsing = highlighter.parsing
-        or nil
-          == highlighter.tree:parse(ranges, function(_, trees)
-            if trees and highlighter.parsing then
-              highlighter.parsing = false
-              api.nvim__redraw({ buf = buf, valid = false, flush = false })
-            end
-          end)
+      if not highlighter.tree:trees()[1] then
+        highlighter.tree:parse(ranges)
+      else
+        highlighter.parsing = highlighter.parsing
+          or nil
+            == highlighter.tree:parse(ranges, function(_, trees)
+              if trees and highlighter.parsing then
+                highlighter.parsing = false
+                api.nvim__redraw({ buf = buf, valid = false, flush = true })
+              end
+            end)
+      end
     end
   end
 end

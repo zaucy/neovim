@@ -31,6 +31,7 @@
 #include "nvim/move.h"
 #include "nvim/pos_defs.h"
 #include "nvim/sign.h"
+#include "nvim/slice.h"
 
 #include "api/extmark.c.generated.h"
 
@@ -812,12 +813,30 @@ Integer nvim_buf_set_extmark(Buffer buf, Integer ns_id, Integer line, Integer co
     col2 = 0;
   }
 
-  if (opts->ephemeral && decor_state.win && decor_state.win->w_buffer == b) {
+  if (opts->ephemeral && decor_state.win
+      && (decor_state.win->w_buffer == b
+          || (buf_is_slice(decor_state.win->w_buffer)
+              && slice_has_source(decor_state.win->w_buffer, b)))) {
     int r = (int)line;
     int c = (int)col;
     if (line2 == -1) {
       line2 = r;
       col2 = c;
+    }
+
+    if (decor_state.win->w_buffer != b) {
+      int mbuf_r = slice_src_row_to_mbuf_row(decor_state.win->w_buffer, b, r);
+      if (mbuf_r < 0) {
+        return id;
+      }
+      int mbuf_line2 = (line2 == r)
+                       ? mbuf_r
+                       : slice_src_row_to_mbuf_row(decor_state.win->w_buffer, b, line2);
+      if (mbuf_line2 < 0) {
+        mbuf_line2 = mbuf_r;
+      }
+      r = mbuf_r;
+      line2 = mbuf_line2;
     }
 
     DecorPriority subpriority = 0;

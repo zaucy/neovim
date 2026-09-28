@@ -377,11 +377,46 @@ typedef struct {
 // A buffer is unallocated if there is no memfile for it.
 // A buffer is new if the associated file has never been loaded yet.
 
+typedef struct {
+  linenr_T src_start;    ///< 1-indexed start line in src_buf
+  linenr_T src_end;      ///< 1-indexed end line in src_buf (inclusive)
+  linenr_T slice_start;  ///< 1-indexed start line in slice buffer
+  linenr_T slice_end;    ///< 1-indexed end line in slice buffer (inclusive)
+} buf_interval_T;
+
+typedef kvec_t(buf_interval_T) buf_intervals_vec_t;
+
+typedef struct {
+  buf_T *src_buf;                    ///< Backing source buffer
+  bufref_T src_bufref;               ///< Safe backing source buffer reference
+  char *header;                      ///< Custom group header format string (or NULL to use 'mbufheader')
+  buf_intervals_vec_t intervals;     ///< Sorted, non-overlapping compact intervals
+  linenr_T group_slice_start;        ///< 1-indexed first line of group in slice buffer
+  linenr_T group_slice_end;          ///< 1-indexed last line of group in slice buffer
+} buf_group_T;
+
+typedef kvec_t(buf_group_T) buf_groups_vec_t;
+
+typedef struct {
+  handle_T win_handle;  ///< Window handle
+  int ns_id;            ///< Scoped namespace ID
+  int width;            ///< Window width used when generating extmarks
+} buf_win_ns_T;
+
+typedef kvec_t(buf_win_ns_T) buf_win_ns_vec_t;
+
+typedef struct {
+  buf_groups_vec_t groups;           ///< Ordered buffer groups
+  int header_ns_id;                  ///< Namespace ID for virtual line headers
+  buf_win_ns_vec_t win_namespaces;   ///< Window-specific namespaces for multi-window display
+} buf_slices_T;
+
 struct file_buffer {
   handle_T handle;              // unique id for the buffer (buffer number)
 #define b_fnum handle
 
   memline_T b_ml;               // associated memline (also contains line count
+  buf_slices_T *b_slices;  ///< Slice info if this buffer is a slice buffer, or NULL
 
   buf_T *b_next;          // links in list of buffers
   buf_T *b_prev;
@@ -645,6 +680,8 @@ struct file_buffer {
   OptInt b_p_ul;                ///< 'undolevels' local value
   int b_p_udf;                  ///< 'undofile'
   char *b_p_lw;                 ///< 'lispwords' local value
+  char *b_p_mbh;                ///< 'mbufheader' local value
+  char *b_p_mbs;                ///< 'mbufseparator' local value
 
   // end of buffer options
 

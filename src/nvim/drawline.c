@@ -47,6 +47,7 @@
 #include "nvim/pos_defs.h"
 #include "nvim/quickfix.h"
 #include "nvim/sign_defs.h"
+#include "nvim/slice.h"
 #include "nvim/spell.h"
 #include "nvim/state.h"
 #include "nvim/state_defs.h"
@@ -598,15 +599,20 @@ static inline void get_line_number_str(win_T *wp, linenr_T lnum, char *buf, size
   linenr_T num;
   char *fmt = "%*" PRIdLINENR " ";
 
+  linenr_T src_lnum = lnum;
+  if (buf_is_slice(wp->w_buffer)) {
+    src_lnum = slice_get_source_lnum(wp->w_buffer, lnum);
+  }
+
   if (wp->w_p_nu && !wp->w_p_rnu) {
     // 'number' + 'norelativenumber'
-    num = lnum;
+    num = src_lnum;
   } else {
     // 'relativenumber', don't use negative numbers
     num = abs(get_cursor_rel_lnum(wp, lnum));
     if (num == 0 && wp->w_p_nu && wp->w_p_rnu) {
       // 'number' + 'relativenumber'
-      num = lnum;
+      num = src_lnum;
       fmt = "%-*" PRIdLINENR " ";
     }
   }
@@ -1225,6 +1231,17 @@ int win_line(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows, b
   };
 
   buf_T *buf = wp->w_buffer;
+  synstate_T *save_w_s = wp->w_s;
+  linenr_T syn_lnum = lnum;
+  if (buf_is_slice(buf)) {
+    buf_T *sb = NULL;
+    int sr = -1;
+    if (slice_get_source_row(buf, (int)lnum - 1, &sb, &sr) && sb != NULL) {
+      wp->w_s = &sb->b_s;
+      syn_lnum = (linenr_T)(sr + 1);
+    }
+  }
+
   // Not drawing text when line is concealed or drawing filler lines beyond last line.
   const bool draw_text = !concealed && (lnum != buf->b_ml.ml_line_count + 1);
 
@@ -1240,7 +1257,7 @@ int win_line(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows, b
       // error, stop syntax highlighting.
       int save_did_emsg = did_emsg;
       did_emsg = false;
-      syntax_start(wp, lnum);
+      syntax_start(wp, syn_lnum);
       if (did_emsg) {
         wp->w_s->b_syn_error = true;
       } else {
@@ -1675,7 +1692,7 @@ int win_line(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows, b
 
       // Need to restart syntax highlighting for this line.
       if (has_syntax) {
-        syntax_start(wp, lnum);
+        syntax_start(wp, syn_lnum);
       }
     }
   }
@@ -3329,6 +3346,7 @@ end_check:
   clear_virttext(&fold_vt);
   kv_destroy(virt_lines);
   xfree(foldtext_free);
+  wp->w_s = save_w_s;
   return wlv.row;
 }
 

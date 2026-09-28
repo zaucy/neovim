@@ -46,6 +46,7 @@
 #include "nvim/plines.h"
 #include "nvim/pos_defs.h"
 #include "nvim/search.h"
+#include "nvim/slice.h"
 #include "nvim/spell.h"
 #include "nvim/state.h"
 #include "nvim/state_defs.h"
@@ -161,6 +162,7 @@ void changed_internal(buf_T *buf)
   if (!was_changed) {
     aucmd_defer_modified(buf, true);
   }
+  slice_on_source_changed(buf);
 }
 
 /// Invalidate a window's w_valid flags and w_lines[] entries after changing lines.
@@ -336,8 +338,17 @@ static void changed_common(buf_T *buf, linenr_T lnum, colnr_T col, linenr_T lnum
     check_visual_pos();
   }
 
+  slice_on_source_lines_changed(buf, lnum, lnume, xtra);
+
   FOR_ALL_TAB_WINDOWS(tp, wp) {
-    if (wp->w_buffer == buf) {
+    if (wp->w_buffer == buf
+        || (buf_is_slice(wp->w_buffer) && slice_has_source(wp->w_buffer, buf))
+        || (buf_is_slice(buf) && slice_has_source(buf, wp->w_buffer))) {
+      if (wp->w_buffer != buf) {
+        redraw_later(wp, UPD_NOT_VALID);
+        continue;
+      }
+
       // Mark this window to be redrawn later.
       if (!redraw_not_allowed && wp->w_redr_type < UPD_VALID) {
         wp->w_redr_type = UPD_VALID;
@@ -632,8 +643,10 @@ void unchanged(buf_T *buf, bool ff, bool always_inc_changedtick)
     if (was_changed) {
       aucmd_defer_modified(buf, false);
     }
+    slice_on_source_unchanged(buf);
   } else if (always_inc_changedtick) {
     buf_inc_changedtick(buf);
+    slice_on_source_unchanged(buf);
   }
 }
 

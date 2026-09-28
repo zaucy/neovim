@@ -71,6 +71,7 @@
 #include "nvim/plines.h"
 #include "nvim/register.h"
 #include "nvim/search.h"
+#include "nvim/slice.h"
 #include "nvim/state.h"
 #include "nvim/state_defs.h"
 #include "nvim/strings.h"
@@ -744,6 +745,15 @@ int op_delete(oparg_T *oap)
     return FAIL;
   }
 
+  if (buf_is_slice(curbuf) && oap->line_count > 1) {
+    buf_interval_T *it1 = slice_find_interval(curbuf, oap->start.lnum, NULL);
+    buf_interval_T *it2 = slice_find_interval(curbuf, oap->end.lnum, NULL);
+    if (it1 == NULL || it2 == NULL || it1 != it2) {
+      emsg(_("Cannot operate across slice boundaries"));
+      return FAIL;
+    }
+  }
+
   if (Visual.select && oap->is_VIsual) {
     // Use the register given with CTRL_R, defaults to zero
     oap->regname = Visual.select_reg;
@@ -1111,6 +1121,15 @@ static int op_replace(oparg_T *oap, int c)
   }
 
   mb_adjust_opend(oap);
+
+  if (buf_is_slice(curbuf) && oap->line_count > 1) {
+    buf_interval_T *it1 = slice_find_interval(curbuf, oap->start.lnum, NULL);
+    buf_interval_T *it2 = slice_find_interval(curbuf, oap->end.lnum, NULL);
+    if (it1 == NULL || it2 == NULL || it1 != it2) {
+      emsg(_("Cannot operate across slice boundaries"));
+      return FAIL;
+    }
+  }
 
   if (u_save((linenr_T)(oap->start.lnum - 1),
              (linenr_T)(oap->end.lnum + 1)) == FAIL) {
@@ -1910,6 +1929,17 @@ int do_join(size_t count, bool insert_space, bool save_undo, bool use_formatopti
   bool remove_comments = use_formatoptions && has_format_option(kFoRemoveComs);
   bool prev_was_comment = false;
   assert(count >= 1);
+
+  if (buf_is_slice(curbuf)) {
+    buf_interval_T *it_first = slice_find_interval(curbuf, curwin->w_cursor.lnum, NULL);
+    for (size_t t = 1; t < count; t++) {
+      buf_interval_T *it_curr = slice_find_interval(curbuf, curwin->w_cursor.lnum + (linenr_T)t, NULL);
+      if (it_first != it_curr || it_first == NULL) {
+        emsg(_("Cannot join across slice boundaries"));
+        return FAIL;
+      }
+    }
+  }
 
   if (save_undo && u_save(curwin->w_cursor.lnum - 1,
                           curwin->w_cursor.lnum + (linenr_T)count) == FAIL) {
@@ -3682,6 +3712,23 @@ void do_pending_operator(cmdarg_T *cap, int old_col, bool gui_yank)
       }
     } else {
       oap->end_adjusted = false;
+    }
+
+    if (buf_is_slice(curbuf)
+        && oap->op_type != OP_YANK
+        && oap->op_type != OP_NOP
+        && oap->op_type != OP_COLON
+        && oap->op_type != OP_FOLD
+        && oap->line_count > 1) {
+      buf_interval_T *it1 = slice_find_interval(curbuf, oap->start.lnum, NULL);
+      buf_interval_T *it2 = slice_find_interval(curbuf, oap->end.lnum, NULL);
+      if (it1 == NULL || it2 == NULL || it1 != it2) {
+        emsg(_("Cannot operate across slice boundaries"));
+        clearopbeep(oap);
+        curwin->w_cursor = old_cursor;
+        restore_lbr(lbr_saved);
+        return;
+      }
     }
 
     switch (oap->op_type) {

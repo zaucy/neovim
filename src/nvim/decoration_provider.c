@@ -18,6 +18,7 @@
 #include "nvim/message.h"
 #include "nvim/move.h"
 #include "nvim/pos_defs.h"
+#include "nvim/slice.h"
 
 #include "decoration_provider.c.generated.h"
 
@@ -91,18 +92,28 @@ void decor_providers_invoke_spell(win_T *wp, int start_row, int start_col, int e
 /// @return whether a provider placed any marks in the callback.
 bool decor_providers_invoke_conceal_line(win_T *wp, int row)
 {
-  size_t keys = wp->w_buffer->b_marktree->n_keys;
+  buf_T *target_buf = wp->w_buffer;
+  int c_row = row;
+  if (buf_is_slice(target_buf)) {
+    buf_T *sb = NULL;
+    int sr = -1;
+    if (slice_get_source_row(target_buf, row, &sb, &sr) && sb != NULL) {
+      target_buf = sb;
+      c_row = sr;
+    }
+  }
+  size_t keys = target_buf->b_marktree->n_keys;
   for (size_t i = 0; i < kv_size(decor_providers); i++) {
     DecorProvider *p = &kv_A(decor_providers, i);
     if (p->state != kDecorProviderDisabled && p->conceal_line != LUA_NOREF) {
       MAXSIZE_TEMP_ARRAY(args, 4);
       ADD_C(args, INTEGER_OBJ(wp->handle));
-      ADD_C(args, INTEGER_OBJ(wp->w_buffer->handle));
-      ADD_C(args, INTEGER_OBJ(row));
+      ADD_C(args, INTEGER_OBJ(target_buf->handle));
+      ADD_C(args, INTEGER_OBJ(c_row));
       decor_provider_invoke((int)i, "conceal_line", p->conceal_line, args, true, NULL);
     }
   }
-  return wp->w_buffer->b_marktree->n_keys > keys;
+  return target_buf->b_marktree->n_keys > keys;
 }
 
 /// For each provider invoke the 'start' callback
@@ -153,14 +164,74 @@ void decor_providers_invoke_win(win_T *wp)
     p->win_skip_col = 0;
 
     if (p->state == kDecorProviderActive && p->redraw_win != LUA_NOREF) {
-      MAXSIZE_TEMP_ARRAY(args, 4);
-      ADD_C(args, WINDOW_OBJ(wp->handle));
-      ADD_C(args, BUFFER_OBJ(wp->w_buffer->handle));
-      // TODO(bfredl): we are not using this, but should be first drawn line?
-      ADD_C(args, INTEGER_OBJ(wp->w_topline - 1));
-      ADD_C(args, INTEGER_OBJ(botline - 1));
-      // TODO(bfredl): could skip a call if retval was interpreted like range?
-      if (!decor_provider_invoke((int)i, "win", p->redraw_win, args, true, NULL)) {
+      bool active = false;
+      if (!buf_is_slice(wp->w_buffer)) {
+        MAXSIZE_TEMP_ARRAY(args, 4);
+        ADD_C(args, WINDOW_OBJ(wp->handle));
+        ADD_C(args, BUFFER_OBJ(wp->w_buffer->handle));
+        // TODO(bfredl): we are not using this, but should be first drawn line?
+        ADD_C(args, INTEGER_OBJ(wp->w_topline - 1));
+        ADD_C(args, INTEGER_OBJ(botline - 1));
+        active = decor_provider_invoke((int)i, "win", p->redraw_win, args, true, NULL);
+      } else {
+        MAXSIZE_TEMP_ARRAY(args, 4);
+        ADD_C(args, WINDOW_OBJ(wp->handle));
+        ADD_C(args, BUFFER_OBJ(wp->w_buffer->handle));
+        ADD_C(args, INTEGER_OBJ(wp->w_topline - 1));
+        ADD_C(args, INTEGER_OBJ(botline - 1));
+        if (decor_provider_invoke((int)i, "win", p->redraw_win, args, true, NULL)) {
+          active = true;
+        }
+
+        kvec_t(buf_T *) seen_bufs = KV_INITIAL_VALUE;
+        for (linenr_T l = wp->w_topline; l <= botline; l++) {
+          buf_T *sb = NULL;
+          int sr = -1;
+          if (slice_get_source_row(wp->w_buffer, (int)l - 1, &sb, &sr) && sb != NULL) {
+            bool found = false;
+            for (size_t bi = 0; bi < kv_size(seen_bufs); bi++) {
+              if (kv_A(seen_bufs, bi) == sb) {
+                found = true;
+                break;
+              }
+            }
+            if (!found) {
+              kv_push(seen_bufs, sb);
+            }
+          }
+        }
+
+        for (size_t bi = 0; bi < kv_size(seen_bufs); bi++) {
+          buf_T *sb = kv_A(seen_bufs, bi);
+          int min_sr = INT_MAX;
+          int max_sr = -1;
+          for (linenr_T l = wp->w_topline; l <= botline; l++) {
+            buf_T *cur_sb = NULL;
+            int cur_sr = -1;
+            if (slice_get_source_row(wp->w_buffer, (int)l - 1, &cur_sb, &cur_sr) && cur_sb == sb) {
+              if (cur_sr < min_sr) {
+                min_sr = cur_sr;
+              }
+              if (cur_sr > max_sr) {
+                max_sr = cur_sr;
+              }
+            }
+          }
+          if (min_sr <= max_sr) {
+            MAXSIZE_TEMP_ARRAY(sb_args, 4);
+            ADD_C(sb_args, WINDOW_OBJ(wp->handle));
+            ADD_C(sb_args, BUFFER_OBJ(sb->handle));
+            ADD_C(sb_args, INTEGER_OBJ(min_sr));
+            ADD_C(sb_args, INTEGER_OBJ(max_sr));
+            if (decor_provider_invoke((int)i, "win", p->redraw_win, sb_args, true, NULL)) {
+              active = true;
+            }
+          }
+        }
+        kv_destroy(seen_bufs);
+      }
+
+      if (!active) {
         kv_A(decor_providers, i).state = kDecorProviderWinDisabled;
       }
     }
@@ -180,13 +251,26 @@ void decor_providers_invoke_line(win_T *wp, int row)
   for (size_t i = 0; i < kv_size(decor_providers); i++) {
     DecorProvider *p = &kv_A(decor_providers, i);
     if (p->state == kDecorProviderActive && p->redraw_line != LUA_NOREF) {
+      buf_T *target_buf = wp->w_buffer;
+      int line_row = row;
+      if (buf_is_slice(target_buf)) {
+        buf_T *sb = NULL;
+        int sr = -1;
+        if (slice_get_source_row(target_buf, row, &sb, &sr) && sb != NULL) {
+          target_buf = sb;
+          line_row = sr;
+        }
+      }
+
       MAXSIZE_TEMP_ARRAY(args, 3);
       ADD_C(args, WINDOW_OBJ(wp->handle));
-      ADD_C(args, BUFFER_OBJ(wp->w_buffer->handle));
-      ADD_C(args, INTEGER_OBJ(row));
+      ADD_C(args, BUFFER_OBJ(target_buf->handle));
+      ADD_C(args, INTEGER_OBJ(line_row));
       if (!decor_provider_invoke((int)i, "line", p->redraw_line, args, true, NULL)) {
         // return 'false' or error: skip rest of this window
-        kv_A(decor_providers, i).state = kDecorProviderWinDisabled;
+        if (!buf_is_slice(wp->w_buffer)) {
+          kv_A(decor_providers, i).state = kDecorProviderWinDisabled;
+        }
       }
 
       hl_check_ns();
@@ -205,12 +289,25 @@ void decor_providers_invoke_range(win_T *wp, int start_row, int start_col, int e
         continue;
       }
 
+      buf_T *target_buf = wp->w_buffer;
+      int s_row = start_row;
+      int e_row = end_row;
+      if (buf_is_slice(target_buf)) {
+        buf_T *sb = NULL;
+        int sr = -1;
+        if (slice_get_source_row(target_buf, start_row, &sb, &sr) && sb != NULL) {
+          target_buf = sb;
+          s_row = sr;
+          e_row = sr + (end_row - start_row);
+        }
+      }
+
       MAXSIZE_TEMP_ARRAY(args, 6);
       ADD_C(args, WINDOW_OBJ(wp->handle));
-      ADD_C(args, BUFFER_OBJ(wp->w_buffer->handle));
-      ADD_C(args, INTEGER_OBJ(start_row));
+      ADD_C(args, BUFFER_OBJ(target_buf->handle));
+      ADD_C(args, INTEGER_OBJ(s_row));
       ADD_C(args, INTEGER_OBJ(start_col));
-      ADD_C(args, INTEGER_OBJ(end_row));
+      ADD_C(args, INTEGER_OBJ(e_row));
       ADD_C(args, INTEGER_OBJ(end_col));
       Array res = ARRAY_DICT_INIT;
       bool status = decor_provider_invoke((int)i, "range", p->redraw_range, args, true, &res);
@@ -218,8 +315,10 @@ void decor_providers_invoke_range(win_T *wp, int start_row, int start_col, int e
 
       if (!status) {
         // error: skip rest of this window
-        p->state = kDecorProviderWinDisabled;
-      } else if (res.size >= 1) {
+        if (!buf_is_slice(wp->w_buffer)) {
+          p->state = kDecorProviderWinDisabled;
+        }
+      } else if (res.size >= 1 && !buf_is_slice(wp->w_buffer)) {
         Object first = res.items[0];
         if (first.type == kObjectTypeBoolean) {
           if (first.data.boolean == false) {

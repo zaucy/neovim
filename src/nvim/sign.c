@@ -45,6 +45,7 @@
 #include "nvim/pos_defs.h"
 #include "nvim/sign.h"
 #include "nvim/sign_defs.h"
+#include "nvim/slice.h"
 #include "nvim/strings.h"
 #include "nvim/types_defs.h"
 #include "nvim/vim_defs.h"
@@ -248,7 +249,21 @@ static int buf_delete_signs(buf_T *buf, char *group, int id, linenr_T atlnum)
 
 bool buf_has_signs(const buf_T *buf)
 {
-  return (buf_meta_total(buf, kMTMetaSignHL) + buf_meta_total(buf, kMTMetaSignText));
+  if (buf == NULL) {
+    return false;
+  }
+  if (buf_meta_total(buf, kMTMetaSignHL) + buf_meta_total(buf, kMTMetaSignText)) {
+    return true;
+  }
+  if (buf_is_slice(buf)) {
+    for (size_t i = 0; i < kv_size(buf->b_slices->groups); i++) {
+      buf_T *sb = kv_A(buf->b_slices->groups, i).src_buf;
+      if (sb != NULL && (buf_meta_total(sb, kMTMetaSignHL) + buf_meta_total(sb, kMTMetaSignText))) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /// List placed signs for "rbuf".  If "rbuf" is NULL do it for all buffers.

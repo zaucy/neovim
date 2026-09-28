@@ -129,6 +129,7 @@
 #include "nvim/path.h"
 #include "nvim/pos_defs.h"
 #include "nvim/sha256.h"
+#include "nvim/slice.h"
 #include "nvim/spell.h"
 #include "nvim/state.h"
 #include "nvim/strings.h"
@@ -333,6 +334,9 @@ bool undo_allowed(buf_T *buf)
 /// Get the 'undolevels' value for the current buffer.
 static OptInt get_undolevel(buf_T *buf)
 {
+  if (buf_is_slice(buf)) {
+    return -1;
+  }
   if (buf->b_p_ul == NO_LOCAL_UNDOLEVEL) {
     return p_ul;
   }
@@ -381,6 +385,33 @@ int u_savecommon(buf_T *buf, linenr_T top, linenr_T bot, linenr_T newbot, bool r
 #ifdef U_DEBUG
   u_check(false);
 #endif
+
+  if (buf_is_slice(buf)) {
+    static bool syncing_undo = false;
+    if (!syncing_undo) {
+      syncing_undo = true;
+      linenr_T check_lnum = (top >= 0 && top < buf->b_ml.ml_line_count) ? (top + 1) : top;
+      if (check_lnum < 1) {
+        check_lnum = 1;
+      }
+      buf_group_T *g = NULL;
+      buf_interval_T *it = slice_find_interval(buf, check_lnum, &g);
+      if (it != NULL && g != NULL && g->src_buf != NULL && bufref_valid(&g->src_bufref)) {
+        linenr_T src_top = (top < it->slice_start)
+                           ? (it->src_start - 1)
+                           : (it->src_start + (top - it->slice_start));
+        linenr_T src_bot = (bot > it->slice_end + 1)
+                           ? (it->src_end + 1)
+                           : (it->src_start + (bot - it->slice_start));
+        linenr_T src_newbot = 0;
+        if (newbot != 0) {
+          src_newbot = it->src_start + (newbot - it->slice_start);
+        }
+        u_savecommon(g->src_buf, src_top, src_bot, src_newbot, false);
+      }
+      syncing_undo = false;
+    }
+  }
 
   u_entry_T *uep;
   u_entry_T *prev_uep;
@@ -1826,6 +1857,23 @@ static char *undo_read_string(bufinfo_T *bi, size_t len)
 /// If 'cpoptions' does not contain 'u': Always undo.
 void u_undo(int count)
 {
+  if (buf_is_slice(curbuf)) {
+    buf_group_T *g = NULL;
+    buf_interval_T *it = slice_find_interval(curbuf, curwin->w_cursor.lnum, &g);
+    if (it != NULL && g != NULL && g->src_buf != NULL && bufref_valid(&g->src_bufref)) {
+      buf_T *sbuf = g->src_buf;
+      linenr_T src_lnum = it->src_start + (curwin->w_cursor.lnum - it->slice_start);
+      CtxSwitch cs = { 0 };
+      ctx_switch(&cs, NULL, NULL, sbuf, kCtxNoDisplay | kCtxNoEvents);
+      curwin->w_cursor.lnum = src_lnum;
+      u_undo(count);
+      ctx_restore(&cs);
+      slice_update_headers(curbuf);
+      redraw_buf_later(curbuf, UPD_NOT_VALID);
+      return;
+    }
+  }
+
   // If we get an undo command while executing a macro, we behave like the
   // original vi. If this happens twice in one macro the result will not
   // be compatible.
@@ -1846,6 +1894,23 @@ void u_undo(int count)
 /// If 'cpoptions' does not contain 'u': Always redo.
 void u_redo(int count)
 {
+  if (buf_is_slice(curbuf)) {
+    buf_group_T *g = NULL;
+    buf_interval_T *it = slice_find_interval(curbuf, curwin->w_cursor.lnum, &g);
+    if (it != NULL && g != NULL && g->src_buf != NULL && bufref_valid(&g->src_bufref)) {
+      buf_T *sbuf = g->src_buf;
+      linenr_T src_lnum = it->src_start + (curwin->w_cursor.lnum - it->slice_start);
+      CtxSwitch cs = { 0 };
+      ctx_switch(&cs, NULL, NULL, sbuf, kCtxNoDisplay | kCtxNoEvents);
+      curwin->w_cursor.lnum = src_lnum;
+      u_redo(count);
+      ctx_restore(&cs);
+      slice_update_headers(curbuf);
+      redraw_buf_later(curbuf, UPD_NOT_VALID);
+      return;
+    }
+  }
+
   if (vim_strchr(p_cpo, kCpoUndo) == NULL) {
     undo_undoes = false;
   }
@@ -2322,17 +2387,33 @@ static void u_undoredo(bool undo, bool do_buf_event)
   curbuf->b_op_end.col = 0;
 
   for (u_entry_T *uep = curhead->uh_entry; uep != NULL; uep = nuep) {
+    nuep = uep->ue_next;
     linenr_T top = uep->ue_top;
     linenr_T bot = uep->ue_bot;
     if (bot == 0) {
       bot = curbuf->b_ml.ml_line_count + 1;
     }
-    if (top > curbuf->b_ml.ml_line_count || top >= bot
-        || bot > curbuf->b_ml.ml_line_count + 1) {
-      unblock_autocmds();
-      iemsg(_("E438: u_undo: line numbers wrong"));
-      changed(curbuf);                // don't want UNCHANGED now
-      return;
+    if (buf_is_slice(curbuf)) {
+      if (top >= curbuf->b_ml.ml_line_count) {
+        continue;
+      }
+      if (bot > curbuf->b_ml.ml_line_count + 1) {
+        bot = curbuf->b_ml.ml_line_count + 1;
+      }
+      if (top >= bot) {
+        bot = top + 1 + uep->ue_size;
+        if (bot > curbuf->b_ml.ml_line_count + 1) {
+          bot = curbuf->b_ml.ml_line_count + 1;
+        }
+      }
+    } else {
+      if (top > curbuf->b_ml.ml_line_count || top >= bot
+          || bot > curbuf->b_ml.ml_line_count + 1) {
+        unblock_autocmds();
+        iemsg(_("E438: u_undo: line numbers wrong"));
+        changed(curbuf);                // don't want UNCHANGED now
+        return;
+      }
     }
 
     linenr_T oldsize = bot - top - 1;        // number of lines before undo
@@ -2703,6 +2784,22 @@ void undo_fmt_time(char *buf, size_t buflen, time_t tt)
 /// @param force  if true, also sync when no_u_sync is set.
 void u_sync(bool force)
 {
+  if (buf_is_slice(curbuf)) {
+    for (size_t i = 0; i < kv_size(curbuf->b_slices->groups); i++) {
+      buf_group_T *g = &kv_A(curbuf->b_slices->groups, i);
+      if (g->src_buf != NULL && bufref_valid(&g->src_bufref) && !g->src_buf->b_u_synced) {
+        if (get_undolevel(g->src_buf) < 0) {
+          g->src_buf->b_u_synced = true;
+        } else {
+          u_getbot(g->src_buf);
+          g->src_buf->b_u_curhead = NULL;
+        }
+      }
+    }
+    curbuf->b_u_synced = true;
+    return;
+  }
+
   // Skip it when already synced or syncing is disabled.
   if (curbuf->b_u_synced || (!force && no_u_sync > 0)) {
     return;
@@ -2906,14 +3003,23 @@ static void u_getbot(buf_T *buf)
     // the new ue_bot is computed from the number of lines that has been
     // inserted (0 - deleted) since calling u_save. This is equal to the
     // old line count subtracted from the current line count.
-    linenr_T extra = buf->b_ml.ml_line_count - uep->ue_lcount;
-    uep->ue_bot = uep->ue_top + uep->ue_size + 1 + extra;
-    if (uep->ue_bot < 1 || uep->ue_bot > buf->b_ml.ml_line_count) {
-      iemsg(_(e_undo_line_missing));
-      uep->ue_bot = uep->ue_top + 1;        // assume all lines deleted, will
-                                            // get all the old lines back
-                                            // without deleting the current
-                                            // ones
+    if (buf_is_slice(buf)) {
+      // In a slice buffer, ml_line_count may have changed due to external slice
+      // reindexing (e.g. search updates), not by local line insertion/deletion.
+      uep->ue_bot = uep->ue_top + uep->ue_size + 1;
+      if (uep->ue_bot > buf->b_ml.ml_line_count + 1) {
+        uep->ue_bot = buf->b_ml.ml_line_count + 1;
+      }
+    } else {
+      linenr_T extra = buf->b_ml.ml_line_count - uep->ue_lcount;
+      uep->ue_bot = uep->ue_top + uep->ue_size + 1 + extra;
+      if (uep->ue_bot < 1 || uep->ue_bot > buf->b_ml.ml_line_count) {
+        iemsg(_(e_undo_line_missing));
+        uep->ue_bot = uep->ue_top + 1;        // assume all lines deleted, will
+                                              // get all the old lines back
+                                              // without deleting the current
+                                              // ones
+      }
     }
 
     buf->b_u_newhead->uh_getbot_entry = NULL;
@@ -3220,6 +3326,19 @@ static char *u_save_line_buf(buf_T *buf, linenr_T lnum)
 bool bufIsChanged(buf_T *buf)
   FUNC_ATTR_NONNULL_ALL FUNC_ATTR_WARN_UNUSED_RESULT
 {
+  if (buf_is_slice(buf)) {
+    if (buf->b_slices != NULL) {
+      for (size_t i = 0; i < kv_size(buf->b_slices->groups); i++) {
+        buf_T *sbuf = kv_A(buf->b_slices->groups, i).src_buf;
+        if (sbuf != NULL && sbuf != buf && !bt_dontwrite(sbuf)
+            && sbuf->b_ffname != NULL && bufIsChanged(sbuf)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   // In a "prompt" buffer we respect 'modified' if the user or a plugin explicitly set it.
   return bt_prompt(buf)
          ? buf->b_modified_was_set
@@ -3346,6 +3465,9 @@ void u_update_named_mark(buf_T *buf, int idx)
 // NULL will be returned if e.g undolevels = -1 (undo disabled)
 u_header_T *u_force_get_undo_header(buf_T *buf)
 {
+  if (buf_is_slice(buf) || get_undolevel(buf) < 0) {
+    return NULL;
+  }
   u_header_T *uhp = NULL;
   if (buf->b_u_curhead != NULL) {
     uhp = buf->b_u_curhead;

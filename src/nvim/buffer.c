@@ -103,6 +103,7 @@
 #include "nvim/regexp_defs.h"
 #include "nvim/runtime.h"
 #include "nvim/runtime_defs.h"
+#include "nvim/slice.h"
 #include "nvim/spell.h"
 #include "nvim/state_defs.h"
 #include "nvim/statusline.h"
@@ -961,6 +962,21 @@ static void free_buffer(buf_T *buf)
   xfree(buf->additional_data);
   xfree(buf->b_prompt_text);
   kv_destroy(buf->b_wininfo);
+  slice_clear(buf);
+  FOR_ALL_BUFFERS(bp) {
+    if (buf_is_slice(bp)) {
+      bool need_redraw = false;
+      for (size_t i = 0; i < kv_size(bp->b_slices->groups); i++) {
+        if (kv_A(bp->b_slices->groups, i).src_buf == buf) {
+          kv_A(bp->b_slices->groups, i).src_buf = NULL;
+          need_redraw = true;
+        }
+      }
+      if (need_redraw) {
+        redraw_buf_later(bp, UPD_NOT_VALID);
+      }
+    }
+  }
   callback_free(&buf->b_prompt_callback);
   callback_free(&buf->b_prompt_interrupt);
   clear_fmark(&buf->b_last_cursor, 0);
@@ -1030,6 +1046,7 @@ static void free_buffer_stuff(buf_T *buf, int free_flags)
   XFREE_CLEAR(buf->b_localdir);
   XFREE_CLEAR(buf->b_prevdir);
 
+  slice_clear(buf);
   buf_free_callbacks(buf);
 }
 
@@ -1777,6 +1794,9 @@ void set_curbuf(buf_T *buf, int action, bool update_jumplist)
   if (bufref_valid(&prevbufref) && prevbuf->terminal != NULL) {
     terminal_check_size(prevbuf->terminal);
   }
+  if (prevbuf != curbuf && bufref_valid(&prevbufref) && buf_is_slice(prevbuf)) {
+    slice_update_headers(prevbuf);
+  }
 
   // Maybe cd to buffer-local directory
   update_cwd(kCdCauseBuffer);
@@ -1884,6 +1904,10 @@ static void enter_buffer(buf_T *buf)
 
   if (curbuf->terminal != NULL) {
     terminal_check_size(curbuf->terminal);
+  }
+
+  if (!is_ctx_win(curwin) && buf_is_slice(curbuf)) {
+    slice_update_headers_win(curbuf, curwin);
   }
 
   redraw_later(curwin, UPD_NOT_VALID);
@@ -2122,6 +2146,7 @@ buf_T *buflist_new(char *ffname_arg, char *sfname_arg, linenr_T lnum, int flags)
   kv_init(buf->update_channels);
   kv_destroy(buf->update_callbacks);
   kv_init(buf->update_callbacks);
+  buf->b_slices = NULL;
   if (!(flags & BLN_DUMMY)) {
     // Tricky: these autocommands may change the buffer list.  They could also
     // split the window with re-using the one empty buffer. This may result in
@@ -2246,6 +2271,8 @@ void free_buf_options(buf_T *buf, bool free_p_ff)
   clear_string_option(&buf->b_p_lw);
   clear_string_option(&buf->b_p_bkc);
   clear_string_option(&buf->b_p_menc);
+  clear_string_option(&buf->b_p_mbh);
+  clear_string_option(&buf->b_p_mbs);
 }
 
 /// Get alternate file "n".
