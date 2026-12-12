@@ -598,6 +598,10 @@ static inline void get_line_number_str(win_T *wp, linenr_T lnum, char *buf, size
 
   linenr_T src_lnum = lnum;
   if (buf_is_slice(wp->w_buffer)) {
+    if (!slice_show_lnum(wp->w_buffer, lnum)) {
+      snprintf(buf, buf_len, "%*s ", number_width(wp), "");
+      return;
+    }
     src_lnum = slice_get_source_lnum(wp->w_buffer, lnum);
   }
 

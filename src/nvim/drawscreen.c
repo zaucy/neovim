@@ -2660,6 +2660,9 @@ int number_width(win_T *wp)
     if (buf_is_slice(wp->w_buffer)) {
       for (size_t gi = 0; gi < kv_size(wp->w_buffer->b_slices->groups); gi++) {
         buf_group_T *g = &kv_A(wp->w_buffer->b_slices->groups, gi);
+        if (!g->show_lnum) {
+          continue;
+        }
         for (size_t ii = 0; ii < kv_size(g->intervals); ii++) {
           buf_interval_T *it = &kv_A(g->intervals, ii);
           if (it->src_end > lnum) {
@@ -2755,7 +2758,8 @@ void redraw_buf_later(buf_T *buf, int type)
 {
   FOR_ALL_WINDOWS_IN_TAB(wp, curtab) {
     if (wp->w_buffer == buf
-        || (buf_is_slice(wp->w_buffer) && slice_has_source(wp->w_buffer, buf))
+        || (kv_size(buf->b_slice_observers) > 0 && buf_is_slice(wp->w_buffer)
+            && slice_has_source(wp->w_buffer, buf))
         || (buf_is_slice(buf) && slice_has_source(buf, wp->w_buffer))) {
       redraw_later(wp, type);
     }

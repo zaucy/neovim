@@ -324,8 +324,9 @@ void syntax_start(win_T *wp, linenr_T lnum)
 
   buf_T *target_buf = wp->w_buffer;
   if (buf_is_slice(wp->w_buffer)) {
-    FOR_ALL_BUFFERS(b) {
-      if (&b->b_s == wp->w_s) {
+    for (size_t gi = 0; gi < kv_size(wp->w_buffer->b_slices->groups); gi++) {
+      buf_T *b = kv_A(wp->w_buffer->b_slices->groups, gi).src_buf;
+      if (b != NULL && &b->b_s == wp->w_s) {
         target_buf = b;
         break;
       }

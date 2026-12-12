@@ -1032,7 +1032,7 @@ int buf_write(buf_T *buf, char *fname, char *sfname, linenr_T start, linenr_T en
       if (already_done) {
         continue;
       }
-      if (sbuf != NULL && bufref_valid(&cg->src_bufref)
+      if (!cg->is_virtual && sbuf != NULL && sbuf->b_ml.ml_mfp != NULL
           && (sbuf->b_changed || (forceit && sbuf->b_ffname != NULL))) {
         if (sbuf->b_p_bt != NULL && sbuf->b_p_bt[0] != NUL
             && (strcmp(sbuf->b_p_bt, "nofile") == 0 || strcmp(sbuf->b_p_bt, "prompt") == 0)) {
@@ -1063,7 +1063,6 @@ int buf_write(buf_T *buf, char *fname, char *sfname, linenr_T start, linenr_T en
     }
     if (overall_ret == OK && reset_changed) {
       unchanged(buf, false, false);
-      slice_update_headers(buf);
     }
     return overall_ret;
   }

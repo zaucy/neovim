@@ -491,7 +491,9 @@ void ml_open_file(buf_T *buf)
   memfile_T *mfp = buf->b_ml.ml_mfp;
   if (mfp == NULL || mfp->mf_fd >= 0 || !buf->b_p_swf
       || (cmdmod.cmod_flags & CMOD_NOSWAPFILE)
-      || buf->terminal) {
+      || buf->terminal
+      || buf_is_slice(buf)
+      || bt_mbuf(buf)) {
     return;  // nothing to do
   }
 
@@ -582,7 +584,8 @@ void ml_close(buf_T *buf, int del_file)
     return;
   }
   mf_close(buf->b_ml.ml_mfp, del_file);       // close the .swp file
-  if (buf->b_ml.ml_line_lnum != 0
+  if (!buf_is_slice(buf)
+      && buf->b_ml.ml_line_lnum != 0
       && (buf->b_ml.ml_flags & (ML_LINE_DIRTY | ML_ALLOCATED))) {
     xfree(buf->b_ml.ml_line_ptr);
   }
@@ -2814,6 +2817,11 @@ int ml_delete_flags(linenr_T lnum, int flags)
 /// set the DB_MARKED flag for line 'lnum'
 void ml_setmarked(linenr_T lnum)
 {
+  if (buf_is_slice(curbuf)) {
+    slice_ml_setmarked(curbuf, lnum);
+    return;
+  }
+
   // invalid line number
   if (lnum < 1 || lnum > curbuf->b_ml.ml_line_count
       || curbuf->b_ml.ml_mfp == NULL) {
@@ -2838,6 +2846,10 @@ void ml_setmarked(linenr_T lnum)
 /// find the first line with its DB_MARKED flag set
 linenr_T ml_firstmarked(void)
 {
+  if (buf_is_slice(curbuf)) {
+    return slice_ml_firstmarked(curbuf);
+  }
+
   if (curbuf->b_ml.ml_mfp == NULL) {
     return 0;
   }
@@ -2871,6 +2883,11 @@ linenr_T ml_firstmarked(void)
 /// clear all DB_MARKED flags
 void ml_clearmarked(void)
 {
+  if (buf_is_slice(curbuf)) {
+    slice_ml_clearmarked(curbuf);
+    return;
+  }
+
   if (curbuf->b_ml.ml_mfp == NULL) {        // nothing to do
     return;
   }
@@ -4069,6 +4086,10 @@ static void ml_updatechunk(buf_T *buf, linenr_T line, int len, int updtype)
 /// @return  -1 if information is not available
 int ml_find_line_or_offset(buf_T *buf, linenr_T lnum, int *offp, bool no_ff)
 {
+  if (buf_is_slice(buf)) {
+    return slice_ml_find_line_or_offset(buf, lnum, offp, no_ff);
+  }
+
   bhdr_T *hp;
   int text_end;
   int offset;

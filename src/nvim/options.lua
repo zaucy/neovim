@@ -1018,6 +1018,9 @@ local options = {
         		use by plugins. |prompt-buffer|
           quickfix	List of errors |:cwindow| or locations |:lwindow|
           terminal	|terminal-emulator| buffer
+          mbuf		Multibuffer composing slices from other buffers or
+                        virtual lines (do not set this manually; use
+                        |nvim_create_mbuf()| or |nvim_buf_set_mbuf()|).
 
         This option is used together with 'bufhidden' and 'swapfile' to
         specify special kinds of buffers.   See |special-buffers|.
@@ -5977,42 +5980,6 @@ local options = {
       short_desc = N_('maximum number for the search count feature'),
       type = 'number',
       varname = 'p_msc',
-    },
-    {
-      abbreviation = 'mbh',
-      cb = 'did_set_mbufheader',
-      defaults = '%#Title# %f %m%*',
-      desc = [=[
-        Custom statusline format used for virtual text headers above buffer
-        groups in a multibuffer ('buftype' set to "mbuf").
-        Supports standard statusline items (%f, %m, highlight groups, Lua
-        expressions %{%expr%}).
-      ]=],
-      full_name = 'mbufheader',
-      modelineexpr = true,
-      redraw = { 'current_buffer' },
-      scope = { 'global', 'buf' },
-      short_desc = N_('custom format for multibuffer group headers'),
-      type = 'string',
-      varname = 'p_mbh',
-    },
-    {
-      abbreviation = 'mbs',
-      cb = 'did_set_mbufseparator',
-      defaults = '%#NonText#%{repeat("─", winwidth(0))}%*',
-      desc = [=[
-        Custom statusline format used for virtual line dividers between disjoint
-        slice intervals in a multibuffer ('buftype' set to "mbuf").
-        Supports standard statusline items, highlight groups, and Lua expressions.
-        Set to an empty string to disable slice separators.
-      ]=],
-      full_name = 'mbufseparator',
-      modelineexpr = true,
-      redraw = { 'current_buffer' },
-      scope = { 'global', 'buf' },
-      short_desc = N_('custom format for multibuffer slice separators'),
-      type = 'string',
-      varname = 'p_mbs',
     },
     {
       abbreviation = 'mis',

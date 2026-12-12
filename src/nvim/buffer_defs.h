@@ -378,19 +378,26 @@ typedef struct {
 // A buffer is new if the associated file has never been loaded yet.
 
 typedef struct {
-  linenr_T src_start;    ///< 1-indexed start line in src_buf
+  linenr_T src_start;    ///< 1-indexed start line in src_buf (or display line for virtual)
   linenr_T src_end;      ///< 1-indexed end line in src_buf (inclusive)
   linenr_T slice_start;  ///< 1-indexed start line in slice buffer
   linenr_T slice_end;    ///< 1-indexed end line in slice buffer (inclusive)
+  char **virt_lines;     ///< Allocated lines for virtual slice (NULL if live)
+  size_t *virt_lens;     ///< Byte lengths (excluding NUL) for virtual lines (NULL if live)
+  size_t virt_count;     ///< Number of virtual lines (0 if live)
 } buf_interval_T;
 
 typedef kvec_t(buf_interval_T) buf_intervals_vec_t;
 
 typedef struct {
-  buf_T *src_buf;                    ///< Backing source buffer
-  bufref_T src_bufref;               ///< Safe backing source buffer reference
-  char *header;                      ///< Custom group header format string (or NULL to use 'mbufheader')
-  buf_intervals_vec_t intervals;     ///< Sorted, non-overlapping compact intervals
+  buf_T *src_buf;                    ///< Backing source buffer (NULL for virtual)
+  char *id;                          ///< Optional caller group id (NULL if omitted)
+  char *path;                        ///< Optional virtual path (NULL if omitted)
+  char *filetype;                    ///< Optional virtual filetype (NULL if omitted)
+  bool is_virtual;                   ///< True for read-only virtual-line group
+  bool show_lnum;                    ///< Whether to show source line numbers (default true)
+  linenr_T total_lines;              ///< Virtual backing file line count
+  buf_intervals_vec_t intervals;     ///< Sorted, non-overlapping compact intervals (ordered if virtual)
   linenr_T group_slice_start;        ///< 1-indexed first line of group in slice buffer
   linenr_T group_slice_end;          ///< 1-indexed last line of group in slice buffer
 } buf_group_T;
@@ -398,17 +405,47 @@ typedef struct {
 typedef kvec_t(buf_group_T) buf_groups_vec_t;
 
 typedef struct {
-  handle_T win_handle;  ///< Window handle
-  int ns_id;            ///< Scoped namespace ID
-  int width;            ///< Window width used when generating extmarks
-} buf_win_ns_T;
+  linenr_T slice_start;  ///< 1-indexed start line in slice buffer
+  linenr_T slice_end;    ///< 1-indexed end line in slice buffer (inclusive)
+  linenr_T src_start;    ///< 1-indexed start line in source/virtual coordinates
+  linenr_T src_end;      ///< 1-indexed end line in source/virtual coordinates (inclusive)
+  size_t group_idx;      ///< Index into buf_slices_T.groups
+  size_t interval_idx;   ///< Index into buf_group_T.intervals
+} buf_slice_entry_T;
 
-typedef kvec_t(buf_win_ns_T) buf_win_ns_vec_t;
+typedef kvec_t(buf_slice_entry_T) buf_slice_entries_vec_t;
+
+typedef struct {
+  uint64_t generation;   ///< Generation tag matching buf_slices_T.generation
+  linenr_T slice_start;  ///< Cached entry slice_start
+  linenr_T slice_end;    ///< Cached entry slice_end
+  size_t flat_idx;       ///< Index into buf_slices_T.flat
+} buf_slice_cache_T;
+
+typedef struct {
+  buf_T *src_buf;        ///< Source buffer whose undo entry was recorded
+  int64_t src_u_seq;     ///< Source buffer undo sequence number
+  linenr_T mbuf_lnum;    ///< Cursor line in mbuf at edit time
+  colnr_T mbuf_col;      ///< Cursor col in mbuf at edit time
+} mbuf_undo_entry_T;
+
+typedef struct {
+  kvec_t(mbuf_undo_entry_T) entries;  ///< Chronological undo/redo journal across sources
+  size_t cursor;                      ///< Current position in journal
+} mbuf_undo_journal_T;
 
 typedef struct {
   buf_groups_vec_t groups;           ///< Ordered buffer groups
-  int header_ns_id;                  ///< Namespace ID for virtual line headers
-  buf_win_ns_vec_t win_namespaces;   ///< Window-specific namespaces for multi-window display
+  buf_slice_entries_vec_t flat;      ///< Flat sorted slice table for O(log S) lookup
+  buf_slice_cache_T cache;           ///< 1-entry generation-tagged hot lookup cache
+  kvec_t(linenr_T) marked_lines;     ///< Sorted/deduped marked 1-indexed lines for :g/:v
+  size_t marked_head;                ///< Read cursor into marked_lines
+  uint64_t generation;               ///< Bumped on every topology/range mutation
+  bool syncing_source_edit;          ///< Per-mbuf guard against re-entrant source sync
+  int slice_op_depth;                ///< Per-mbuf nesting depth for active slice_ml_* ops
+  char *mut_scratch;                 ///< Writable scratch for rejected ml_get_buf_mut() calls
+  size_t mut_scratch_cap;            ///< Allocated capacity of mut_scratch
+  mbuf_undo_journal_T undo_journal;  ///< Undo journal placeholder for Commit 2
 } buf_slices_T;
 
 struct file_buffer {
@@ -416,7 +453,8 @@ struct file_buffer {
 #define b_fnum handle
 
   memline_T b_ml;               // associated memline (also contains line count
-  buf_slices_T *b_slices;  ///< Slice info if this buffer is a slice buffer, or NULL
+  buf_slices_T *b_slices;       ///< Slice info if this buffer is a multibuffer, or NULL
+  kvec_t(buf_T *) b_slice_observers;  ///< Multibuffers currently observing this buffer
 
   buf_T *b_next;          // links in list of buffers
   buf_T *b_prev;
@@ -681,8 +719,6 @@ struct file_buffer {
   OptInt b_p_ul;                ///< 'undolevels' local value
   int b_p_udf;                  ///< 'undofile'
   char *b_p_lw;                 ///< 'lispwords' local value
-  char *b_p_mbh;                ///< 'mbufheader' local value
-  char *b_p_mbs;                ///< 'mbufseparator' local value
 
   // end of buffer options
 

@@ -42,7 +42,14 @@ typedef struct {
 
 typedef struct {
   OptionalKeys is_set__add_slice_;
-  String header;
+  String id;
+  Boolean merge;
+  Boolean clamp;
+  String path;
+  String filetype;
+  Integer total_lines;
+  Boolean show_lnum;
+  Integer replace_group;
 } Dict(add_slice);
 
 typedef struct {
@@ -182,12 +189,19 @@ typedef struct {
 
 typedef struct {
   OptionalKeys is_set__create_mbuf_;
-  String header;
-  String separator;
+  Boolean listed;
+  Array groups;
+  Boolean clamp;
 } Dict(create_mbuf);
 
 typedef struct {
   OptionalKeys is_set__del_slice_;
+  Integer row;
+  Integer start_row;
+  Integer end_row;
+  Buffer buf;
+  Integer group;
+  String id;
 } Dict(del_slice);
 
 typedef struct {
@@ -353,6 +367,13 @@ typedef struct {
 } Dict(keymap_del);
 
 typedef struct {
+  OptionalKeys is_set__map_pos_;
+  Buffer src_buf;
+  Boolean reverse;
+  Boolean all;
+} Dict(map_pos);
+
+typedef struct {
   OptionalKeys is_set__ns_opts_;
   Array wins;
 } Dict(ns_opts);
@@ -387,10 +408,6 @@ typedef struct {
   Window win;
   Buffer buf;
 } Dict(redraw);
-
-typedef struct {
-  OptionalKeys is_set__resize_slice_;
-} Dict(resize_slice);
 
 typedef struct {
   Boolean is_lua;
@@ -456,8 +473,7 @@ typedef struct {
 
 typedef struct {
   OptionalKeys is_set__set_mbuf_;
-  String header;
-  String separator;
+  Boolean clamp;
 } Dict(set_mbuf);
 
 typedef struct {

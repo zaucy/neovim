@@ -121,8 +121,8 @@ void changed(buf_T *buf)
     change_warning(buf, 0);
 
     // Create a swap file if that is wanted.
-    // Don't do this for "nofile" and "nowrite" buffer types.
-    if (buf->b_may_swap && !bt_dontwrite(buf)) {
+    // Don't do this for "nofile", "nowrite", and "mbuf" buffer types.
+    if (buf->b_may_swap && !bt_dontwrite(buf) && !bt_mbuf(buf) && !buf_is_slice(buf)) {
       bool save_need_wait_return = need_wait_return;
 
       need_wait_return = false;
@@ -358,7 +358,8 @@ static void changed_common(buf_T *buf, linenr_T lnum, colnr_T col, linenr_T lnum
 
   FOR_ALL_TAB_WINDOWS(tp, wp) {
     if (wp->w_buffer == buf
-        || (buf_is_slice(wp->w_buffer) && slice_has_source(wp->w_buffer, buf))
+        || (kv_size(buf->b_slice_observers) > 0 && buf_is_slice(wp->w_buffer)
+            && slice_has_source(wp->w_buffer, buf))
         || (buf_is_slice(buf) && slice_has_source(buf, wp->w_buffer))) {
       if (wp->w_buffer != buf) {
         redraw_later(wp, UPD_NOT_VALID);

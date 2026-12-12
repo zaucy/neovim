@@ -118,8 +118,9 @@ void decor_redraw(buf_T *buf, int row1, int row2, int col1, DecorInline decor)
     decor_redraw_sh(buf, row1, row2, decor_sh_from_inline(decor.data.hl));
   }
 
-  FOR_ALL_BUFFERS(sbuf) {
-    if (sbuf != buf && buf_is_slice(sbuf) && slice_has_source(sbuf, buf)) {
+  for (size_t i = 0; i < kv_size(buf->b_slice_observers); i++) {
+    buf_T *sbuf = kv_A(buf->b_slice_observers, i);
+    if (sbuf != NULL && sbuf != buf) {
       redraw_buf_later(sbuf, UPD_NOT_VALID);
     }
   }
@@ -334,7 +335,8 @@ static void decor_free_inner(DecorVirtText *vt, uint32_t first_idx)
 void decor_state_invalidate(buf_T *buf)
 {
   if (decor_state.win && (decor_state.win->w_buffer == buf
-                          || (buf_is_slice(decor_state.win->w_buffer)
+                          || (kv_size(buf->b_slice_observers) > 0
+                              && buf_is_slice(decor_state.win->w_buffer)
                               && slice_has_source(decor_state.win->w_buffer, buf)))) {
     decor_state.itr_valid = false;
   }

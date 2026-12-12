@@ -2,6 +2,7 @@
 // vim source
 
 #include <lauxlib.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -52,6 +53,7 @@
 #include "nvim/undo.h"
 #include "nvim/undo_defs.h"
 #include "nvim/vim_defs.h"
+#include "nvim/window.h"
 
 #include "api/buffer.c.generated.h"
 
@@ -353,19 +355,12 @@ void nvim_buf_set_lines(uint64_t channel_id, Buffer buf, Integer start, Integer 
   });
 
   if (buf_is_slice(b)) {
-    if (end > start) {
-      buf_interval_T *it1 = slice_find_interval(b, (linenr_T)start, NULL);
-      buf_interval_T *it2 = slice_find_interval(b, (linenr_T)(end - 1), NULL);
-      if (it1 == NULL || it2 == NULL || it1 != it2) {
-        api_set_error(err, kErrorTypeValidation, "Cannot operate across slice boundaries");
-        return;
-      }
-    } else {
-      buf_interval_T *it = slice_find_interval(b, (linenr_T)(start == 1 ? 1 : start - 1), NULL);
-      if (it == NULL) {
-        api_set_error(err, kErrorTypeValidation, "Cannot operate across slice boundaries");
-        return;
-      }
+    linenr_T check_lnum1 = (end > start)
+                           ? (linenr_T)start
+                           : (linenr_T)(start == 1 ? 1 : start - 1);
+    linenr_T check_lnum2 = (end > start) ? (linenr_T)(end - 1) : check_lnum1;
+    if (!mbuf_validate_edit_slice(b, check_lnum1, check_lnum2, err)) {
+      return;
     }
   }
 
@@ -545,10 +540,7 @@ void nvim_buf_set_text(uint64_t channel_id, Buffer buf, Integer start_row, Integ
   });
 
   if (buf_is_slice(b)) {
-    buf_interval_T *it1 = slice_find_interval(b, (linenr_T)start_row, NULL);
-    buf_interval_T *it2 = slice_find_interval(b, (linenr_T)end_row, NULL);
-    if (it1 == NULL || it2 == NULL || it1 != it2) {
-      api_set_error(err, kErrorTypeValidation, "Cannot operate across slice boundaries");
+    if (!mbuf_validate_edit_slice(b, (linenr_T)start_row, (linenr_T)end_row, err)) {
       return;
     }
   }
@@ -1512,297 +1504,826 @@ void buf_collect_lines(buf_T *buf, size_t n, linenr_T start, int start_idx, bool
   }
 }
 
-/// Configures an existing buffer as a multibuffer.
-///
-/// @param buffer   Buffer handle, or 0 for current buffer
-/// @param groups   Array of group dictionaries { buf = bufnr, header = "..." (optional), slices = { {s, e}, ... } }
-/// @param opts     Optional parameters (e.g. { header = "..." })
-/// @param[out] err Error details, if any
-/// @return true on success
-Boolean nvim_buf_set_mbuf(Buffer buffer, Array groups, Dict(set_mbuf) *opts, Error *err)
-  FUNC_API_SINCE(16)
+/// Validate that a slice-buffer edit range [lnum1, lnum2] lies inside a single modifiable slice.
+static bool mbuf_validate_edit_slice(buf_T *b, linenr_T lnum1, linenr_T lnum2, Error *err)
 {
-  buf_T *buf = find_buffer_by_handle(buffer, err);
-  if (!buf) {
+  if (kv_size(b->b_slices->flat) == 0) {
+    api_set_error(err, kErrorTypeValidation, "Cannot modify empty multibuffer");
     return false;
   }
-
-  if (!buf_is_slice(buf) && buf->b_ffname != NULL) {
-    api_set_error(err, kErrorTypeValidation, "Cannot turn loaded file buffer into a slice buffer");
+  buf_group_T *g1 = NULL;
+  buf_group_T *g2 = NULL;
+  buf_interval_T *it1 = slice_find_interval(b, lnum1, &g1);
+  buf_interval_T *it2 = slice_find_interval(b, lnum2, &g2);
+  if (it1 == NULL || it2 == NULL || it1 != it2 || g1 == NULL) {
+    api_set_error(err, kErrorTypeValidation, "Cannot operate across slice boundaries");
     return false;
   }
-
-  if (buf->b_ml.ml_mfp == NULL && !buf_ensure_loaded(buf)) {
-    api_set_error(err, kErrorTypeException, "Failed to load buffer");
+  if (g1->is_virtual) {
+    api_set_error(err, kErrorTypeValidation, "Cannot modify read-only virtual slice");
     return false;
   }
+  if (g1->src_buf == NULL || g1->src_buf->b_ml.ml_mfp == NULL) {
+    api_set_error(err, kErrorTypeException, "Source buffer is not loaded");
+    return false;
+  }
+  if (bt_terminal(g1->src_buf) || g1->src_buf->terminal != NULL) {
+    api_set_error(err, kErrorTypeValidation, "Cannot modify terminal slice");
+    return false;
+  }
+  if (!MODIFIABLE(g1->src_buf)) {
+    api_set_error(err, kErrorTypeException, "Buffer is not 'modifiable'");
+    return false;
+  }
+  return true;
+}
 
-  if (groups.size == 0) {
-    bool was_slice = buf_is_slice(buf);
-    slice_clear(buf);
-    if (was_slice) {
-      bufref_T bufref;
-      set_bufref(&bufref, buf);
-      CtxSwitch aco = { 0 };
-      bool switched = false;
-      if (buf != curbuf) {
-        ctx_switch(&aco, NULL, NULL, buf, 0);
-        switched = true;
-      }
-      set_option_value(kOptBuftype, STATIC_CSTR_AS_OBJ(""), OPT_LOCAL, true, NULL);
-      if (switched) {
-        ctx_restore(&aco);
-      }
-      if (!bufref_valid(&bufref)) {
-        return false;
-      }
-    }
-    FOR_ALL_TAB_WINDOWS(tp, wp) {
-      if (wp->w_buffer == buf) {
-        check_cursor_lnum(wp);
-      }
-    }
-    redraw_buf_later(buf, UPD_NOT_VALID);
+/// Validate that `b` is eligible to become a multibuffer.
+static bool mbuf_validate_target_buf(buf_T *b, Error *err)
+{
+  if (buf_is_slice(b)) {
     return true;
   }
+  if (kv_size(b->b_slice_observers) > 0) {
+    api_set_error(err, kErrorTypeValidation,
+                  "Cannot convert an active slice source buffer into a multibuffer");
+    return false;
+  }
+  if (b->b_ffname != NULL) {
+    api_set_error(err, kErrorTypeValidation,
+                  "Cannot convert a file-backed buffer into a multibuffer");
+    return false;
+  }
+  if (bt_terminal(b) || b->terminal != NULL) {
+    api_set_error(err, kErrorTypeValidation,
+                  "Cannot convert a terminal buffer into a multibuffer");
+    return false;
+  }
+  if (bt_quickfix(b)) {
+    api_set_error(err, kErrorTypeValidation,
+                  "Cannot convert a quickfix buffer into a multibuffer");
+    return false;
+  }
+  if (bt_prompt(b)) {
+    api_set_error(err, kErrorTypeValidation,
+                  "Cannot convert a prompt buffer into a multibuffer");
+    return false;
+  }
+  if (bt_help(b)) {
+    api_set_error(err, kErrorTypeValidation,
+                  "Cannot convert a help buffer into a multibuffer");
+    return false;
+  }
+  return true;
+}
 
-  buf_slices_T *new_slices = xmalloc(sizeof(buf_slices_T));
-  kv_init(new_slices->groups);
-  new_slices->header_ns_id = 0;
-  kv_init(new_slices->win_namespaces);
+/// Validate that `sbuf` can serve as a live source buffer for `mbuf`.
+static bool mbuf_validate_source_buf(buf_T *mbuf, buf_T *sbuf, Error *err)
+{
+  if (sbuf == mbuf) {
+    api_set_error(err, kErrorTypeValidation, "Cannot use buffer as its own slice");
+    return false;
+  }
+  if (buf_is_slice(sbuf)) {
+    api_set_error(err, kErrorTypeValidation, "Cannot use a multibuffer as a slice source");
+    return false;
+  }
+  return true;
+}
+
+/// Reset a buffer's private memline and undo tree before converting it into a multibuffer.
+static bool mbuf_reset_memline(buf_T *b, Error *err)
+{
+  u_clearallandblockfree(b);
+  b->b_p_swf = false;
+  b->b_may_swap = false;
+  ml_close(b, true);
+  if (ml_open(b) == FAIL) {
+    api_set_error(err, kErrorTypeException, "Failed to initialize multibuffer memline");
+    return false;
+  }
+  return true;
+}
+
+/// Normalize a 0-indexed, end-exclusive [start_row, end_row) range (-1 = EOF) on `sbuf`
+/// into 1-indexed inclusive [src_start_out, src_end_out], overflow-safe.
+static bool mbuf_normalize_range(buf_T *sbuf, int64_t start_row, int64_t end_row, bool clamp,
+                                 linenr_T *src_start_out, linenr_T *src_end_out, Error *err)
+{
+  int64_t line_count = (int64_t)sbuf->b_ml.ml_line_count;
+  int64_t s = start_row;
+  int64_t e = end_row;
+
+  if (s < 0) {
+    if (s < -(line_count + 1)) {
+      if (!clamp) {
+        api_set_error(err, kErrorTypeValidation, "Slice start_row out of bounds");
+        return false;
+      }
+      s = 0;
+    } else {
+      s = line_count + 1 + s;
+    }
+  }
+  if (e < 0) {
+    if (e < -(line_count + 1)) {
+      if (!clamp) {
+        api_set_error(err, kErrorTypeValidation, "Slice end_row out of bounds");
+        return false;
+      }
+      e = 0;
+    } else {
+      e = line_count + 1 + e;
+    }
+  }
+
+  if (s > line_count || e > line_count) {
+    if (!clamp) {
+      api_set_error(err, kErrorTypeValidation, "Slice line range out of bounds");
+      return false;
+    }
+    if (s > line_count) {
+      s = line_count;
+    }
+    if (e > line_count) {
+      e = line_count;
+    }
+  }
+
+  if (s < 0 || e <= s || s >= line_count || e > MAXLNUM) {
+    api_set_error(err, kErrorTypeValidation, "Slice line range is empty or invalid");
+    return false;
+  }
+
+  *src_start_out = (linenr_T)(s + 1);
+  *src_end_out = (linenr_T)e;
+  return true;
+}
+
+/// Parse an array of strings into an owned virtual-line buf_interval_T.
+static bool mbuf_parse_virtual_lines(Array lines_arr, int64_t start_row, buf_interval_T *it_out,
+                                     Error *err)
+{
+  if (lines_arr.size == 0) {
+    api_set_error(err, kErrorTypeValidation, "Virtual slice 'lines' must be non-empty");
+    return false;
+  }
+  if (start_row < 0 || (int64_t)lines_arr.size > (int64_t)MAXLNUM - start_row) {
+    api_set_error(err, kErrorTypeValidation, "Virtual slice 'start_row' out of bounds");
+    return false;
+  }
+  for (size_t i = 0; i < lines_arr.size; i++) {
+    if (lines_arr.items[i].type != kObjectTypeString) {
+      api_set_error(err, kErrorTypeValidation, "Virtual slice 'lines' entries must be strings");
+      return false;
+    }
+  }
+
+  char **vlines = xmalloc(lines_arr.size * sizeof(char *));
+  size_t *vlens = xmalloc(lines_arr.size * sizeof(size_t));
+  for (size_t i = 0; i < lines_arr.size; i++) {
+    String s = lines_arr.items[i].data.string;
+    char *copy = xmemdupz(s.data, s.size);
+    memchrsub(copy, NUL, NL, s.size);
+    vlines[i] = copy;
+    vlens[i] = s.size;
+  }
+
+  *it_out = (buf_interval_T){
+    .src_start = (linenr_T)(start_row + 1),
+    .src_end = (linenr_T)(start_row + (int64_t)lines_arr.size),
+    .slice_start = 0,
+    .slice_end = 0,
+    .virt_lines = vlines,
+    .virt_lens = vlens,
+    .virt_count = lines_arr.size,
+  };
+  return true;
+}
+
+/// Notify buffer-update listeners after a structural slice change on `b`.
+static void mbuf_notify_structure_change(buf_T *b, linenr_T old_line_count)
+{
+  buf_inc_changedtick(b);
+  if (buf_updates_active(b)) {
+    buf_updates_send_changes(b, 1, b->b_ml.ml_line_count, old_line_count);
+  }
+}
+
+/// Helper to check String equality against a C literal.
+static bool str_eq_cstr(String s, const char *lit)
+{
+  size_t len = strlen(lit);
+  return s.size == len && memcmp(s.data, lit, len) == 0;
+}
+
+/// Creates a new multibuffer (`buftype=mbuf`), optionally populated with groups.
+///
+/// If `opts.groups` is omitted or empty, creates an empty multibuffer that preserves
+/// `buftype=mbuf` and can later receive slices via |nvim_buf_add_slice()| or
+/// |nvim_buf_set_mbuf()|.
+///
+/// @param opts  Optional parameters:
+///              - `listed`: (boolean, default false) sets `'buflisted'`.
+///              - `groups`: (table[], optional) initial group specifications (see
+///                |nvim_buf_set_mbuf()|).
+///              - `clamp`: (boolean, default false) clamp out-of-bounds slice ranges.
+/// @param[out] err Error details, if any
+/// @return New buffer handle, or 0 on error
+Buffer nvim_create_mbuf(Dict(create_mbuf) *opts, Error *err)
+  FUNC_API_SINCE(15)
+  FUNC_API_TEXTLOCK
+{
+  Boolean listed = (opts != NULL && HAS_KEY(opts, create_mbuf, listed)) ? opts->listed : false;
+
+  Buffer buf_handle = nvim_create_buf(listed, true, err);
+  if (ERROR_SET(err) || buf_handle == 0) {
+    return 0;
+  }
+
+  buf_T *b = find_buffer_by_handle(buf_handle, err);
+  if (!b) {
+    return 0;
+  }
+
+  b->b_slices = slice_alloc();
+  b->b_p_swf = false;
+  b->b_may_swap = false;
+  set_option_direct_for(kOptBuftype, STATIC_CSTR_AS_OBJ("mbuf"), OPT_LOCAL, 0,
+                        kOptScopeBuf, b);
+  slice_reindex(b);
+
+  if (opts != NULL && HAS_KEY(opts, create_mbuf, groups) && opts->groups.size > 0) {
+    Dict(set_mbuf) set_opts = KEYDICT_INIT;
+    if (HAS_KEY(opts, create_mbuf, clamp)) {
+      PUT_KEY(set_opts, set_mbuf, clamp, opts->clamp);
+    }
+    nvim_buf_set_mbuf(buf_handle, opts->groups, &set_opts, err);
+    if (ERROR_SET(err)) {
+      Error stub = ERROR_INIT;
+      buf_T *cleanup_b = find_buffer_by_handle(buf_handle, &stub);
+      api_clear_error(&stub);
+      if (cleanup_b != NULL) {
+        do_buffer(DOBUF_WIPE, DOBUF_FIRST, FORWARD, cleanup_b->handle, true);
+      }
+      return 0;
+    }
+  }
+
+  return buf_handle;
+}
+
+/// Configures a buffer as a multibuffer (`buftype=mbuf`) and replaces its groups.
+///
+/// All row ranges are 0-indexed, end-exclusive `[start_row, end_row)`, with `-1`
+/// meaning EOF (see |api-indexing|). Passing an empty `groups` list clears all slices
+/// while preserving `buftype=mbuf`.
+///
+/// Each entry in `groups` is either:
+/// - A live group: `{ buf = bufnr, slices = { { start_row, end_row }, ... }, id? = str,
+///   merge? = bool, show_lnum? = bool }`, where each slice may also be
+///   `{ start_row = int, end_row = int }`.
+/// - A virtual read-only group: `{ lines = { ... }, start_row? = int, path? = str,
+///   filetype? = str, total_lines? = int, show_lnum? = bool, id? = str }` or
+///   `{ slices = { { lines = { ... }, start_row? = int, show_lnum? = bool }, ... },
+///   path? = str, filetype? = str, total_lines? = int, show_lnum? = bool, id? = str }`.
+///
+/// @param buf      Buffer handle, or 0 for current buffer
+/// @param groups   Array of group dictionaries
+/// @param opts     Optional parameters:
+///                 - `clamp`: (boolean, default false) clamp out-of-bounds live ranges.
+/// @param[out] err Error details, if any
+void nvim_buf_set_mbuf(Buffer buf, Array groups, Dict(set_mbuf) *opts, Error *err)
+  FUNC_API_SINCE(15)
+  FUNC_API_TEXTLOCK
+{
+  buf_T *b = find_buffer_by_handle(buf, err);
+  if (!b) {
+    return;
+  }
+
+  if (!mbuf_validate_target_buf(b, err)) {
+    return;
+  }
+
+  bufref_T target_ref;
+  set_bufref(&target_ref, b);
+
+  if (b->b_ml.ml_mfp == NULL) {
+    if (!buf_ensure_loaded(b)) {
+      api_set_error(err, kErrorTypeException, "Failed to load buffer");
+      return;
+    }
+    if (!bufref_valid(&target_ref) || b->b_ml.ml_mfp == NULL
+        || !mbuf_validate_target_buf(b, err)) {
+      if (!ERROR_SET(err)) {
+        api_set_error(err, kErrorTypeException, "Buffer became invalid while loading");
+      }
+      return;
+    }
+  }
+
+  bool clamp = (opts != NULL && HAS_KEY(opts, set_mbuf, clamp)) ? opts->clamp : false;
+
+  buf_groups_vec_t new_groups = KV_INITIAL_VALUE;
+  kvec_t(bufref_T) loaded_src_refs = KV_INITIAL_VALUE;
 
   for (size_t i = 0; i < groups.size; i++) {
     if (groups.items[i].type != kObjectTypeDict) {
       api_set_error(err, kErrorTypeValidation, "Group item must be a dictionary");
       goto error_cleanup;
     }
+
     Dict d = groups.items[i].data.dict;
+    bool has_buf = false;
     Buffer src_buf_handle = -1;
-    char *custom_header = NULL;
-    Array slices_arr = ARRAY_DICT_INIT;
     bool has_slices = false;
+    Array slices_arr = ARRAY_DICT_INIT;
+    bool has_lines = false;
+    Array lines_arr = ARRAY_DICT_INIT;
+    bool has_start_row = false;
+    int64_t virt_start_row = 0;
+    bool has_merge = false;
+    bool merge = false;
+    bool has_show_lnum = false;
+    bool show_lnum = true;
+    bool has_total_lines = false;
+    int64_t total_lines = 0;
+    bool has_id = false;
+    String id_str = STRING_INIT;
+    bool has_path = false;
+    String path_str = STRING_INIT;
+    bool has_filetype = false;
+    String filetype_str = STRING_INIT;
 
     for (size_t j = 0; j < d.size; j++) {
       String key = d.items[j].key;
       Object val = d.items[j].value;
-      if (strcmp(key.data, "buf") == 0 || strcmp(key.data, "buffer") == 0) {
-        if (val.type == kObjectTypeInteger || val.type == kObjectTypeBuffer) {
-          src_buf_handle = (Buffer)val.data.integer;
+      if (str_eq_cstr(key, "buf")) {
+        if (val.type != kObjectTypeInteger && val.type != kObjectTypeBuffer) {
+          api_set_error(err, kErrorTypeValidation, "Group 'buf' must be a buffer handle");
+          goto error_cleanup;
         }
-      } else if (strcmp(key.data, "header") == 0) {
-        if (val.type == kObjectTypeString) {
-          custom_header = xmemdupz(val.data.string.data, val.data.string.size);
+        has_buf = true;
+        src_buf_handle = (Buffer)val.data.integer;
+      } else if (str_eq_cstr(key, "slices")) {
+        if (val.type != kObjectTypeArray) {
+          api_set_error(err, kErrorTypeValidation, "Group 'slices' must be an array");
+          goto error_cleanup;
         }
-      } else if (strcmp(key.data, "slices") == 0) {
-        if (val.type == kObjectTypeArray) {
-          slices_arr = val.data.array;
-          has_slices = true;
+        has_slices = true;
+        slices_arr = val.data.array;
+      } else if (str_eq_cstr(key, "lines")) {
+        if (val.type != kObjectTypeArray) {
+          api_set_error(err, kErrorTypeValidation, "Group 'lines' must be an array");
+          goto error_cleanup;
         }
+        has_lines = true;
+        lines_arr = val.data.array;
+      } else if (str_eq_cstr(key, "start_row")) {
+        if (val.type != kObjectTypeInteger) {
+          api_set_error(err, kErrorTypeValidation, "Group 'start_row' must be an integer");
+          goto error_cleanup;
+        }
+        has_start_row = true;
+        virt_start_row = val.data.integer;
+      } else if (str_eq_cstr(key, "id")) {
+        if (val.type != kObjectTypeString) {
+          api_set_error(err, kErrorTypeValidation, "Group 'id' must be a string");
+          goto error_cleanup;
+        }
+        has_id = true;
+        id_str = val.data.string;
+      } else if (str_eq_cstr(key, "merge")) {
+        if (val.type != kObjectTypeBoolean) {
+          api_set_error(err, kErrorTypeValidation, "Group 'merge' must be a boolean");
+          goto error_cleanup;
+        }
+        has_merge = true;
+        merge = val.data.boolean;
+      } else if (str_eq_cstr(key, "show_lnum")) {
+        if (val.type != kObjectTypeBoolean) {
+          api_set_error(err, kErrorTypeValidation, "Group 'show_lnum' must be a boolean");
+          goto error_cleanup;
+        }
+        has_show_lnum = true;
+        show_lnum = val.data.boolean;
+      } else if (str_eq_cstr(key, "path")) {
+        if (val.type != kObjectTypeString) {
+          api_set_error(err, kErrorTypeValidation, "Group 'path' must be a string");
+          goto error_cleanup;
+        }
+        has_path = true;
+        path_str = val.data.string;
+      } else if (str_eq_cstr(key, "filetype")) {
+        if (val.type != kObjectTypeString) {
+          api_set_error(err, kErrorTypeValidation, "Group 'filetype' must be a string");
+          goto error_cleanup;
+        }
+        has_filetype = true;
+        filetype_str = val.data.string;
+      } else if (str_eq_cstr(key, "total_lines")) {
+        if (val.type != kObjectTypeInteger) {
+          api_set_error(err, kErrorTypeValidation, "Group 'total_lines' must be an integer");
+          goto error_cleanup;
+        }
+        has_total_lines = true;
+        total_lines = val.data.integer;
+      } else {
+        api_set_error(err, kErrorTypeValidation, "Invalid group key: '%.*s'",
+                      (int)key.size, key.data);
+        goto error_cleanup;
       }
     }
 
-    if (src_buf_handle < 0) {
-      xfree(custom_header);
-      api_set_error(err, kErrorTypeValidation, "Group dictionary missing 'buf'");
-      goto error_cleanup;
-    }
+    if (has_buf) {
+      if (has_lines || has_start_row || has_path || has_filetype || has_total_lines) {
+        api_set_error(err, kErrorTypeValidation,
+                      "Virtual-only keys ('lines', 'start_row', 'path', 'filetype', "
+                      "'total_lines') are not allowed on a live buffer group");
+        goto error_cleanup;
+      }
+      if (!has_slices || slices_arr.size == 0) {
+        api_set_error(err, kErrorTypeValidation, "Live group requires non-empty 'slices'");
+        goto error_cleanup;
+      }
 
-    buf_T *sbuf = find_buffer_by_handle(src_buf_handle, err);
-    if (!sbuf) {
-      xfree(custom_header);
-      goto error_cleanup;
-    }
+      buf_T *sbuf = find_buffer_by_handle(src_buf_handle, err);
+      if (!sbuf || !mbuf_validate_source_buf(b, sbuf, err)) {
+        goto error_cleanup;
+      }
 
-    if (sbuf == buf) {
-      xfree(custom_header);
-      api_set_error(err, kErrorTypeValidation, "Cannot use buffer as its own slice");
-      goto error_cleanup;
-    }
+      bufref_T sref;
+      set_bufref(&sref, sbuf);
+      if (sbuf->b_ml.ml_mfp == NULL && !buf_ensure_loaded(sbuf)) {
+        api_set_error(err, kErrorTypeException, "Failed to load source buffer");
+        goto error_cleanup;
+      }
+      if (!bufref_valid(&target_ref) || b->b_ml.ml_mfp == NULL) {
+        api_set_error(err, kErrorTypeException, "Target multibuffer became invalid while loading");
+        goto error_cleanup;
+      }
+      if (!bufref_valid(&sref) || sbuf->b_ml.ml_mfp == NULL || buf_is_slice(sbuf)) {
+        api_set_error(err, kErrorTypeException, "Source buffer became invalid while loading");
+        goto error_cleanup;
+      }
+      kv_push(loaded_src_refs, sref);
 
-    if (buf_is_slice(sbuf)) {
-      xfree(custom_header);
-      api_set_error(err, kErrorTypeValidation, "Cannot use a slice buffer as a slice source");
-      goto error_cleanup;
-    }
+      buf_group_T g = {
+        .src_buf = sbuf,
+        .id = has_id ? xmemdupz(id_str.data, id_str.size) : NULL,
+        .path = NULL,
+        .filetype = NULL,
+        .is_virtual = false,
+        .show_lnum = show_lnum,
+        .total_lines = 0,
+        .intervals = KV_INITIAL_VALUE,
+        .group_slice_start = 0,
+        .group_slice_end = 0,
+      };
 
-    if (sbuf->b_ml.ml_mfp == NULL && !buf_ensure_loaded(sbuf)) {
-      xfree(custom_header);
-      api_set_error(err, kErrorTypeValidation, "Source buffer not loaded");
-      goto error_cleanup;
-    }
-
-    if (!has_slices || slices_arr.size == 0) {
-      xfree(custom_header);
-      api_set_error(err, kErrorTypeValidation, "Group dictionary missing 'slices'");
-      goto error_cleanup;
-    }
-
-    buf_group_T g;
-    g.src_buf = sbuf;
-    set_bufref(&g.src_bufref, sbuf);
-    g.header = custom_header;
-    kv_init(g.intervals);
-    g.group_slice_start = 0;
-    g.group_slice_end = 0;
-
-    for (size_t si = 0; si < slices_arr.size; si++) {
-      Object sitem = slices_arr.items[si];
-      linenr_T start_line = 0;
-      linenr_T end_line = 0;
-      if (sitem.type == kObjectTypeArray && sitem.data.array.size == 2
-          && sitem.data.array.items[0].type == kObjectTypeInteger
-          && sitem.data.array.items[1].type == kObjectTypeInteger) {
-        start_line = (linenr_T)sitem.data.array.items[0].data.integer;
-        end_line = (linenr_T)sitem.data.array.items[1].data.integer;
-      } else if (sitem.type == kObjectTypeDict) {
-        Dict sd = sitem.data.dict;
-        for (size_t k = 0; k < sd.size; k++) {
-          String skey = sd.items[k].key;
-          Object sval = sd.items[k].value;
-          if (strcmp(skey.data, "start") == 0 || strcmp(skey.data, "start_line") == 0) {
-            if (sval.type == kObjectTypeInteger) {
-              start_line = (linenr_T)sval.data.integer;
+      for (size_t si = 0; si < slices_arr.size; si++) {
+        Object sitem = slices_arr.items[si];
+        int64_t raw_start = 0;
+        int64_t raw_end = 0;
+        if (sitem.type == kObjectTypeArray && sitem.data.array.size == 2
+            && sitem.data.array.items[0].type == kObjectTypeInteger
+            && sitem.data.array.items[1].type == kObjectTypeInteger) {
+          raw_start = sitem.data.array.items[0].data.integer;
+          raw_end = sitem.data.array.items[1].data.integer;
+        } else if (sitem.type == kObjectTypeDict) {
+          Dict sd = sitem.data.dict;
+          bool got_s = false;
+          bool got_e = false;
+          for (size_t k = 0; k < sd.size; k++) {
+            String skey = sd.items[k].key;
+            Object sval = sd.items[k].value;
+            if (str_eq_cstr(skey, "start_row")) {
+              if (sval.type != kObjectTypeInteger) {
+                slice_free_group(&g);
+                api_set_error(err, kErrorTypeValidation, "Slice 'start_row' must be an integer");
+                goto error_cleanup;
+              }
+              raw_start = sval.data.integer;
+              got_s = true;
+            } else if (str_eq_cstr(skey, "end_row")) {
+              if (sval.type != kObjectTypeInteger) {
+                slice_free_group(&g);
+                api_set_error(err, kErrorTypeValidation, "Slice 'end_row' must be an integer");
+                goto error_cleanup;
+              }
+              raw_end = sval.data.integer;
+              got_e = true;
+            } else {
+              slice_free_group(&g);
+              api_set_error(err, kErrorTypeValidation, "Invalid slice key: '%.*s'",
+                            (int)skey.size, skey.data);
+              goto error_cleanup;
             }
-          } else if (strcmp(skey.data, "end") == 0 || strcmp(skey.data, "end_line") == 0) {
-            if (sval.type == kObjectTypeInteger) {
-              end_line = (linenr_T)sval.data.integer;
+          }
+          if (!got_s || !got_e) {
+            slice_free_group(&g);
+            api_set_error(err, kErrorTypeValidation,
+                          "Slice dictionary requires 'start_row' and 'end_row'");
+            goto error_cleanup;
+          }
+        } else {
+          slice_free_group(&g);
+          api_set_error(err, kErrorTypeValidation,
+                        "Live slice must be [start_row, end_row] or { start_row, end_row }");
+          goto error_cleanup;
+        }
+
+        linenr_T src_start = 0;
+        linenr_T src_end = 0;
+        if (!mbuf_normalize_range(sbuf, raw_start, raw_end, clamp, &src_start, &src_end, err)) {
+          slice_free_group(&g);
+          goto error_cleanup;
+        }
+        buf_interval_T it = {
+          .src_start = src_start,
+          .src_end = src_end,
+          .slice_start = 0,
+          .slice_end = 0,
+          .virt_lines = NULL,
+          .virt_lens = NULL,
+          .virt_count = 0,
+        };
+        kv_push(g.intervals, it);
+      }
+
+      buf_group_T *existing_g = NULL;
+      if (merge) {
+        for (size_t eg = 0; eg < kv_size(new_groups); eg++) {
+          buf_group_T *cand = &kv_A(new_groups, eg);
+          if (!cand->is_virtual && cand->src_buf == sbuf) {
+            if (!has_id || (cand->id != NULL && strcmp(cand->id, g.id) == 0)) {
+              existing_g = cand;
+              break;
             }
           }
         }
+      }
+
+      if (existing_g != NULL) {
+        for (size_t ii = 0; ii < kv_size(g.intervals); ii++) {
+          kv_push(existing_g->intervals, kv_A(g.intervals, ii));
+        }
+        kv_size(g.intervals) = 0;
+        slice_free_group(&g);
+        slice_normalize_intervals(existing_g);
       } else {
-        kv_destroy(g.intervals);
-        xfree(custom_header);
-        api_set_error(err, kErrorTypeValidation, "Slice must be an array of [start_line, end_line]");
-        goto error_cleanup;
+        slice_normalize_intervals(&g);
+        kv_push(new_groups, g);
       }
-
-      if (start_line < 1 || end_line < start_line || end_line > sbuf->b_ml.ml_line_count) {
-        kv_destroy(g.intervals);
-        xfree(custom_header);
-        api_set_error(err, kErrorTypeValidation, "Slice line range out of bounds");
-        goto error_cleanup;
-      }
-
-      buf_interval_T it = {
-        .src_start = start_line,
-        .src_end = end_line,
-        .slice_start = 0,
-        .slice_end = 0,
-      };
-      kv_push(g.intervals, it);
-    }
-
-    buf_group_T *existing_g = NULL;
-    for (size_t eg = 0; eg < kv_size(new_slices->groups); eg++) {
-      if (kv_A(new_slices->groups, eg).src_buf == sbuf) {
-        existing_g = &kv_A(new_slices->groups, eg);
-        break;
-      }
-    }
-
-    if (existing_g != NULL) {
-      if (custom_header != NULL) {
-        xfree(existing_g->header);
-        existing_g->header = custom_header;
-      }
-      for (size_t ii = 0; ii < kv_size(g.intervals); ii++) {
-        kv_push(existing_g->intervals, kv_A(g.intervals, ii));
-      }
-      kv_destroy(g.intervals);
-      slice_normalize_intervals(existing_g);
     } else {
-      slice_normalize_intervals(&g);
-      kv_push(new_slices->groups, g);
+      // Virtual group
+      if (has_merge) {
+        api_set_error(err, kErrorTypeValidation, "'merge' is not supported on virtual groups");
+        goto error_cleanup;
+      }
+      if (has_lines == has_slices) {
+        api_set_error(err, kErrorTypeValidation,
+                      "Virtual group requires exactly one of 'lines' or 'slices'");
+        goto error_cleanup;
+      }
+      if (has_slices && has_start_row) {
+        api_set_error(err, kErrorTypeValidation,
+                      "Group 'start_row' cannot be combined with 'slices'");
+        goto error_cleanup;
+      }
+      if (has_total_lines && (total_lines < 0 || total_lines > MAXLNUM)) {
+        api_set_error(err, kErrorTypeValidation, "Group 'total_lines' out of bounds");
+        goto error_cleanup;
+      }
+
+      buf_group_T g = {
+        .src_buf = NULL,
+        .id = has_id ? xmemdupz(id_str.data, id_str.size) : NULL,
+        .path = has_path ? xmemdupz(path_str.data, path_str.size) : NULL,
+        .filetype = has_filetype ? xmemdupz(filetype_str.data, filetype_str.size) : NULL,
+        .is_virtual = true,
+        .show_lnum = show_lnum,
+        .total_lines = has_total_lines ? (linenr_T)total_lines : 0,
+        .intervals = KV_INITIAL_VALUE,
+        .group_slice_start = 0,
+        .group_slice_end = 0,
+      };
+
+      linenr_T max_end = 0;
+      if (has_lines) {
+        buf_interval_T it;
+        if (!mbuf_parse_virtual_lines(lines_arr, virt_start_row, &it, err)) {
+          slice_free_group(&g);
+          goto error_cleanup;
+        }
+        max_end = it.src_end;
+        kv_push(g.intervals, it);
+      } else {
+        if (slices_arr.size == 0) {
+          slice_free_group(&g);
+          api_set_error(err, kErrorTypeValidation, "Virtual group requires non-empty 'slices'");
+          goto error_cleanup;
+        }
+        for (size_t si = 0; si < slices_arr.size; si++) {
+          if (slices_arr.items[si].type != kObjectTypeDict) {
+            slice_free_group(&g);
+            api_set_error(err, kErrorTypeValidation,
+                          "Virtual slice item must be a dictionary with 'lines'");
+            goto error_cleanup;
+          }
+          Dict sd = slices_arr.items[si].data.dict;
+          bool got_lines = false;
+          Array slines = ARRAY_DICT_INIT;
+          int64_t sstart = 0;
+          bool slice_has_show_lnum = false;
+          bool slice_show_lnum_val = true;
+
+          for (size_t k = 0; k < sd.size; k++) {
+            String skey = sd.items[k].key;
+            Object sval = sd.items[k].value;
+            if (str_eq_cstr(skey, "lines")) {
+              if (sval.type != kObjectTypeArray) {
+                slice_free_group(&g);
+                api_set_error(err, kErrorTypeValidation, "Virtual slice 'lines' must be an array");
+                goto error_cleanup;
+              }
+              got_lines = true;
+              slines = sval.data.array;
+            } else if (str_eq_cstr(skey, "start_row")) {
+              if (sval.type != kObjectTypeInteger) {
+                slice_free_group(&g);
+                api_set_error(err, kErrorTypeValidation,
+                              "Virtual slice 'start_row' must be an integer");
+                goto error_cleanup;
+              }
+              sstart = sval.data.integer;
+            } else if (str_eq_cstr(skey, "show_lnum")) {
+              if (sval.type != kObjectTypeBoolean) {
+                slice_free_group(&g);
+                api_set_error(err, kErrorTypeValidation,
+                              "Virtual slice 'show_lnum' must be a boolean");
+                goto error_cleanup;
+              }
+              slice_has_show_lnum = true;
+              slice_show_lnum_val = sval.data.boolean;
+            } else {
+              slice_free_group(&g);
+              api_set_error(err, kErrorTypeValidation, "Invalid virtual slice key: '%.*s'",
+                            (int)skey.size, skey.data);
+              goto error_cleanup;
+            }
+          }
+          if (!got_lines) {
+            slice_free_group(&g);
+            api_set_error(err, kErrorTypeValidation, "Virtual slice requires 'lines'");
+            goto error_cleanup;
+          }
+          if (!has_show_lnum && slice_has_show_lnum) {
+            g.show_lnum = slice_show_lnum_val;
+          }
+          buf_interval_T it;
+          if (!mbuf_parse_virtual_lines(slines, sstart, &it, err)) {
+            slice_free_group(&g);
+            goto error_cleanup;
+          }
+          if (it.src_end > max_end) {
+            max_end = it.src_end;
+          }
+          kv_push(g.intervals, it);
+        }
+      }
+      if (!has_total_lines) {
+        g.total_lines = max_end;
+      }
+      kv_push(new_groups, g);
     }
   }
 
-  if (buf_is_slice(buf) && !buf->b_u_synced) {
-    u_sync(buf, true);
+  // Re-validate target buffer and all loaded source buffers after any buf_ensure_loaded() autocmds
+  if (!bufref_valid(&target_ref) || b->b_ml.ml_mfp == NULL
+      || !mbuf_validate_target_buf(b, err)) {
+    if (!ERROR_SET(err)) {
+      api_set_error(err, kErrorTypeException, "Target multibuffer became invalid while loading");
+    }
+    goto error_cleanup;
+  }
+  for (size_t i = 0; i < kv_size(loaded_src_refs); i++) {
+    bufref_T *sref = &kv_A(loaded_src_refs, i);
+    if (!bufref_valid(sref) || sref->br_buf->b_ml.ml_mfp == NULL || buf_is_slice(sref->br_buf)) {
+      api_set_error(err, kErrorTypeException,
+                    "Source buffer became invalid while loading groups");
+      goto error_cleanup;
+    }
+  }
+  kv_destroy(loaded_src_refs);
+
+  linenr_T old_line_count = b->b_ml.ml_line_count;
+  bool was_slice = buf_is_slice(b);
+
+  if (!was_slice) {
+    if (!mbuf_reset_memline(b, err)) {
+      for (size_t i = 0; i < kv_size(new_groups); i++) {
+        slice_free_group(&kv_A(new_groups, i));
+      }
+      kv_destroy(new_groups);
+      return;
+    }
+    b->b_slices = slice_alloc();
+  } else {
+    if (!b->b_u_synced) {
+      u_sync(b, true);
+    }
+    slice_clear_groups(b);
   }
 
-  slice_clear(buf);
-  buf->b_slices = new_slices;
+  kv_destroy(b->b_slices->groups);
+  b->b_slices->groups = new_groups;
+  slice_attach_all_observers(b);
+  slice_reindex(b);
 
-  bufref_T bufref;
-  set_bufref(&bufref, buf);
-  CtxSwitch aco = { 0 };
-  bool switched = false;
-  if (buf != curbuf) {
-    ctx_switch(&aco, NULL, NULL, buf, 0);
-    switched = true;
-  }
-  if (opts != NULL && HAS_KEY(opts, set_mbuf, header)) {
-    set_option_value(kOptMbufheader, STRING_OBJ(opts->header), OPT_LOCAL, true, NULL);
-  }
-  if (opts != NULL && HAS_KEY(opts, set_mbuf, separator)) {
-    set_option_value(kOptMbufseparator, STRING_OBJ(opts->separator), OPT_LOCAL, true, NULL);
-  }
-  set_option_value(kOptBuftype, STATIC_CSTR_AS_OBJ("mbuf"), OPT_LOCAL, true, NULL);
-  if (switched) {
-    ctx_restore(&aco);
-  }
-
-  if (!bufref_valid(&bufref)) {
-    return false;
+  if (!was_slice) {
+    CtxSwitch aco = { 0 };
+    bool switched = false;
+    if (b != curbuf) {
+      ctx_switch(&aco, NULL, NULL, b, 0);
+      switched = true;
+    }
+    set_option_value(kOptBuftype, STATIC_CSTR_AS_OBJ("mbuf"), OPT_LOCAL, true, NULL);
+    if (switched) {
+      ctx_restore(&aco);
+    }
+    if (!bufref_valid(&target_ref)) {
+      return;
+    }
   }
 
-  slice_reindex(buf);
-  buf_inc_changedtick(buf);
-  slice_inherit_filetype(buf);
-  redraw_buf_later(buf, UPD_NOT_VALID);
-  return true;
+  mbuf_notify_structure_change(b, old_line_count);
+  if (bufref_valid(&target_ref)) {
+    redraw_buf_later(b, UPD_NOT_VALID);
+  }
+  return;
 
 error_cleanup:
-  for (size_t i = 0; i < kv_size(new_slices->groups); i++) {
-    buf_group_T *cg = &kv_A(new_slices->groups, i);
-    xfree(cg->header);
-    kv_destroy(cg->intervals);
+  for (size_t i = 0; i < kv_size(new_groups); i++) {
+    slice_free_group(&kv_A(new_groups, i));
   }
-  kv_destroy(new_slices->groups);
-  kv_destroy(new_slices->win_namespaces);
-  xfree(new_slices);
-  return false;
+  kv_destroy(new_groups);
+  kv_destroy(loaded_src_refs);
 }
 
 /// Gets the active group and slice configuration for a multibuffer.
 ///
-/// @param buffer   Buffer handle, or 0 for current buffer
+/// All row coordinates are 0-indexed, end-exclusive `[start, end)`.
+///
+/// @param buf      Buffer handle, or 0 for current buffer
+/// @param opts     Optional parameters (unused)
 /// @param arena    Arena for allocations
 /// @param[out] err Error details, if any
-/// @return Array of group dictionaries with resolved slice ranges
-Array nvim_buf_get_mbuf(Buffer buffer, Arena *arena, Error *err)
-  FUNC_API_SINCE(16)
+/// @return Array of canonical group dictionaries
+Array nvim_buf_get_mbuf(Buffer buf, Dict(empty) *opts FUNC_ATTR_UNUSED, Arena *arena, Error *err)
+  FUNC_API_SINCE(15)
 {
   Array rv = ARRAY_DICT_INIT;
-  buf_T *buf = find_buffer_by_handle(buffer, err);
-  if (!buf) {
+  buf_T *b = find_buffer_by_handle(buf, err);
+  if (!b || !buf_is_slice(b)) {
     return rv;
   }
 
-  if (!buf_is_slice(buf)) {
-    return rv;
-  }
+  size_t ng = kv_size(b->b_slices->groups);
+  rv = arena_array(arena, ng);
+  for (size_t gi = 0; gi < ng; gi++) {
+    buf_group_T g = kv_A(b->b_slices->groups, gi);
+    Dict gd = arena_dict(arena, 10);
+    Buffer bnum = (g.is_virtual || g.src_buf == NULL) ? 0 : g.src_buf->b_fnum;
+    linenr_T total_lines = g.is_virtual
+                           ? g.total_lines
+                           : (g.src_buf != NULL && g.src_buf->b_ml.ml_mfp != NULL
+                              ? g.src_buf->b_ml.ml_line_count : 0);
 
-  rv = arena_array(arena, kv_size(buf->b_slices->groups));
-  for (size_t gi = 0; gi < kv_size(buf->b_slices->groups); gi++) {
-    buf_group_T g = kv_A(buf->b_slices->groups, gi);
-    Dict gd = arena_dict(arena, 5);
-    PUT_C(gd, "buf", INTEGER_OBJ(g.src_buf ? g.src_buf->b_fnum : 0));
-    if (g.header != NULL) {
-      PUT_C(gd, "header", CSTR_AS_OBJ(arena_strdup(arena, g.header)));
+    PUT_C(gd, "buf", INTEGER_OBJ(bnum));
+    if (g.id != NULL) {
+      PUT_C(gd, "id", CSTR_AS_OBJ(arena_strdup(arena, g.id)));
     }
-    PUT_C(gd, "group_slice_start", INTEGER_OBJ(g.group_slice_start));
-    PUT_C(gd, "group_slice_end", INTEGER_OBJ(g.group_slice_end));
+    if (g.path != NULL) {
+      PUT_C(gd, "path", CSTR_AS_OBJ(arena_strdup(arena, g.path)));
+    }
+    if (g.filetype != NULL) {
+      PUT_C(gd, "filetype", CSTR_AS_OBJ(arena_strdup(arena, g.filetype)));
+    }
+    PUT_C(gd, "is_virtual", BOOLEAN_OBJ(g.is_virtual));
+    PUT_C(gd, "show_lnum", BOOLEAN_OBJ(g.show_lnum));
+    PUT_C(gd, "total_lines", INTEGER_OBJ(total_lines));
+    PUT_C(gd, "slice_start", INTEGER_OBJ(g.group_slice_start - 1));
+    PUT_C(gd, "slice_end", INTEGER_OBJ(g.group_slice_end));
 
     Array slices_arr = arena_array(arena, kv_size(g.intervals));
     for (size_t ii = 0; ii < kv_size(g.intervals); ii++) {
       buf_interval_T it = kv_A(g.intervals, ii);
-      Dict sd = arena_dict(arena, 6);
-      PUT_C(sd, "src_start", INTEGER_OBJ(it.src_start));
+      Dict sd = arena_dict(arena, 4);
+      PUT_C(sd, "src_start", INTEGER_OBJ(it.src_start - 1));
       PUT_C(sd, "src_end", INTEGER_OBJ(it.src_end));
-      PUT_C(sd, "start_line", INTEGER_OBJ(it.src_start));
-      PUT_C(sd, "end_line", INTEGER_OBJ(it.src_end));
-      PUT_C(sd, "slice_start", INTEGER_OBJ(it.slice_start));
+      PUT_C(sd, "slice_start", INTEGER_OBJ(it.slice_start - 1));
       PUT_C(sd, "slice_end", INTEGER_OBJ(it.slice_end));
       ADD_C(slices_arr, DICT_OBJ(sd));
     }
@@ -1813,475 +2334,585 @@ Array nvim_buf_get_mbuf(Buffer buffer, Arena *arena, Error *err)
   return rv;
 }
 
-/// Translates a position (row, col) in a slice buffer into the source buffer position.
+/// Adds a live or virtual slice to a multibuffer (`buftype=mbuf`).
 ///
-/// @param buffer   Buffer handle, or 0 for current buffer
-/// @param pos      Array [row, col] (1-indexed row, 0-indexed col)
-/// @param arena    Arena for allocations
-/// @param[out] err Error details, if any
-/// @return Dictionary { buf = bufnr, row = src_row, col = col }
-Dict nvim_buf_get_source_pos(Buffer buffer, Array pos, Arena *arena, Error *err)
-  FUNC_API_SINCE(16)
-{
-  Dict rv = ARRAY_DICT_INIT;
-  buf_T *buf = find_buffer_by_handle(buffer, err);
-  if (!buf) {
-    return rv;
-  }
-
-  if (pos.size < 2 || pos.items[0].type != kObjectTypeInteger || pos.items[1].type != kObjectTypeInteger) {
-    api_set_error(err, kErrorTypeValidation, "pos must be an array of [row, col]");
-    return rv;
-  }
-
-  Integer row = pos.items[0].data.integer;
-  Integer col = pos.items[1].data.integer;
-
-  if (row < 1 || row > buf->b_ml.ml_line_count) {
-    api_set_error(err, kErrorTypeValidation, "Row index out of bounds");
-    return rv;
-  }
-  if (col < 0) {
-    api_set_error(err, kErrorTypeValidation, "Column index out of bounds");
-    return rv;
-  }
-
-  Buffer src_buf = buf->b_fnum;
-  Integer src_row = row;
-
-  if (buf_is_slice(buf)) {
-    buf_group_T *g = NULL;
-    buf_interval_T *it = slice_find_interval(buf, (linenr_T)row, &g);
-    if (it == NULL || g == NULL || g->src_buf == NULL || !bufref_valid(&g->src_bufref)) {
-      api_set_error(err, kErrorTypeValidation, "Position is outside of any active slice");
-      return rv;
-    }
-    src_buf = g->src_buf->b_fnum;
-    src_row = it->src_start + (row - it->slice_start);
-  }
-
-  rv = arena_dict(arena, 3);
-  PUT_C(rv, "buf", INTEGER_OBJ(src_buf));
-  PUT_C(rv, "row", INTEGER_OBJ(src_row));
-  PUT_C(rv, "col", INTEGER_OBJ(col));
-
-  return rv;
-}
-
-/// Creates a multibuffer (buftype=mbuf) populated with grouped slices.
+/// `start_row` and `end_row` are 0-indexed, end-exclusive `[start_row, end_row)`,
+/// with `-1` meaning EOF.
 ///
-/// @param groups   Array of group dictionaries
-/// @param opts     Optional parameters (e.g. { header = "..." })
-/// @param[out] err Error details, if any
-/// @return New buffer handle
-Buffer nvim_create_mbuf(Array groups, Dict(create_mbuf) *opts, Error *err)
-  FUNC_API_SINCE(16)
+/// @param buf       Multibuffer handle, or 0 for current buffer
+/// @param src       Live source buffer handle OR array of strings (virtual read-only slice)
+/// @param start_row 0-indexed start row (or 0-indexed display start row for virtual slice)
+/// @param end_row   0-indexed end-exclusive row, or -1 for EOF
+/// @param opts      Optional parameters:
+///                  - `id`: optional group id string
+///                  - `merge`: (boolean, default false) merge into an existing matching group
+///                  - `clamp`: (boolean, default false) clamp out-of-bounds live ranges
+///                  - `path`: optional virtual path string
+///                  - `filetype`: optional virtual filetype string
+///                  - `total_lines`: optional virtual file line count
+///                  - `show_lnum`: (boolean, default true) display line numbers in gutter
+///                  - `replace_group`: 0-indexed group index to replace atomically
+/// @param[out] err  Error details, if any
+void nvim_buf_add_slice(Buffer buf, Object src, Integer start_row, Integer end_row,
+                        Dict(add_slice) *opts, Error *err)
+  FUNC_API_SINCE(15)
+  FUNC_API_TEXTLOCK
 {
-  if (groups.size == 0) {
-    api_set_error(err, kErrorTypeValidation, "Cannot create multibuffer without groups");
-    return 0;
+  buf_T *b = find_buffer_by_handle(buf, err);
+  if (!b) {
+    return;
   }
-
-  Buffer buf = nvim_create_buf(false, true, err);
-  if (ERROR_SET(err)) {
-    return 0;
-  }
-
-  Dict(set_mbuf) set_opts = KEYDICT_INIT;
-  if (opts != NULL && HAS_KEY(opts, create_mbuf, header)) {
-    PUT_KEY(set_opts, set_mbuf, header, opts->header);
-  }
-  if (opts != NULL && HAS_KEY(opts, create_mbuf, separator)) {
-    PUT_KEY(set_opts, set_mbuf, separator, opts->separator);
-  }
-
-  if (!nvim_buf_set_mbuf(buf, groups, &set_opts, err)) {
-    Error stub = ERROR_INIT;
-    buf_T *b = find_buffer_by_handle(buf, &stub);
-    api_clear_error(&stub);
-    if (b != NULL) {
-      do_buffer(DOBUF_WIPE, DOBUF_FIRST, FORWARD, b->handle, true);
-    }
-    return 0;
-  }
-
-  return buf;
-}
-
-/// Adds a slice to a multibuffer.
-/// If the source buffer already has a group in the multibuffer, the new slice is
-/// merged and sorted into that group. If not, a new group is created.
-///
-/// @param buffer   Multibuffer handle, or 0 for current buffer
-/// @param src_buf  Source buffer handle
-/// @param slice    Array of 2 integers [start_line, end_line] (1-indexed, inclusive)
-/// @param opts     Optional parameters (e.g. { header = "..." })
-/// @param[out] err Error details, if any
-/// @return True on success, false on error
-Boolean nvim_buf_add_slice(Buffer buffer, Buffer src_buf, Array slice, Dict(add_slice) *opts,
-                           Error *err)
-  FUNC_API_SINCE(16)
-{
-  buf_T *buf = find_buffer_by_handle(buffer, err);
-  if (!buf) {
-    return false;
-  }
-
-  if (!buf_is_slice(buf)) {
+  if (!buf_is_slice(b)) {
     api_set_error(err, kErrorTypeValidation, "Buffer is not a multibuffer (mbuf)");
-    return false;
+    return;
   }
 
-  buf_T *sbuf = find_buffer_by_handle(src_buf, err);
-  if (!sbuf) {
-    return false;
+  bool merge = (opts != NULL && HAS_KEY(opts, add_slice, merge)) ? opts->merge : false;
+  bool clamp = (opts != NULL && HAS_KEY(opts, add_slice, clamp)) ? opts->clamp : false;
+  bool show_lnum = (opts != NULL && HAS_KEY(opts, add_slice, show_lnum)) ? opts->show_lnum : true;
+  bool has_id = (opts != NULL && HAS_KEY(opts, add_slice, id));
+  bool has_path = (opts != NULL && HAS_KEY(opts, add_slice, path));
+  bool has_ft = (opts != NULL && HAS_KEY(opts, add_slice, filetype));
+  bool has_total = (opts != NULL && HAS_KEY(opts, add_slice, total_lines));
+  bool has_replace = (opts != NULL && HAS_KEY(opts, add_slice, replace_group));
+  Integer replace_idx = has_replace ? opts->replace_group : -1;
+
+  if (has_replace && merge) {
+    api_set_error(err, kErrorTypeValidation, "'replace_group' cannot be combined with 'merge'");
+    return;
   }
 
-  if (sbuf == buf) {
-    api_set_error(err, kErrorTypeValidation, "Cannot use buffer as its own slice");
-    return false;
-  }
+  bufref_T target_ref;
+  set_bufref(&target_ref, b);
 
-  if (buf_is_slice(sbuf)) {
-    api_set_error(err, kErrorTypeValidation, "Cannot use a slice buffer as a slice source");
-    return false;
-  }
-
-  if (sbuf->b_ml.ml_mfp == NULL && !buf_ensure_loaded(sbuf)) {
-    api_set_error(err, kErrorTypeValidation, "Source buffer not loaded");
-    return false;
-  }
-
-  linenr_T start_line = 0;
-  linenr_T end_line = 0;
-  if (slice.size == 2
-      && slice.items[0].type == kObjectTypeInteger
-      && slice.items[1].type == kObjectTypeInteger) {
-    start_line = (linenr_T)slice.items[0].data.integer;
-    end_line = (linenr_T)slice.items[1].data.integer;
-  } else {
-    api_set_error(err, kErrorTypeValidation, "Slice must be an array of [start_line, end_line]");
-    return false;
-  }
-
-  if (start_line < 1 || end_line < start_line || end_line > sbuf->b_ml.ml_line_count) {
-    api_set_error(err, kErrorTypeValidation, "Slice line range out of bounds");
-    return false;
-  }
-
-  char *custom_header = NULL;
-  if (opts != NULL && HAS_KEY(opts, add_slice, header)) {
-    custom_header = xstrdup(opts->header.data);
-  }
-
-  buf_group_T *existing_group = slice_find_group_by_buf(buf, sbuf);
-  if (existing_group != NULL) {
-    if (custom_header != NULL) {
-      xfree(existing_group->header);
-      existing_group->header = custom_header;
+  if (b->b_ml.ml_mfp == NULL) {
+    if (!buf_ensure_loaded(b)) {
+      api_set_error(err, kErrorTypeException, "Failed to load multibuffer");
+      return;
     }
+    if (!bufref_valid(&target_ref) || !buf_is_slice(b) || b->b_ml.ml_mfp == NULL) {
+      api_set_error(err, kErrorTypeException, "Target multibuffer became invalid while loading");
+      return;
+    }
+  }
+
+  if (has_replace && (replace_idx < 0 || (size_t)replace_idx >= kv_size(b->b_slices->groups))) {
+    api_set_error(err, kErrorTypeValidation, "'replace_group' index out of bounds");
+    return;
+  }
+
+  if (src.type == kObjectTypeInteger || src.type == kObjectTypeBuffer) {
+    if (has_path || has_ft || has_total) {
+      api_set_error(err, kErrorTypeValidation,
+                    "Virtual-only options ('path', 'filetype', 'total_lines') are not allowed "
+                    "for live buffer slices");
+      return;
+    }
+
+    buf_T *sbuf = find_buffer_by_handle((Buffer)src.data.integer, err);
+    if (!sbuf || !mbuf_validate_source_buf(b, sbuf, err)) {
+      return;
+    }
+
+    bufref_T src_ref;
+    set_bufref(&src_ref, sbuf);
+    if (sbuf->b_ml.ml_mfp == NULL && !buf_ensure_loaded(sbuf)) {
+      api_set_error(err, kErrorTypeException, "Failed to load source buffer");
+      return;
+    }
+    if (!bufref_valid(&target_ref) || !buf_is_slice(b) || b->b_ml.ml_mfp == NULL) {
+      api_set_error(err, kErrorTypeException, "Target multibuffer became invalid while loading");
+      return;
+    }
+    if (!bufref_valid(&src_ref) || sbuf->b_ml.ml_mfp == NULL || buf_is_slice(sbuf)) {
+      api_set_error(err, kErrorTypeException, "Source buffer became invalid while loading");
+      return;
+    }
+    if (has_replace && (size_t)replace_idx >= kv_size(b->b_slices->groups)) {
+      api_set_error(err, kErrorTypeValidation, "'replace_group' index out of bounds");
+      return;
+    }
+
+    linenr_T src_start = 0;
+    linenr_T src_end = 0;
+    if (!mbuf_normalize_range(sbuf, start_row, end_row, clamp, &src_start, &src_end, err)) {
+      return;
+    }
+
+    linenr_T old_line_count = b->b_ml.ml_line_count;
     buf_interval_T it = {
-      .src_start = start_line,
-      .src_end = end_line,
+      .src_start = src_start,
+      .src_end = src_end,
       .slice_start = 0,
       .slice_end = 0,
+      .virt_lines = NULL,
+      .virt_lens = NULL,
+      .virt_count = 0,
     };
-    kv_push(existing_group->intervals, it);
-    slice_normalize_intervals(existing_group);
-  } else {
-    buf_group_T g;
-    g.src_buf = sbuf;
-    set_bufref(&g.src_bufref, sbuf);
-    g.header = custom_header;
-    kv_init(g.intervals);
-    g.group_slice_start = 0;
-    g.group_slice_end = 0;
-    buf_interval_T it = {
-      .src_start = start_line,
-      .src_end = end_line,
-      .slice_start = 0,
-      .slice_end = 0,
-    };
-    kv_push(g.intervals, it);
-    kv_push(buf->b_slices->groups, g);
-  }
 
-  slice_reindex(buf);
-  buf_inc_changedtick(buf);
-  buf_updates_changedtick(buf);
-  slice_inherit_filetype(buf);
-  redraw_buf_later(buf, UPD_NOT_VALID);
-  return true;
-}
+    if (has_replace) {
+      buf_group_T *old_g = &kv_A(b->b_slices->groups, (size_t)replace_idx);
+      buf_T *old_src = old_g->is_virtual ? NULL : old_g->src_buf;
+      slice_free_group(old_g);
 
-/// Deletes a slice or group from a multibuffer.
-///
-/// Target can be:
-/// - An integer: 1-indexed line number in the multibuffer. The interval
-///   containing this line will be removed.
-/// - An array [start_lnum, end_lnum]: range of 1-indexed lines in the multibuffer.
-///   All intervals overlapping this range will be removed.
-/// - A dictionary with:
-///   - "buf": source buffer handle. If "slice" is omitted, removes the entire group
-///     for this buffer. If "slice" = [start_line, end_line] is specified, subtracts
-///     that interval from the buffer's slices.
-///   - "lnum" or "line": integer line number in the multibuffer (removes containing interval).
-///
-/// @param buffer   Multibuffer handle, or 0 for current buffer
-/// @param target   Integer, Array, or Dictionary specifying what to delete
-/// @param opts     Optional parameters
-/// @param[out] err Error details, if any
-/// @return True on success, false on error
-Boolean nvim_buf_del_slice(Buffer buffer, Object target, Dict(del_slice) *opts, Error *err)
-  FUNC_API_SINCE(16)
-{
-  buf_T *buf = find_buffer_by_handle(buffer, err);
-  if (!buf) {
-    return false;
-  }
-
-  if (!buf_is_slice(buf)) {
-    api_set_error(err, kErrorTypeValidation, "Buffer is not a multibuffer (mbuf)");
-    return false;
-  }
-
-  if (target.type == kObjectTypeInteger) {
-    linenr_T lnum = (linenr_T)target.data.integer;
-    if (lnum < 1 || lnum > buf->b_ml.ml_line_count) {
-      api_set_error(err, kErrorTypeValidation, "Line number out of bounds");
-      return false;
-    }
-    buf_group_T *g = NULL;
-    buf_interval_T *it = slice_find_interval(buf, lnum, &g);
-    if (it == NULL || g == NULL) {
-      api_set_error(err, kErrorTypeValidation, "No slice found at the specified line");
-      return false;
-    }
-    for (size_t i = 0; i < kv_size(g->intervals); i++) {
-      buf_interval_T *cur = &kv_A(g->intervals, i);
-      if (cur->src_start == it->src_start && cur->src_end == it->src_end) {
-        for (size_t j = i; j + 1 < kv_size(g->intervals); j++) {
-          kv_A(g->intervals, j) = kv_A(g->intervals, j + 1);
-        }
-        kv_size(g->intervals)--;
-        break;
+      buf_group_T new_g = {
+        .src_buf = sbuf,
+        .id = has_id ? xmemdupz(opts->id.data, opts->id.size) : NULL,
+        .path = NULL,
+        .filetype = NULL,
+        .is_virtual = false,
+        .show_lnum = show_lnum,
+        .total_lines = 0,
+        .intervals = KV_INITIAL_VALUE,
+        .group_slice_start = 0,
+        .group_slice_end = 0,
+      };
+      kv_push(new_g.intervals, it);
+      kv_A(b->b_slices->groups, (size_t)replace_idx) = new_g;
+      if (old_src != NULL && old_src != sbuf) {
+        slice_sync_observer(b, old_src);
       }
-    }
-  } else if (target.type == kObjectTypeArray) {
-    Array arr = target.data.array;
-    if (arr.size != 2
-        || arr.items[0].type != kObjectTypeInteger
-        || arr.items[1].type != kObjectTypeInteger) {
-      api_set_error(err, kErrorTypeValidation, "Array target must be [start_lnum, end_lnum]");
-      return false;
-    }
-    linenr_T start_lnum = (linenr_T)arr.items[0].data.integer;
-    linenr_T end_lnum = (linenr_T)arr.items[1].data.integer;
-    if (start_lnum < 1 || end_lnum < start_lnum || end_lnum > buf->b_ml.ml_line_count) {
-      api_set_error(err, kErrorTypeValidation, "Line range out of bounds");
-      return false;
-    }
-    for (size_t gi = 0; gi < kv_size(buf->b_slices->groups); gi++) {
-      buf_group_T *g = &kv_A(buf->b_slices->groups, gi);
-      size_t w_idx = 0;
-      for (size_t ii = 0; ii < kv_size(g->intervals); ii++) {
-        buf_interval_T cur = kv_A(g->intervals, ii);
-        if (cur.slice_end < start_lnum || cur.slice_start > end_lnum) {
-          kv_A(g->intervals, w_idx++) = cur;
-        }
-      }
-      kv_size(g->intervals) = w_idx;
-    }
-  } else if (target.type == kObjectTypeDict) {
-    Dict td = target.data.dict;
-    int64_t target_lnum = -1;
-    int64_t target_buf = -1;
-    linenr_T sub_start = 0;
-    linenr_T sub_end = 0;
-    bool has_sub = false;
-
-    for (size_t k = 0; k < td.size; k++) {
-      String key = td.items[k].key;
-      Object val = td.items[k].value;
-      if ((strcmp(key.data, "lnum") == 0 || strcmp(key.data, "line") == 0)
-          && val.type == kObjectTypeInteger) {
-        target_lnum = val.data.integer;
-      } else if ((strcmp(key.data, "buf") == 0 || strcmp(key.data, "buffer") == 0)
-                 && val.type == kObjectTypeInteger) {
-        target_buf = val.data.integer;
-      } else if ((strcmp(key.data, "slice") == 0 || strcmp(key.data, "interval") == 0)
-                 && val.type == kObjectTypeArray && val.data.array.size == 2
-                 && val.data.array.items[0].type == kObjectTypeInteger
-                 && val.data.array.items[1].type == kObjectTypeInteger) {
-        sub_start = (linenr_T)val.data.array.items[0].data.integer;
-        sub_end = (linenr_T)val.data.array.items[1].data.integer;
-        has_sub = true;
-      }
-    }
-
-    if (target_lnum >= 0) {
-      if (target_lnum < 1 || target_lnum > buf->b_ml.ml_line_count) {
-        api_set_error(err, kErrorTypeValidation, "Line number out of bounds");
-        return false;
-      }
-      buf_group_T *g = NULL;
-      buf_interval_T *it = slice_find_interval(buf, (linenr_T)target_lnum, &g);
-      if (it == NULL || g == NULL) {
-        api_set_error(err, kErrorTypeValidation, "No slice found at the specified line");
-        return false;
-      }
-      for (size_t i = 0; i < kv_size(g->intervals); i++) {
-        buf_interval_T *cur = &kv_A(g->intervals, i);
-        if (cur->src_start == it->src_start && cur->src_end == it->src_end) {
-          for (size_t j = i; j + 1 < kv_size(g->intervals); j++) {
-            kv_A(g->intervals, j) = kv_A(g->intervals, j + 1);
+      slice_observer_add(sbuf, b);
+    } else if (merge) {
+      buf_group_T *existing = NULL;
+      for (size_t gi = 0; gi < kv_size(b->b_slices->groups); gi++) {
+        buf_group_T *cand = &kv_A(b->b_slices->groups, gi);
+        if (!cand->is_virtual && cand->src_buf == sbuf) {
+          if (!has_id
+              || (cand->id != NULL && strlen(cand->id) == opts->id.size
+                  && memcmp(cand->id, opts->id.data, opts->id.size) == 0)) {
+            existing = cand;
+            break;
           }
-          kv_size(g->intervals)--;
+        }
+      }
+      if (existing != NULL) {
+        kv_push(existing->intervals, it);
+        slice_normalize_intervals(existing);
+      } else {
+        buf_group_T g = {
+          .src_buf = sbuf,
+          .id = has_id ? xmemdupz(opts->id.data, opts->id.size) : NULL,
+          .path = NULL,
+          .filetype = NULL,
+          .is_virtual = false,
+          .show_lnum = show_lnum,
+          .total_lines = 0,
+          .intervals = KV_INITIAL_VALUE,
+          .group_slice_start = 0,
+          .group_slice_end = 0,
+        };
+        kv_push(g.intervals, it);
+        kv_push(b->b_slices->groups, g);
+        slice_observer_add(sbuf, b);
+      }
+    } else {
+      buf_group_T g = {
+        .src_buf = sbuf,
+        .id = has_id ? xmemdupz(opts->id.data, opts->id.size) : NULL,
+        .path = NULL,
+        .filetype = NULL,
+        .is_virtual = false,
+        .show_lnum = show_lnum,
+        .total_lines = 0,
+        .intervals = KV_INITIAL_VALUE,
+        .group_slice_start = 0,
+        .group_slice_end = 0,
+      };
+      kv_push(g.intervals, it);
+      kv_push(b->b_slices->groups, g);
+      slice_observer_add(sbuf, b);
+    }
+
+    slice_reindex(b);
+    mbuf_notify_structure_change(b, old_line_count);
+    if (bufref_valid(&target_ref)) {
+      redraw_buf_later(b, UPD_NOT_VALID);
+    }
+    return;
+  }
+
+  if (src.type == kObjectTypeArray) {
+    Array lines_arr = src.data.array;
+    if (has_total && (opts->total_lines < 0 || opts->total_lines > MAXLNUM)) {
+      api_set_error(err, kErrorTypeValidation, "'total_lines' out of bounds");
+      return;
+    }
+    if (start_row < 0 || start_row >= MAXLNUM
+        || (int64_t)lines_arr.size > (int64_t)MAXLNUM - start_row) {
+      api_set_error(err, kErrorTypeValidation, "Virtual slice 'start_row' out of bounds");
+      return;
+    }
+    if (end_row != -1 && end_row != start_row + (int64_t)lines_arr.size) {
+      api_set_error(err, kErrorTypeValidation,
+                    "'end_row' must be -1 or start_row + #lines for virtual slices");
+      return;
+    }
+
+    buf_interval_T it;
+    if (!mbuf_parse_virtual_lines(lines_arr, start_row, &it, err)) {
+      return;
+    }
+
+    linenr_T old_line_count = b->b_ml.ml_line_count;
+    linenr_T tot = has_total ? (linenr_T)opts->total_lines : it.src_end;
+
+    if (has_replace) {
+      buf_group_T *old_g = &kv_A(b->b_slices->groups, (size_t)replace_idx);
+      buf_T *old_src = old_g->is_virtual ? NULL : old_g->src_buf;
+      slice_free_group(old_g);
+
+      buf_group_T new_g = {
+        .src_buf = NULL,
+        .id = has_id ? xmemdupz(opts->id.data, opts->id.size) : NULL,
+        .path = has_path ? xmemdupz(opts->path.data, opts->path.size) : NULL,
+        .filetype = has_ft ? xmemdupz(opts->filetype.data, opts->filetype.size) : NULL,
+        .is_virtual = true,
+        .show_lnum = show_lnum,
+        .total_lines = tot,
+        .intervals = KV_INITIAL_VALUE,
+        .group_slice_start = 0,
+        .group_slice_end = 0,
+      };
+      kv_push(new_g.intervals, it);
+      kv_A(b->b_slices->groups, (size_t)replace_idx) = new_g;
+      if (old_src != NULL) {
+        slice_sync_observer(b, old_src);
+      }
+    } else if (merge && has_id) {
+      buf_group_T *existing = NULL;
+      for (size_t gi = 0; gi < kv_size(b->b_slices->groups); gi++) {
+        buf_group_T *cand = &kv_A(b->b_slices->groups, gi);
+        if (cand->is_virtual && cand->id != NULL
+            && strlen(cand->id) == opts->id.size
+            && memcmp(cand->id, opts->id.data, opts->id.size) == 0) {
+          existing = cand;
           break;
         }
       }
-    } else if (target_buf >= 0) {
-      buf_T *sbuf = find_buffer_by_handle((Buffer)target_buf, err);
-      if (!sbuf) {
-        return false;
-      }
-      buf_group_T *g = slice_find_group_by_buf(buf, sbuf);
-      if (g == NULL) {
-        api_set_error(err, kErrorTypeValidation, "Buffer not found in multibuffer");
-        return false;
-      }
-      if (has_sub) {
-        if (sub_start < 1 || sub_end < sub_start) {
-          api_set_error(err, kErrorTypeValidation, "Slice range out of bounds");
-          return false;
+      if (existing != NULL) {
+        kv_push(existing->intervals, it);
+        if (has_total) {
+          existing->total_lines = (linenr_T)opts->total_lines;
+        } else if (it.src_end > existing->total_lines) {
+          existing->total_lines = it.src_end;
         }
-        slice_subtract_interval(g, sub_start, sub_end);
       } else {
-        kv_destroy(g->intervals);
-        kv_init(g->intervals);
+        buf_group_T g = {
+          .src_buf = NULL,
+          .id = xmemdupz(opts->id.data, opts->id.size),
+          .path = has_path ? xmemdupz(opts->path.data, opts->path.size) : NULL,
+          .filetype = has_ft ? xmemdupz(opts->filetype.data, opts->filetype.size) : NULL,
+          .is_virtual = true,
+          .show_lnum = show_lnum,
+          .total_lines = tot,
+          .intervals = KV_INITIAL_VALUE,
+          .group_slice_start = 0,
+          .group_slice_end = 0,
+        };
+        kv_push(g.intervals, it);
+        kv_push(b->b_slices->groups, g);
       }
     } else {
-      api_set_error(err, kErrorTypeValidation, "Dictionary target must specify 'buf' or 'lnum'");
-      return false;
+      buf_group_T g = {
+        .src_buf = NULL,
+        .id = has_id ? xmemdupz(opts->id.data, opts->id.size) : NULL,
+        .path = has_path ? xmemdupz(opts->path.data, opts->path.size) : NULL,
+        .filetype = has_ft ? xmemdupz(opts->filetype.data, opts->filetype.size) : NULL,
+        .is_virtual = true,
+        .show_lnum = show_lnum,
+        .total_lines = tot,
+        .intervals = KV_INITIAL_VALUE,
+        .group_slice_start = 0,
+        .group_slice_end = 0,
+      };
+      kv_push(g.intervals, it);
+      kv_push(b->b_slices->groups, g);
     }
-  } else {
-    api_set_error(err, kErrorTypeValidation, "target must be an integer, array, or dictionary");
-    return false;
+
+    slice_reindex(b);
+    mbuf_notify_structure_change(b, old_line_count);
+    if (bufref_valid(&target_ref)) {
+      redraw_buf_later(b, UPD_NOT_VALID);
+    }
+    return;
   }
 
-  slice_reindex(buf);
-  buf_inc_changedtick(buf);
-  buf_updates_changedtick(buf);
-  slice_inherit_filetype(buf);
-  redraw_buf_later(buf, UPD_NOT_VALID);
-  return true;
+  api_set_error(err, kErrorTypeValidation, "'src' must be a buffer handle or array of strings");
 }
 
-/// Gets information about the slice containing line `lnum` in a multibuffer.
+/// Deletes a slice, range of slices, or group from a multibuffer.
 ///
-/// @param buffer   Multibuffer handle, or 0 for current buffer
-/// @param lnum     1-indexed line number in multibuffer, or 0 for current cursor line
-/// @param arena    Arena for allocations
+/// Specify exactly one selector mode in `opts`:
+/// - `{ row = r }`: remove the slice containing 0-indexed mbuf row `r`.
+/// - `{ start_row = s, end_row = e }`: remove all slices overlapping 0-indexed half-open
+///   mbuf range `[s, e)` (`-1` = EOF).
+/// - `{ buf = bufnr }` (with optional `start_row`, `end_row`): remove all groups for
+///   `bufnr`, or subtract 0-indexed half-open source range `[start_row, end_row)` from them.
+/// - `{ group = idx }`: remove 0-indexed group `idx`.
+/// - `{ id = str }`: remove all groups matching `id`.
+///
+/// @param buf      Multibuffer handle, or 0 for current buffer
+/// @param opts     Selector dictionary
 /// @param[out] err Error details, if any
-/// @return Dictionary containing slice coordinates and metadata:
-///         { buf, src_start, src_end, slice_start, slice_end, group_slice_start, group_slice_end, header }
-Dict nvim_buf_get_slice(Buffer buffer, Integer lnum, Arena *arena, Error *err)
-  FUNC_API_SINCE(16)
+void nvim_buf_del_slice(Buffer buf, Dict(del_slice) *opts, Error *err)
+  FUNC_API_SINCE(15)
+  FUNC_API_TEXTLOCK
 {
-  Dict rv = ARRAY_DICT_INIT;
-  buf_T *buf = find_buffer_by_handle(buffer, err);
-  if (!buf) {
-    return rv;
+  buf_T *b = find_buffer_by_handle(buf, err);
+  if (!b) {
+    return;
   }
-
-  if (!buf_is_slice(buf)) {
+  if (!buf_is_slice(b)) {
     api_set_error(err, kErrorTypeValidation, "Buffer is not a multibuffer (mbuf)");
-    return rv;
+    return;
+  }
+  if (opts == NULL) {
+    api_set_error(err, kErrorTypeValidation,
+                  "Must specify one of 'row', 'start_row'/'end_row', 'buf', 'group', or 'id'");
+    return;
   }
 
-  if (lnum == 0) {
-    lnum = (curwin->w_buffer == buf) ? curwin->w_cursor.lnum : 1;
+  bool has_row = HAS_KEY(opts, del_slice, row);
+  bool has_start = HAS_KEY(opts, del_slice, start_row);
+  bool has_end = HAS_KEY(opts, del_slice, end_row);
+  bool has_buf = HAS_KEY(opts, del_slice, buf);
+  bool has_group = HAS_KEY(opts, del_slice, group);
+  bool has_id = HAS_KEY(opts, del_slice, id);
+  bool has_mbuf_range = !has_buf && (has_start || has_end);
+
+  int mode_count = (int)has_row + (int)has_mbuf_range + (int)has_buf
+                   + (int)has_group + (int)has_id;
+  if (mode_count != 1) {
+    api_set_error(err, kErrorTypeValidation,
+                  "Must specify exactly one of 'row', 'start_row'/'end_row', 'buf', "
+                  "'group', or 'id'");
+    return;
   }
 
-  if (lnum < 1 || lnum > buf->b_ml.ml_line_count) {
-    api_set_error(err, kErrorTypeValidation, "Line number out of bounds");
-    return rv;
+  bufref_T target_ref;
+  set_bufref(&target_ref, b);
+  if (b->b_ml.ml_mfp == NULL) {
+    if (!buf_ensure_loaded(b)) {
+      api_set_error(err, kErrorTypeException, "Failed to load multibuffer");
+      return;
+    }
+    if (!bufref_valid(&target_ref) || !buf_is_slice(b) || b->b_ml.ml_mfp == NULL) {
+      api_set_error(err, kErrorTypeException, "Target multibuffer became invalid while loading");
+      return;
+    }
+  }
+  linenr_T old_line_count = b->b_ml.ml_line_count;
+
+  if (has_group) {
+    if (opts->group < 0 || (size_t)opts->group >= kv_size(b->b_slices->groups)) {
+      api_set_error(err, kErrorTypeValidation, "'group' index out of bounds");
+      return;
+    }
+    buf_group_T *g = &kv_A(b->b_slices->groups, (size_t)opts->group);
+    for (size_t ii = 0; ii < kv_size(g->intervals); ii++) {
+      slice_free_interval(&kv_A(g->intervals, ii));
+    }
+    kv_size(g->intervals) = 0;
+  } else if (has_id) {
+    bool found = false;
+    for (size_t gi = 0; gi < kv_size(b->b_slices->groups); gi++) {
+      buf_group_T *g = &kv_A(b->b_slices->groups, gi);
+      if (g->id != NULL && strlen(g->id) == opts->id.size
+          && memcmp(g->id, opts->id.data, opts->id.size) == 0) {
+        for (size_t ii = 0; ii < kv_size(g->intervals); ii++) {
+          slice_free_interval(&kv_A(g->intervals, ii));
+        }
+        kv_size(g->intervals) = 0;
+        found = true;
+      }
+    }
+    if (!found) {
+      api_set_error(err, kErrorTypeValidation, "Group id not found in multibuffer");
+      return;
+    }
+  } else if (has_buf) {
+    if (has_start != has_end) {
+      api_set_error(err, kErrorTypeValidation,
+                    "Both 'start_row' and 'end_row' must be specified when subtracting a range");
+      return;
+    }
+    buf_T *sbuf = find_buffer_by_handle(opts->buf, err);
+    if (!sbuf) {
+      return;
+    }
+    if (!slice_has_source(b, sbuf)) {
+      api_set_error(err, kErrorTypeValidation, "Buffer not found in multibuffer");
+      return;
+    }
+    linenr_T sub_start = 0;
+    linenr_T sub_end = 0;
+    if (has_start) {
+      if (sbuf->b_ml.ml_mfp == NULL) {
+        api_set_error(err, kErrorTypeException, "Source buffer is not loaded");
+        return;
+      }
+      if (!mbuf_normalize_range(sbuf, opts->start_row, opts->end_row, false,
+                                &sub_start, &sub_end, err)) {
+        return;
+      }
+    }
+    for (size_t gi = 0; gi < kv_size(b->b_slices->groups); gi++) {
+      buf_group_T *g = &kv_A(b->b_slices->groups, gi);
+      if (!g->is_virtual && g->src_buf == sbuf) {
+        if (has_start) {
+          slice_subtract_interval(g, sub_start, sub_end);
+        } else {
+          kv_size(g->intervals) = 0;
+        }
+      }
+    }
+  } else if (has_row) {
+    if (kv_size(b->b_slices->flat) == 0 || opts->row < 0
+        || opts->row >= b->b_ml.ml_line_count) {
+      api_set_error(err, kErrorTypeValidation, "'row' out of bounds");
+      return;
+    }
+    buf_slice_entry_T *e = slice_find_flat(b, (linenr_T)(opts->row + 1));
+    if (e == NULL) {
+      api_set_error(err, kErrorTypeValidation, "No slice found at the specified row");
+      return;
+    }
+    buf_group_T *g = &kv_A(b->b_slices->groups, e->group_idx);
+    size_t idx = e->interval_idx;
+    slice_free_interval(&kv_A(g->intervals, idx));
+    for (size_t j = idx; j + 1 < kv_size(g->intervals); j++) {
+      kv_A(g->intervals, j) = kv_A(g->intervals, j + 1);
+    }
+    kv_size(g->intervals)--;
+  } else {
+    // has_mbuf_range
+    if (!has_start || !has_end) {
+      api_set_error(err, kErrorTypeValidation,
+                    "Both 'start_row' and 'end_row' must be specified");
+      return;
+    }
+    if (kv_size(b->b_slices->flat) == 0) {
+      api_set_error(err, kErrorTypeValidation, "Multibuffer has no slices");
+      return;
+    }
+    linenr_T del_start = 0;
+    linenr_T del_end = 0;
+    if (!mbuf_normalize_range(b, opts->start_row, opts->end_row, false,
+                              &del_start, &del_end, err)) {
+      return;
+    }
+    for (size_t gi = 0; gi < kv_size(b->b_slices->groups); gi++) {
+      buf_group_T *g = &kv_A(b->b_slices->groups, gi);
+      size_t w = 0;
+      for (size_t ii = 0; ii < kv_size(g->intervals); ii++) {
+        buf_interval_T cur = kv_A(g->intervals, ii);
+        if (cur.slice_end < del_start || cur.slice_start > del_end) {
+          kv_A(g->intervals, w++) = cur;
+        } else {
+          slice_free_interval(&cur);
+        }
+      }
+      kv_size(g->intervals) = w;
+    }
   }
 
-  buf_group_T *g = NULL;
-  buf_interval_T *it = slice_find_interval(buf, (linenr_T)lnum, &g);
-  if (it == NULL || g == NULL || g->src_buf == NULL || !bufref_valid(&g->src_bufref)) {
-    api_set_error(err, kErrorTypeValidation, "No slice found at the specified line");
-    return rv;
+  slice_reindex(b);
+  mbuf_notify_structure_change(b, old_line_count);
+  if (bufref_valid(&target_ref)) {
+    redraw_buf_later(b, UPD_NOT_VALID);
   }
-
-  rv = arena_dict(arena, 8);
-  PUT_C(rv, "buf", INTEGER_OBJ(g->src_buf->b_fnum));
-  PUT_C(rv, "src_start", INTEGER_OBJ(it->src_start));
-  PUT_C(rv, "src_end", INTEGER_OBJ(it->src_end));
-  PUT_C(rv, "slice_start", INTEGER_OBJ(it->slice_start));
-  PUT_C(rv, "slice_end", INTEGER_OBJ(it->slice_end));
-  PUT_C(rv, "group_slice_start", INTEGER_OBJ(g->group_slice_start));
-  PUT_C(rv, "group_slice_end", INTEGER_OBJ(g->group_slice_end));
-  if (g->header != NULL) {
-    PUT_C(rv, "header", CSTR_AS_OBJ(arena_strdup(arena, g->header)));
-  }
-
-  return rv;
 }
 
-/// Atomically resizes (expands or shrinks) the slice containing line `lnum`.
+typedef struct {
+  handle_T win_handle;
+  buf_T *src_buf;
+  linenr_T src_lnum;
+  size_t group_idx;
+} mbuf_win_cursor_save_T;
+
+/// Atomically resizes (expands or shrinks) the live slice containing 0-indexed `row`.
 ///
-/// Offsets are applied to the slice's source interval [src_start, src_end]:
-/// - delta_start < 0 expands upward; delta_start > 0 shrinks top.
-/// - delta_end > 0 expands downward; delta_end < 0 shrinks bottom.
+/// Offsets are applied to the slice's source range:
+/// - `delta_start < 0` expands upward; `delta_start > 0` shrinks top.
+/// - `delta_end > 0` expands downward; `delta_end < 0` shrinks bottom.
 ///
-/// Clamping:
-/// - Bounds are clamped to the source buffer's actual line count [1, ml_line_count].
-/// - If expanded into an adjacent interval within the group, intervals automatically merge.
-/// - If shrunk such that src_start > src_end, the slice is removed.
+/// Bounds clamp to the source buffer `[0, line_count)`. Adjacent/overlapping intervals
+/// in the same group automatically merge; shrinking to empty removes the slice.
+/// Cursor positions are preserved on the same source line across all windows viewing `buf`.
 ///
-/// @param buffer       Multibuffer handle, or 0 for current buffer
-/// @param lnum         1-indexed line number in multibuffer, or 0 for current cursor line
-/// @param delta_start  Offset applied to start line (< 0 to expand up, > 0 to shrink top)
-/// @param delta_end    Offset applied to end line (> 0 to expand down, < 0 to shrink bottom)
-/// @param opts         Optional parameters
-/// @param[out] err     Error details, if any
-/// @return True on success, false on error
-Boolean nvim_buf_resize_slice(Buffer buffer, Integer lnum, Integer delta_start, Integer delta_end,
-                              Dict(resize_slice) *opts, Error *err)
-  FUNC_API_SINCE(16)
+/// @param buf         Multibuffer handle, or 0 for current buffer
+/// @param row         0-indexed row in multibuffer
+/// @param delta_start Offset applied to slice start
+/// @param delta_end   Offset applied to slice end
+/// @param opts        Optional parameters (unused)
+/// @param[out] err    Error details, if any
+void nvim_buf_resize_slice(Buffer buf, Integer row, Integer delta_start, Integer delta_end,
+                           Dict(empty) *opts FUNC_ATTR_UNUSED, Error *err)
+  FUNC_API_SINCE(15)
+  FUNC_API_TEXTLOCK
 {
-  buf_T *buf = find_buffer_by_handle(buffer, err);
-  if (!buf) {
-    return false;
+  buf_T *b = find_buffer_by_handle(buf, err);
+  if (!b) {
+    return;
   }
-
-  if (!buf_is_slice(buf)) {
+  if (!buf_is_slice(b)) {
     api_set_error(err, kErrorTypeValidation, "Buffer is not a multibuffer (mbuf)");
-    return false;
+    return;
+  }
+  bufref_T target_ref;
+  set_bufref(&target_ref, b);
+  if (b->b_ml.ml_mfp == NULL) {
+    if (!buf_ensure_loaded(b)) {
+      api_set_error(err, kErrorTypeException, "Failed to load multibuffer");
+      return;
+    }
+    if (!bufref_valid(&target_ref) || !buf_is_slice(b) || b->b_ml.ml_mfp == NULL) {
+      api_set_error(err, kErrorTypeException, "Target multibuffer became invalid while loading");
+      return;
+    }
+  }
+  if (kv_size(b->b_slices->flat) == 0 || row < 0 || row >= b->b_ml.ml_line_count) {
+    api_set_error(err, kErrorTypeValidation, "'row' out of bounds");
+    return;
   }
 
-  if (lnum == 0) {
-    lnum = (curwin->w_buffer == buf) ? curwin->w_cursor.lnum : 1;
+  buf_slice_entry_T *entry = slice_find_flat(b, (linenr_T)(row + 1));
+  if (entry == NULL) {
+    api_set_error(err, kErrorTypeValidation, "No slice found at the specified row");
+    return;
   }
 
-  if (lnum < 1 || lnum > buf->b_ml.ml_line_count) {
-    api_set_error(err, kErrorTypeValidation, "Line number out of bounds");
-    return false;
+  size_t group_idx = entry->group_idx;
+  size_t interval_idx = entry->interval_idx;
+  buf_group_T *g = &kv_A(b->b_slices->groups, group_idx);
+  if (g->is_virtual || g->src_buf == NULL || g->src_buf->b_ml.ml_mfp == NULL) {
+    api_set_error(err, kErrorTypeValidation, "Cannot resize a virtual or unloaded slice");
+    return;
   }
 
-  buf_group_T *g = NULL;
-  buf_interval_T *it = slice_find_interval(buf, (linenr_T)lnum, &g);
-  if (it == NULL || g == NULL || g->src_buf == NULL || !bufref_valid(&g->src_bufref)) {
-    api_set_error(err, kErrorTypeValidation, "No slice found at the specified line");
-    return false;
+  buf_interval_T *it = &kv_A(g->intervals, interval_idx);
+  int64_t old_start = it->src_start;
+  int64_t old_end = it->src_end;
+
+  // Overflow-safe int64_t range arithmetic
+  int64_t new_start;
+  if (delta_start < 0 && old_start < INT64_MIN - delta_start) {
+    new_start = 1;
+  } else if (delta_start > 0 && old_start > INT64_MAX - delta_start) {
+    new_start = INT64_MAX;
+  } else {
+    new_start = old_start + delta_start;
   }
 
-  linenr_T old_start = it->src_start;
-  linenr_T old_end = it->src_end;
-  int64_t new_start = (int64_t)old_start + delta_start;
-  int64_t new_end = (int64_t)old_end + delta_end;
+  int64_t new_end;
+  if (delta_end < 0 && old_end < INT64_MIN - delta_end) {
+    new_end = 0;
+  } else if (delta_end > 0 && old_end > INT64_MAX - delta_end) {
+    new_end = INT64_MAX;
+  } else {
+    new_end = old_end + delta_end;
+  }
 
   if (new_start < 1) {
     new_start = 1;
@@ -2290,62 +2921,296 @@ Boolean nvim_buf_resize_slice(Buffer buffer, Integer lnum, Integer delta_start, 
     new_end = g->src_buf->b_ml.ml_line_count;
   }
 
-  // Preserve source line currently under window cursor to keep view stable
-  linenr_T curs_src_lnum = 0;
-  if (curwin->w_buffer == buf && curwin->w_cursor.lnum >= it->slice_start
-      && curwin->w_cursor.lnum <= it->slice_end) {
-    curs_src_lnum = it->src_start + (curwin->w_cursor.lnum - it->slice_start);
+  // Snapshot source positions of cursors in ALL windows currently displaying `b`
+  // BEFORE slice_reindex() can compact/free groups.
+  kvec_t(mbuf_win_cursor_save_T) saved_cursors = KV_INITIAL_VALUE;
+  FOR_ALL_TAB_WINDOWS(tp, wp) {
+    if (wp->w_buffer == b) {
+      buf_slice_entry_T *ce = slice_find_flat(b, wp->w_cursor.lnum);
+      if (ce != NULL) {
+        buf_group_T *cg = &kv_A(b->b_slices->groups, ce->group_idx);
+        if (!cg->is_virtual && cg->src_buf != NULL) {
+          mbuf_win_cursor_save_T sc = {
+            .win_handle = wp->handle,
+            .src_buf = cg->src_buf,
+            .src_lnum = ce->src_start + (wp->w_cursor.lnum - ce->slice_start),
+            .group_idx = ce->group_idx,
+          };
+          kv_push(saved_cursors, sc);
+        }
+      }
+    }
   }
 
+  linenr_T old_line_count = b->b_ml.ml_line_count;
+
   if (new_start > new_end) {
-    // Slice has shrunk to zero lines: remove it
-    for (size_t i = 0; i < kv_size(g->intervals); i++) {
-      buf_interval_T *cur = &kv_A(g->intervals, i);
-      if (cur->src_start == old_start && cur->src_end == old_end) {
-        for (size_t j = i; j + 1 < kv_size(g->intervals); j++) {
-          kv_A(g->intervals, j) = kv_A(g->intervals, j + 1);
-        }
-        kv_size(g->intervals)--;
-        break;
-      }
+    for (size_t j = interval_idx; j + 1 < kv_size(g->intervals); j++) {
+      kv_A(g->intervals, j) = kv_A(g->intervals, j + 1);
     }
+    kv_size(g->intervals)--;
   } else {
-    // Update interval and auto-merge if overlapping with adjacent intervals
-    for (size_t i = 0; i < kv_size(g->intervals); i++) {
-      buf_interval_T *cur = &kv_A(g->intervals, i);
-      if (cur->src_start == old_start && cur->src_end == old_end) {
-        cur->src_start = (linenr_T)new_start;
-        cur->src_end = (linenr_T)new_end;
-        break;
-      }
-    }
+    it->src_start = (linenr_T)new_start;
+    it->src_end = (linenr_T)new_end;
     slice_normalize_intervals(g);
   }
 
-  slice_reindex(buf);
-  buf_inc_changedtick(buf);
-  buf_updates_changedtick(buf);
+  slice_reindex(b);
 
-  // Restore cursor onto the exact same source line if still present
-  if (curs_src_lnum > 0 && curwin->w_buffer == buf && buf_is_slice(buf)) {
-    for (size_t gi = 0; gi < kv_size(buf->b_slices->groups); gi++) {
-      buf_group_T *cg = &kv_A(buf->b_slices->groups, gi);
-      if (cg->src_buf == g->src_buf) {
+  // Restore cursors onto their exact original source lines across all windows
+  for (size_t si = 0; si < kv_size(saved_cursors); si++) {
+    mbuf_win_cursor_save_T sc = kv_A(saved_cursors, si);
+    win_T *wp = handle_get_window(sc.win_handle);
+    if (wp == NULL || wp->w_buffer != b) {
+      continue;
+    }
+    linenr_T restored = 0;
+    // Prefer the same group index if it still belongs to the same src_buf
+    if (sc.group_idx < kv_size(b->b_slices->groups)) {
+      buf_group_T *cg = &kv_A(b->b_slices->groups, sc.group_idx);
+      if (!cg->is_virtual && cg->src_buf == sc.src_buf) {
         for (size_t ii = 0; ii < kv_size(cg->intervals); ii++) {
           buf_interval_T cit = kv_A(cg->intervals, ii);
-          if (curs_src_lnum >= cit.src_start && curs_src_lnum <= cit.src_end) {
-            curwin->w_cursor.lnum = cit.slice_start + (curs_src_lnum - cit.src_start);
-            check_cursor_col(curwin);
-            changed_cline_bef_curs(curwin);
+          if (sc.src_lnum >= cit.src_start && sc.src_lnum <= cit.src_end) {
+            restored = cit.slice_start + (sc.src_lnum - cit.src_start);
             break;
           }
         }
+      }
+    }
+    if (restored == 0) {
+      int mb_row = slice_src_row_to_mbuf_row(b, sc.src_buf, (int)(sc.src_lnum - 1));
+      if (mb_row >= 0) {
+        restored = (linenr_T)(mb_row + 1);
+      }
+    }
+    if (restored >= 1 && restored <= b->b_ml.ml_line_count) {
+      wp->w_cursor.lnum = restored;
+      check_cursor_col(wp);
+      changed_cline_bef_curs(wp);
+    }
+  }
+  kv_destroy(saved_cursors);
+
+  mbuf_notify_structure_change(b, old_line_count);
+  if (bufref_valid(&target_ref)) {
+    redraw_buf_later(b, UPD_NOT_VALID);
+  }
+}
+
+/// Gets O(log S) slice and gap metadata for 0-indexed `row` in a multibuffer.
+///
+/// @param buf      Multibuffer handle, or 0 for current buffer
+/// @param row      0-indexed row in multibuffer
+/// @param opts     Optional parameters (unused)
+/// @param arena    Arena for allocations
+/// @param[out] err Error details, if any
+/// @return Dictionary with fields `buf`, `id`, `path`, `filetype`, `is_virtual`,
+///         `show_lnum`, `src_row`, `src_start`, `src_end`, `slice_start`, `slice_end`,
+///         `group_idx`, `slice_idx`, `total_lines`, `hidden_above`, `hidden_below`,
+///         `prev_src_end`, `next_src_start` (all row values 0-indexed, ends exclusive).
+Dict nvim_buf_get_slice_info(Buffer buf, Integer row, Dict(empty) *opts FUNC_ATTR_UNUSED,
+                             Arena *arena, Error *err)
+  FUNC_API_SINCE(15)
+{
+  Dict rv = ARRAY_DICT_INIT;
+  buf_T *b = find_buffer_by_handle(buf, err);
+  if (!b) {
+    return rv;
+  }
+  if (!buf_is_slice(b)) {
+    api_set_error(err, kErrorTypeValidation, "Buffer is not a multibuffer (mbuf)");
+    return rv;
+  }
+  if (row < 0 || row >= b->b_ml.ml_line_count) {
+    api_set_error(err, kErrorTypeValidation, "'row' out of bounds");
+    return rv;
+  }
+  if (kv_size(b->b_slices->flat) == 0) {
+    return rv;
+  }
+
+  buf_slice_entry_T *entry = slice_find_flat(b, (linenr_T)(row + 1));
+  if (entry == NULL) {
+    api_set_error(err, kErrorTypeValidation, "No slice found at the specified row");
+    return rv;
+  }
+
+  buf_group_T *g = &kv_A(b->b_slices->groups, entry->group_idx);
+  buf_interval_T *it = &kv_A(g->intervals, entry->interval_idx);
+
+  Buffer src_bnum = (g->is_virtual || g->src_buf == NULL) ? 0 : g->src_buf->b_fnum;
+  int64_t src_start = (int64_t)it->src_start - 1;
+  int64_t src_end = (int64_t)it->src_end;
+  int64_t slice_start = (int64_t)it->slice_start - 1;
+  int64_t slice_end = (int64_t)it->slice_end;
+  int64_t src_row = src_start + (row - slice_start);
+  int64_t total_lines = g->is_virtual
+                        ? (int64_t)g->total_lines
+                        : (g->src_buf != NULL && g->src_buf->b_ml.ml_mfp != NULL
+                           ? (int64_t)g->src_buf->b_ml.ml_line_count : 0);
+  int64_t prev_src_end = (entry->interval_idx > 0)
+                         ? (int64_t)kv_A(g->intervals, entry->interval_idx - 1).src_end
+                         : 0;
+  int64_t next_src_start = (entry->interval_idx + 1 < kv_size(g->intervals))
+                           ? (int64_t)kv_A(g->intervals, entry->interval_idx + 1).src_start - 1
+                           : total_lines;
+  int64_t hidden_above = src_start > prev_src_end ? (src_start - prev_src_end) : 0;
+  int64_t hidden_below = next_src_start > src_end ? (next_src_start - src_end) : 0;
+
+  rv = arena_dict(arena, 18);
+  PUT_C(rv, "buf", INTEGER_OBJ(src_bnum));
+  if (g->id != NULL) {
+    PUT_C(rv, "id", CSTR_AS_OBJ(arena_strdup(arena, g->id)));
+  }
+  if (g->path != NULL) {
+    PUT_C(rv, "path", CSTR_AS_OBJ(arena_strdup(arena, g->path)));
+  }
+  if (g->filetype != NULL) {
+    PUT_C(rv, "filetype", CSTR_AS_OBJ(arena_strdup(arena, g->filetype)));
+  }
+  PUT_C(rv, "is_virtual", BOOLEAN_OBJ(g->is_virtual));
+  PUT_C(rv, "show_lnum", BOOLEAN_OBJ(g->show_lnum));
+  PUT_C(rv, "src_row", INTEGER_OBJ(src_row));
+  PUT_C(rv, "src_start", INTEGER_OBJ(src_start));
+  PUT_C(rv, "src_end", INTEGER_OBJ(src_end));
+  PUT_C(rv, "slice_start", INTEGER_OBJ(slice_start));
+  PUT_C(rv, "slice_end", INTEGER_OBJ(slice_end));
+  PUT_C(rv, "group_idx", INTEGER_OBJ((Integer)entry->group_idx));
+  PUT_C(rv, "slice_idx", INTEGER_OBJ((Integer)entry->interval_idx));
+  PUT_C(rv, "total_lines", INTEGER_OBJ(total_lines));
+  PUT_C(rv, "hidden_above", INTEGER_OBJ(hidden_above));
+  PUT_C(rv, "hidden_below", INTEGER_OBJ(hidden_below));
+  PUT_C(rv, "prev_src_end", INTEGER_OBJ(prev_src_end));
+  PUT_C(rv, "next_src_start", INTEGER_OBJ(next_src_start));
+  return rv;
+}
+
+/// Bidirectionally maps a 0-indexed `[row, col]` position between a multibuffer and its sources.
+///
+/// Forward mode (default, `opts.reverse = false`):
+/// - Maps multibuffer `(row, col)` -> `{ buf, row, col, is_virtual, group_idx, slice_idx }`,
+///   or `vim.NIL` if unmapped.
+///
+/// Reverse mode (`opts.reverse = true`, requires `opts.src_buf`):
+/// - Maps source buffer `(row, col)` -> `{ row, col, group_idx, slice_idx }`,
+///   or an array of all matches when `opts.all = true`, or `vim.NIL` if unmapped.
+///
+/// @param buf      Multibuffer handle, or 0 for current buffer
+/// @param pos      2-element array `[row, col]` (both 0-indexed)
+/// @param opts     Optional parameters:
+///                 - `src_buf`: source buffer handle (required when `reverse = true`)
+///                 - `reverse`: (boolean, default false) map from source to multibuffer
+///                 - `all`: (boolean, default false) return all matches in reverse mode
+/// @param arena    Arena for allocations
+/// @param[out] err Error details, if any
+/// @return Mapped position dict, array of dicts (when `reverse` and `all`), or `NIL`
+Object nvim_buf_map_pos(Buffer buf, Array pos, Dict(map_pos) *opts, Arena *arena, Error *err)
+  FUNC_API_SINCE(15)
+{
+  buf_T *b = find_buffer_by_handle(buf, err);
+  if (!b) {
+    return NIL;
+  }
+
+  if (pos.size != 2 || pos.items[0].type != kObjectTypeInteger
+      || pos.items[1].type != kObjectTypeInteger) {
+    api_set_error(err, kErrorTypeValidation, "'pos' must be a 2-element array [row, col]");
+    return NIL;
+  }
+
+  Integer row = pos.items[0].data.integer;
+  Integer col = pos.items[1].data.integer;
+  if (row < 0 || row >= MAXLNUM) {
+    api_set_error(err, kErrorTypeValidation, "Row index out of bounds");
+    return NIL;
+  }
+  if (col < 0) {
+    api_set_error(err, kErrorTypeValidation, "Column index out of bounds");
+    return NIL;
+  }
+
+  bool reverse = (opts != NULL && HAS_KEY(opts, map_pos, reverse)) ? opts->reverse : false;
+  bool all = (opts != NULL && HAS_KEY(opts, map_pos, all)) ? opts->all : false;
+
+  if (!reverse) {
+    if (!buf_is_slice(b) || kv_size(b->b_slices->flat) == 0 || row >= b->b_ml.ml_line_count) {
+      return NIL;
+    }
+    buf_slice_entry_T *e = slice_find_flat(b, (linenr_T)(row + 1));
+    if (e == NULL) {
+      return NIL;
+    }
+    buf_group_T *g = &kv_A(b->b_slices->groups, e->group_idx);
+    Buffer src_bnum = (g->is_virtual || g->src_buf == NULL) ? 0 : g->src_buf->b_fnum;
+    Integer src_row = (Integer)(e->src_start - 1) + (row - (Integer)(e->slice_start - 1));
+
+    Dict rv = arena_dict(arena, 6);
+    PUT_C(rv, "buf", INTEGER_OBJ(src_bnum));
+    PUT_C(rv, "row", INTEGER_OBJ(src_row));
+    PUT_C(rv, "col", INTEGER_OBJ(col));
+    PUT_C(rv, "is_virtual", BOOLEAN_OBJ(g->is_virtual));
+    PUT_C(rv, "group_idx", INTEGER_OBJ((Integer)e->group_idx));
+    PUT_C(rv, "slice_idx", INTEGER_OBJ((Integer)e->interval_idx));
+    return DICT_OBJ(rv);
+  }
+
+  // Reverse mapping: (src_buf, row, col) -> mbuf row(s)
+  if (opts == NULL || !HAS_KEY(opts, map_pos, src_buf)) {
+    api_set_error(err, kErrorTypeValidation, "'src_buf' is required when 'reverse' is true");
+    return NIL;
+  }
+  buf_T *sbuf = find_buffer_by_handle(opts->src_buf, err);
+  if (!sbuf) {
+    return NIL;
+  }
+  if (!buf_is_slice(b) || !slice_has_source(b, sbuf)) {
+    return all ? ARRAY_OBJ((Array)ARRAY_DICT_INIT) : NIL;
+  }
+
+  linenr_T src_lnum = (linenr_T)(row + 1);
+  kvec_t(Object) matches = KV_INITIAL_VALUE;
+
+  for (size_t gi = 0; gi < kv_size(b->b_slices->groups); gi++) {
+    buf_group_T *g = &kv_A(b->b_slices->groups, gi);
+    if (g->is_virtual || g->src_buf != sbuf) {
+      continue;
+    }
+    size_t lo = 0;
+    size_t hi = kv_size(g->intervals);
+    while (lo < hi) {
+      size_t mid = lo + (hi - lo) / 2;
+      buf_interval_T *it = &kv_A(g->intervals, mid);
+      if (src_lnum < it->src_start) {
+        hi = mid;
+      } else if (src_lnum > it->src_end) {
+        lo = mid + 1;
+      } else {
+        Integer mb_row = (Integer)(it->slice_start - 1) + (row - (Integer)(it->src_start - 1));
+        Dict m = arena_dict(arena, 4);
+        PUT_C(m, "row", INTEGER_OBJ(mb_row));
+        PUT_C(m, "col", INTEGER_OBJ(col));
+        PUT_C(m, "group_idx", INTEGER_OBJ((Integer)gi));
+        PUT_C(m, "slice_idx", INTEGER_OBJ((Integer)mid));
+        if (!all) {
+          kv_destroy(matches);
+          return DICT_OBJ(m);
+        }
+        kv_push(matches, DICT_OBJ(m));
         break;
       }
     }
   }
 
-  redraw_buf_later(buf, UPD_NOT_VALID);
-  return true;
-}
+  if (kv_size(matches) == 0) {
+    kv_destroy(matches);
+    return all ? ARRAY_OBJ((Array)ARRAY_DICT_INIT) : NIL;
+  }
 
+  Array rv = arena_array(arena, kv_size(matches));
+  for (size_t i = 0; i < kv_size(matches); i++) {
+    ADD_C(rv, kv_A(matches, i));
+  }
+  kv_destroy(matches);
+  return ARRAY_OBJ(rv);
+}

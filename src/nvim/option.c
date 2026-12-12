@@ -5164,10 +5164,6 @@ void *get_varp_scope_from(vimoption_T *p, int opt_flags, buf_T *buf, win_T *win)
       return &(buf->b_p_bkc);
     case kOptMakeencoding:
       return &(buf->b_p_menc);
-    case kOptMbufheader:
-      return &(buf->b_p_mbh);
-    case kOptMbufseparator:
-      return &(buf->b_p_mbs);
     case kOptFillchars:
       return &(win->w_p_fcs);
     case kOptListchars:
@@ -5269,10 +5265,6 @@ void *get_varp_from(vimoption_T *p, buf_T *buf, win_T *win)
     return *buf->b_p_lw != NUL ? &(buf->b_p_lw) : p->var;
   case kOptMakeencoding:
     return *buf->b_p_menc != NUL ? &(buf->b_p_menc) : p->var;
-  case kOptMbufheader:
-    return *buf->b_p_mbh != NUL ? &(buf->b_p_mbh) : p->var;
-  case kOptMbufseparator:
-    return *buf->b_p_mbs != NUL ? &(buf->b_p_mbs) : p->var;
   case kOptFillchars:
     return *win->w_p_fcs != NUL ? &(win->w_p_fcs) : p->var;
   case kOptListchars:
@@ -5965,8 +5957,6 @@ void buf_copy_options(buf_T *buf, int flags)
       COPY_OPT_SCTX(buf, kBufOptUndofile);
       buf->b_p_lw = empty_string_option;
       buf->b_p_menc = empty_string_option;
-      buf->b_p_mbh = empty_string_option;
-      buf->b_p_mbs = empty_string_option;
 
       // Don't copy the options set by ex_help(), use the saved values,
       // when going from a help buffer to a non-help buffer.

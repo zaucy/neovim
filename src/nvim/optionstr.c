@@ -176,8 +176,6 @@ void check_buf_options(buf_T *buf)
   check_string_option(&buf->b_p_lw);
   check_string_option(&buf->b_p_bkc);
   check_string_option(&buf->b_p_menc);
-  check_string_option(&buf->b_p_mbh);
-  check_string_option(&buf->b_p_mbs);
   check_string_option(&buf->b_p_vsts);
   check_string_option(&buf->b_p_vts);
 }
@@ -1569,44 +1567,6 @@ const char *did_set_mousescroll(optset_T *args FUNC_ATTR_UNUSED)
   OptKeyDict_mousescroll *v = opt_keyset(p_mousescroll, kOptMousescroll, NULL);
   p_mousescroll_hor = HAS_KEY(v, mousescroll, hor) ? (int)v->hor : MOUSESCROLL_HOR_DFLT;
   p_mousescroll_vert = HAS_KEY(v, mousescroll, ver) ? (int)v->ver : MOUSESCROLL_VERT_DFLT;
-  return NULL;
-}
-
-/// The 'mbufheader' option is changed.
-const char *did_set_mbufheader(optset_T *args)
-{
-  buf_T *buf = args->os_buf;
-  if (args->os_flags & OPT_LOCAL) {
-    if (buf_is_slice(buf)) {
-      slice_update_headers(buf);
-    }
-  }
-  if (args->os_flags & OPT_GLOBAL) {
-    FOR_ALL_BUFFERS(bp) {
-      if (buf_is_slice(bp) && (bp->b_p_mbh == NULL || bp->b_p_mbh == empty_string_option)) {
-        slice_update_headers(bp);
-      }
-    }
-  }
-  return NULL;
-}
-
-/// The 'mbufseparator' option is changed.
-const char *did_set_mbufseparator(optset_T *args)
-{
-  buf_T *buf = args->os_buf;
-  if (args->os_flags & OPT_LOCAL) {
-    if (buf_is_slice(buf)) {
-      slice_update_headers(buf);
-    }
-  }
-  if (args->os_flags & OPT_GLOBAL) {
-    FOR_ALL_BUFFERS(bp) {
-      if (buf_is_slice(bp) && (bp->b_p_mbs == NULL || bp->b_p_mbs == empty_string_option)) {
-        slice_update_headers(bp);
-      }
-    }
-  }
   return NULL;
 }
 

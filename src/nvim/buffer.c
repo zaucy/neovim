@@ -930,6 +930,12 @@ bool buf_freeall(buf_T *buf, int flags)
   linenr_T count = buf->b_ml.ml_line_count;
   ml_close(buf, true);              // close and delete the memline/memfile
   buf->b_ml.ml_line_count = 0;      // no lines in buffer
+  if (kv_size(buf->b_slice_observers) > 0) {
+    slice_on_source_unload(buf);
+  }
+  if (buf_is_slice(buf)) {
+    slice_clear_groups(buf);
+  }
   mc_buf_clear(buf);                // Tracked mc positions died with the text.
 
   // Ensure marks are adjusted for cleared buffer in case buffer not on disk:
@@ -954,6 +960,10 @@ static void free_buffer(buf_T *buf)
 {
   pmap_del(int)(&buffer_handles, buf->b_fnum, NULL);
   buf_free_count++;
+  if (kv_size(buf->b_slice_observers) > 0) {
+    slice_on_source_unload(buf);
+  }
+  kv_destroy(buf->b_slice_observers);
   // b:changedtick uses an item in buf_T.
   free_buffer_stuff(buf, kBffClearWinInfo);
   if (buf->b_vars->dv_refcount > DO_NOT_FREE_CNT) {
@@ -965,21 +975,6 @@ static void free_buffer(buf_T *buf)
   xfree(buf->additional_data);
   xfree(buf->b_prompt_text);
   kv_destroy(buf->b_wininfo);
-  slice_clear(buf);
-  FOR_ALL_BUFFERS(bp) {
-    if (buf_is_slice(bp)) {
-      bool need_redraw = false;
-      for (size_t i = 0; i < kv_size(bp->b_slices->groups); i++) {
-        if (kv_A(bp->b_slices->groups, i).src_buf == buf) {
-          kv_A(bp->b_slices->groups, i).src_buf = NULL;
-          need_redraw = true;
-        }
-      }
-      if (need_redraw) {
-        redraw_buf_later(bp, UPD_NOT_VALID);
-      }
-    }
-  }
   callback_free(&buf->b_prompt_callback);
   callback_free(&buf->b_prompt_interrupt);
   clear_fmark(&buf->b_last_cursor, 0);
@@ -1798,9 +1793,6 @@ void set_curbuf(buf_T *buf, int action, bool update_jumplist)
   if (bufref_valid(&prevbufref) && prevbuf->terminal != NULL) {
     terminal_check_size(prevbuf->terminal);
   }
-  if (prevbuf != curbuf && bufref_valid(&prevbufref) && buf_is_slice(prevbuf)) {
-    slice_update_headers(prevbuf);
-  }
 
   // Maybe cd to buffer-local directory
   update_cwd(kCdCauseBuffer);
@@ -1908,10 +1900,6 @@ static void enter_buffer(buf_T *buf)
 
   if (curbuf->terminal != NULL) {
     terminal_check_size(curbuf->terminal);
-  }
-
-  if (!is_ctx_win(curwin) && buf_is_slice(curbuf)) {
-    slice_update_headers_win(curbuf, curwin);
   }
 
   redraw_later(curwin, UPD_NOT_VALID);
@@ -2178,6 +2166,8 @@ buf_T *buflist_new(char *ffname_arg, char *sfname_arg, linenr_T lnum, int flags)
   kv_destroy(buf->update_callbacks);
   kv_init(buf->update_callbacks);
   buf->b_slices = NULL;
+  kv_destroy(buf->b_slice_observers);
+  kv_init(buf->b_slice_observers);
   if (!(flags & BLN_DUMMY)) {
     // Tricky: these autocommands may change the buffer list.  They could also
     // split the window with re-using the one empty buffer. This may result in
@@ -2302,8 +2292,6 @@ void free_buf_options(buf_T *buf, bool free_p_ff)
   clear_string_option(&buf->b_p_lw);
   clear_string_option(&buf->b_p_bkc);
   clear_string_option(&buf->b_p_menc);
-  clear_string_option(&buf->b_p_mbh);
-  clear_string_option(&buf->b_p_mbs);
 }
 
 /// Get alternate file "n".
@@ -4121,7 +4109,14 @@ bool bt_terminal(const buf_T *const buf)
   return buf != NULL && buf->b_p_bt[0] == 't';
 }
 
-/// @return  true if "buf" is a "nofile", "acwrite", "terminal" or "prompt"
+/// @return  true if "buf" is a multibuffer ('buftype' == "mbuf").
+bool bt_mbuf(const buf_T *const buf)
+  FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT
+{
+  return buf != NULL && buf->b_p_bt[0] == 'm';
+}
+
+/// @return  true if "buf" is a "nofile", "acwrite", "terminal", "prompt", or "mbuf"
 ///          buffer.  This means the buffer name may not be a file name,
 ///          at least not for writing the buffer.
 bool bt_nofilename(const buf_T *const buf)
@@ -4130,10 +4125,11 @@ bool bt_nofilename(const buf_T *const buf)
   return buf != NULL && ((buf->b_p_bt[0] == 'n' && buf->b_p_bt[2] == 'f')
                          || buf->b_p_bt[0] == 'a'
                          || buf->terminal
-                         || buf->b_p_bt[0] == 'p');
+                         || buf->b_p_bt[0] == 'p'
+                         || buf->b_p_bt[0] == 'm');
 }
 
-/// @return  true if "buf" is a "nofile", "quickfix", "terminal" or "prompt"
+/// @return  true if "buf" is a "nofile", "quickfix", "terminal", "prompt", or "mbuf"
 ///          buffer.  This means the buffer is not to be read from a file.
 static bool bt_nofileread(const buf_T *const buf)
   FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT
@@ -4141,7 +4137,8 @@ static bool bt_nofileread(const buf_T *const buf)
   return buf != NULL && ((buf->b_p_bt[0] == 'n' && buf->b_p_bt[2] == 'f')
                          || buf->b_p_bt[0] == 't'
                          || buf->b_p_bt[0] == 'q'
-                         || buf->b_p_bt[0] == 'p');
+                         || buf->b_p_bt[0] == 'p'
+                         || buf->b_p_bt[0] == 'm');
 }
 
 /// @return  true if "buf" has 'buftype' set to "nofile".
@@ -4211,6 +4208,9 @@ char *buf_spname(buf_T *buf)
     }
     if (bt_prompt(buf)) {
       return _("[Prompt]");
+    }
+    if (bt_mbuf(buf)) {
+      return _("[Multibuffer]");
     }
     return _("[Scratch]");
   }

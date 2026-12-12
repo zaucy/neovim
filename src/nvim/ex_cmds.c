@@ -2477,7 +2477,6 @@ int do_ecmd(int fnum, char *ffname, char *sfname, exarg_T *eap, linenr_T newlnum
         retval = OK;
         goto theend;
       }
-      slice_update_headers(curbuf);
       redraw_buf_later(curbuf, UPD_NOT_VALID);
     }
     check_arg_idx(curwin);  // Needed when called from do_argfile().

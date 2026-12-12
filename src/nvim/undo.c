@@ -396,7 +396,8 @@ int u_savecommon(buf_T *buf, linenr_T top, linenr_T bot, linenr_T newbot, bool r
       }
       buf_group_T *g = NULL;
       buf_interval_T *it = slice_find_interval(buf, check_lnum, &g);
-      if (it != NULL && g != NULL && g->src_buf != NULL && bufref_valid(&g->src_bufref)) {
+      if (it != NULL && g != NULL && !g->is_virtual && g->src_buf != NULL
+          && g->src_buf->b_ml.ml_mfp != NULL) {
         linenr_T src_top = (top < it->slice_start)
                            ? (it->src_start - 1)
                            : (it->src_start + (top - it->slice_start));
@@ -1892,7 +1893,8 @@ void u_undo(int count)
   if (buf_is_slice(curbuf)) {
     buf_group_T *g = NULL;
     buf_interval_T *it = slice_find_interval(curbuf, curwin->w_cursor.lnum, &g);
-    if (it != NULL && g != NULL && g->src_buf != NULL && bufref_valid(&g->src_bufref)) {
+    if (it != NULL && g != NULL && !g->is_virtual && g->src_buf != NULL
+        && g->src_buf->b_ml.ml_mfp != NULL) {
       buf_T *sbuf = g->src_buf;
       linenr_T src_lnum = it->src_start + (curwin->w_cursor.lnum - it->slice_start);
       CtxSwitch cs = { 0 };
@@ -1900,7 +1902,6 @@ void u_undo(int count)
       curwin->w_cursor.lnum = src_lnum;
       u_undo(count);
       ctx_restore(&cs);
-      slice_update_headers(curbuf);
       redraw_buf_later(curbuf, UPD_NOT_VALID);
       return;
     }
@@ -1929,7 +1930,8 @@ void u_redo(int count)
   if (buf_is_slice(curbuf)) {
     buf_group_T *g = NULL;
     buf_interval_T *it = slice_find_interval(curbuf, curwin->w_cursor.lnum, &g);
-    if (it != NULL && g != NULL && g->src_buf != NULL && bufref_valid(&g->src_bufref)) {
+    if (it != NULL && g != NULL && !g->is_virtual && g->src_buf != NULL
+        && g->src_buf->b_ml.ml_mfp != NULL) {
       buf_T *sbuf = g->src_buf;
       linenr_T src_lnum = it->src_start + (curwin->w_cursor.lnum - it->slice_start);
       CtxSwitch cs = { 0 };
@@ -1937,7 +1939,6 @@ void u_redo(int count)
       curwin->w_cursor.lnum = src_lnum;
       u_redo(count);
       ctx_restore(&cs);
-      slice_update_headers(curbuf);
       redraw_buf_later(curbuf, UPD_NOT_VALID);
       return;
     }
@@ -2819,7 +2820,7 @@ void u_sync(buf_T *buf, bool force)
   if (buf_is_slice(buf)) {
     for (size_t i = 0; i < kv_size(buf->b_slices->groups); i++) {
       buf_group_T *g = &kv_A(buf->b_slices->groups, i);
-      if (g->src_buf != NULL && bufref_valid(&g->src_bufref) && !g->src_buf->b_u_synced) {
+      if (!g->is_virtual && g->src_buf != NULL && !g->src_buf->b_u_synced) {
         if (get_undolevel(g->src_buf) < 0) {
           g->src_buf->b_u_synced = true;
         } else {
@@ -3361,7 +3362,8 @@ bool bufIsChanged(buf_T *buf)
   if (buf_is_slice(buf)) {
     if (buf->b_slices != NULL) {
       for (size_t i = 0; i < kv_size(buf->b_slices->groups); i++) {
-        buf_T *sbuf = kv_A(buf->b_slices->groups, i).src_buf;
+        buf_group_T *cg = &kv_A(buf->b_slices->groups, i);
+        buf_T *sbuf = cg->is_virtual ? NULL : cg->src_buf;
         if (sbuf != NULL && sbuf != buf && !bt_dontwrite(sbuf)
             && sbuf->b_ffname != NULL && bufIsChanged(sbuf)) {
           return true;
