@@ -1,0 +1,465 @@
+*mbuf.txt*   Multibuffers
+
+
+                            NVIM REFERENCE MANUAL
+
+
+==============================================================================
+Multibuffers                                            *mbuf* *buftype-mbuf*
+
+A multibuffer (`'buftype'` = `"mbuf"`) composes line ranges ("slices") from
+one or more source buffers or read-only virtual line arrays into a single
+contiguous buffer view.
+
+                                      Type |gO| to see the table of contents.
+
+Multibuffers provide two slice backing modes:
+
+1. Live buffer slices:
+   Directly reference lines from loaded Neovim buffers with zero line
+   duplication. Edits in the multibuffer mutate the underlying source buffer
+   in place (synchronizing splits in real time), respect `'modifiable'` on
+   each source buffer, and `:write` saves all modified live source buffers
+   referenced by the multibuffer.
+
+2. Virtual read-only slices:
+   Hold static line arrays (such as unloaded files streamed via |vim.uv|)
+   without calling `bufadd()` or `bufload()`, avoiding swapfiles and
+   file-loading autocommands so hundreds of search or picker results open
+   instantaneously. Virtual slices still participate in native gutter line
+   numbers (`'number'`, `'relativenumber'`, `'statuscolumn'`) and can be
+   upgraded to live editable slices on demand via |vim.mbuf.promote()|.
+
+A multibuffer preserves `buftype=mbuf` even when it contains zero slices so
+interactive search results and slice deletions never destroy buffer identity.
+
+==============================================================================
+LOW-LEVEL API                                                      *mbuf-api*
+
+All row indices and ranges in the multibuffer C API follow |api-indexing|:
+0-indexed, end-exclusive `[start_row, end_row)`, with `-1` denoting EOF.
+
+                                                        *nvim_create_mbuf()*
+nvim_create_mbuf({opts})
+    Creates a new multibuffer (`buftype=mbuf`), optionally populated with
+    initial groups. When `opts.groups` is omitted or empty, creates an empty
+    multibuffer that preserves `buftype=mbuf`.
+
+    Parameters: ~
+      • {opts}  Optional parameters dictionary:
+                • `listed`: (boolean, default false) Sets `'buflisted'`.
+                • `groups`: (table[], optional) Initial group specifications
+                  (see |nvim_buf_set_mbuf()|).
+                • `clamp`: (boolean, default false) Clamp out-of-bounds live
+                  slice ranges.
+
+    Return: ~
+        Buffer handle of the created multibuffer.
+
+                                                       *nvim_buf_set_mbuf()*
+nvim_buf_set_mbuf({buffer}, {groups}, {opts})
+    Configures {buffer} as a multibuffer (`buftype=mbuf`) and replaces its
+    groups. Passing an empty `{}` clears all slices while keeping
+    `buftype=mbuf`.
+
+    Each entry in {groups} is either:
+    • Live group:
+      `{ buf = bufnr, slices = { { start_row, end_row }, ... }, id? = str,
+      merge? = bool, show_lnum? = bool }`, where each slice element may also
+      be `{ start_row = int, end_row = int }`.
+    • Virtual read-only group:
+      `{ lines = { ... }, start_row? = int, path? = str, filetype? = str,
+      total_lines? = int, show_lnum? = bool, id? = str }` or
+      `{ slices = { { lines = { ... }, start_row? = int, show_lnum? = bool },
+      ... }, path? = str, filetype? = str, total_lines? = int,
+      show_lnum? = bool, id? = str }`.
+
+    Parameters: ~
+      • {buffer}  Buffer handle, or 0 for current buffer.
+      • {groups}  List of group dictionaries.
+      • {opts}    Optional parameters dictionary:
+                  • `clamp`: (boolean, default false) Clamp out-of-bounds
+                    live ranges instead of raising an error.
+
+                                                       *nvim_buf_get_mbuf()*
+nvim_buf_get_mbuf({buffer}, {opts})
+    Returns the canonical list of groups and slices for a multibuffer (all
+    row coordinates 0-indexed, end-exclusive). Returns an empty list for
+    non-multibuffers.
+
+    Parameters: ~
+      • {buffer}  Buffer handle, or 0 for current buffer.
+      • {opts}    Optional parameters dictionary (currently unused).
+
+    Return: ~
+        List of group dictionaries with fields:
+        • `buf`: Source buffer handle (`0` for virtual groups)
+        • `id`: Optional group id string
+        • `path`: Optional virtual path string
+        • `filetype`: Optional virtual filetype string
+        • `is_virtual`: boolean
+        • `show_lnum`: boolean
+        • `total_lines`: Total line count of the source buffer or virtual file
+        • `slice_start`: 0-indexed first row of the group in the multibuffer
+        • `slice_end`: 0-indexed exclusive end row of the group
+        • `slices`: List of `{ src_start, src_end, slice_start, slice_end }`
+
+                                                      *nvim_buf_add_slice()*
+nvim_buf_add_slice({buffer}, {src}, {start_row}, {end_row}, {opts})
+    Adds a live buffer slice or virtual read-only slice to a multibuffer, or
+    atomically replaces an existing group.
+
+    Parameters: ~
+      • {buffer}     Multibuffer handle, or 0 for current buffer.
+      • {src}        Live source buffer handle OR `string[]` (virtual slice).
+      • {start_row}  0-indexed start row (or display start row for virtual).
+      • {end_row}    0-indexed exclusive end row, or `-1` for EOF.
+      • {opts}       Optional parameters dictionary:
+                     • `id`: Optional group id string.
+                     • `merge`: (boolean, default false) Merge into an
+                       existing matching group.
+                     • `clamp`: (boolean, default false) Clamp out-of-bounds
+                       live ranges.
+                     • `path`: Optional virtual file path string.
+                     • `filetype`: Optional virtual filetype string.
+                     • `total_lines`: Optional virtual file total line count.
+                     • `show_lnum`: (boolean, default true) Display line
+                       numbers in the gutter.
+                     • `replace_group`: 0-indexed group index to replace
+                       atomically (cannot be combined with `merge`).
+
+                                                      *nvim_buf_del_slice()*
+nvim_buf_del_slice({buffer}, {opts})
+    Removes a slice, range of slices, or group from a multibuffer.
+
+    Specify exactly one selector mode in {opts}:
+    • `{ row = r }`: Remove the slice containing 0-indexed multibuffer row `r`.
+    • `{ start_row = s, end_row = e }`: Remove all slices overlapping
+      0-indexed half-open multibuffer range `[s, e)` (`-1` = EOF).
+    • `{ buf = bufnr }` (with optional `start_row`, `end_row`): Remove all
+      groups for `bufnr`, or subtract 0-indexed source range
+      `[start_row, end_row)` from them.
+    • `{ group = idx }`: Remove 0-indexed group `idx`.
+    • `{ id = str }`: Remove all groups matching `id`.
+
+    Parameters: ~
+      • {buffer}  Multibuffer handle, or 0 for current buffer.
+      • {opts}    Selector dictionary.
+
+                                                   *nvim_buf_resize_slice()*
+nvim_buf_resize_slice({buffer}, {row}, {delta_start}, {delta_end}, {opts})
+    Atomically expands or shrinks the live slice containing 0-indexed {row}.
+    • `delta_start < 0` expands upward; `delta_start > 0` shrinks the top.
+    • `delta_end > 0` expands downward; `delta_end < 0` shrinks the bottom.
+
+    Bounds clamp to `[0, line_count)` of the source buffer. Adjacent or
+    overlapping slices in the same group automatically merge; shrinking a
+    slice to empty removes it. Cursors are preserved on the same source line
+    across all windows viewing {buffer}.
+
+    Parameters: ~
+      • {buffer}       Multibuffer handle, or 0 for current buffer.
+      • {row}          0-indexed row in multibuffer.
+      • {delta_start}  Offset applied to slice start row.
+      • {delta_end}    Offset applied to slice end row.
+      • {opts}         Optional parameters dictionary (currently unused).
+
+                                                 *nvim_buf_get_slice_info()*
+nvim_buf_get_slice_info({buffer}, {row}, {opts})
+    Queries slice and gap metadata for 0-indexed {row} in O(log S) time.
+    Returns `{}` for row `0` on an empty 0-slice multibuffer.
+
+    Parameters: ~
+      • {buffer}  Multibuffer handle, or 0 for current buffer.
+      • {row}     0-indexed row in multibuffer.
+      • {opts}    Optional parameters dictionary (currently unused).
+
+    Return: ~
+        Dictionary with fields:
+        `buf`, `id`, `path`, `filetype`, `is_virtual`, `show_lnum`, `src_row`,
+        `src_start`, `src_end`, `slice_start`, `slice_end`, `group_idx`,
+        `slice_idx`, `total_lines`, `hidden_above`, `hidden_below`,
+        `prev_src_end`, `next_src_start`.
+
+                                                        *nvim_buf_map_pos()*
+nvim_buf_map_pos({buffer}, {pos}, {opts})
+    Bidirectionally maps a 0-indexed `[row, col]` position between a
+    multibuffer and its source buffers in O(log S) time.
+
+    • Forward mode (`reverse = false`, default):
+      Maps multibuffer `(row, col)` to
+      `{ buf, row, col, is_virtual, group_idx, slice_idx }`, or `vim.NIL`.
+    • Reverse mode (`reverse = true`, requires `src_buf`):
+      Maps source `(row, col)` to `{ row, col, group_idx, slice_idx }`, or a
+      list of all matches when `all = true`, or `vim.NIL` if unmapped.
+
+    Parameters: ~
+      • {buffer}  Multibuffer handle, or 0 for current buffer.
+      • {pos}     2-element array `[row, col]` (0-indexed).
+      • {opts}    Optional parameters dictionary:
+                  • `src_buf`: Source buffer handle (required when `reverse`).
+                  • `reverse`: (boolean, default false) Map source -> mbuf.
+                  • `all`: (boolean, default false) Return all matches in
+                    reverse mode.
+
+==============================================================================
+LUA MODULE                                              *vim.mbuf* *mbuf-lua*
+
+The `vim.mbuf` module provides an ergonomic Lua layer on top of the native
+multibuffer C primitives, including lazy viewport UI chrome, asynchronous
+zero-`bufload` file streaming with a bounded 32 MB LRU cache, virtual-slice
+Treesitter highlighting, and load-on-edit promotion.
+
+                                                          *vim.mbuf.setup()*
+vim.mbuf.setup({opts})
+    Configures global `vim.mbuf` defaults and UI chrome options.
+
+    Parameters: ~
+      • {opts}  Optional configuration table:
+                • `auto_ui`: (boolean, default true) Automatically attach lazy
+                  UI chrome in |vim.mbuf.create()| and |vim.mbuf.open()|.
+                • `auto_promote`: (boolean, default false) Automatically
+                  promote virtual slices on |InsertEnter|.
+                • `sync_budget_ms`: (number, default 4) Synchronous read
+                  budget in ms during |vim.mbuf.open()| before streaming
+                  remaining cold files asynchronously via |vim.uv|.
+                • `context`: (integer, default 0) Default context lines for
+                  quickfix/LSP items.
+                • Plus all UI options from |vim.mbuf.attach_ui()|.
+
+                                                         *vim.mbuf.create()*
+vim.mbuf.create({opts})
+    Creates a new multibuffer (`buftype=mbuf`), sets `'filetype'` to
+    `"multibuffer"` (unless `opts.filetype = false`), and optionally attaches
+    lazy UI chrome.
+
+    Parameters: ~
+      • {opts}  Optional table with keys: `listed`, `groups`, `clamp`, `name`,
+                `filetype`, `ui` (`false` or UI options table),
+                `auto_promote`.
+
+    Return: ~
+        Multibuffer handle.
+
+                                                           *vim.mbuf.open()*
+vim.mbuf.open({items}, {opts})
+    Opens a list of slice items in a multibuffer. Unloaded file paths are
+    read via bounded-concurrency asynchronous |vim.uv| streaming (with 32 MB
+    LRU caching and partial prefix reads for files > 64 KB) into zero-`bufload`
+    virtual slices.
+
+    Accepted item shapes in {items}:
+    • Live buffer: `{ buf = bufnr, start_row = 0, end_row = 10 }` or
+      `{ buf = bufnr, slices = { { 0, 10 }, ... } }`
+    • File path: `{ path = 'foo.lua', start_row = 0, end_row = 10 }` or
+      `{ path = 'foo.lua', slices = { { 0, 10 }, ... } }`
+    • Virtual lines: `{ lines = { ... }, start_row?, path?, filetype?,
+      total_lines?, show_lnum?, id? }`
+    • Quickfix / loclist items: `{ bufnr?, filename?, lnum, end_lnum? }`
+    • LSP Location / LocationLink items: `{ uri, range }` or
+      `{ targetUri, targetRange, targetSelectionRange? }`
+
+    Parameters: ~
+      • {items}  List of item tables.
+      • {opts}   Optional parameters extending |vim.mbuf.create()| options:
+                 • `buf`: Existing multibuffer to update in place.
+                 • `win`: Window handle (`0` = current, `false` = do not
+                   display in any window).
+                 • `split`: `'horizontal'`, `'vertical'`, `'tab'`, `'above'`,
+                   `'below'`, `'left'`, or `'right'`.
+                 • `context`: Context lines around quickfix/LSP entries.
+                 • `group`: (boolean, default true) Merge items for the same
+                   buffer/path and id into one group.
+                 • `prefer_live`: (boolean, default true) Use an already
+                   loaded Neovim buffer when opening a path.
+                 • `load_buffers`: (boolean, default false) Force `bufload()`
+                   for unloaded `buf` handles instead of virtual reads.
+                 • `sync`: (boolean, default false) Synchronously read all
+                   unloaded files before returning.
+                 • `sync_budget_ms`: Cold-read budget in milliseconds.
+                 • `on_loaded`: `fun(buf: integer)` callback invoked when
+                   async reads finish.
+
+    Return: ~
+        Multibuffer handle.
+
+                                                    *vim.mbuf.from_qflist()*
+vim.mbuf.from_qflist({opts})
+    Opens the current quickfix list (or location list when `opts.loclist =
+    true`) in a multibuffer with default `context = 2` lines around each
+    match.
+
+    Parameters: ~
+      • {opts}  Optional parameters extending |vim.mbuf.open()| options:
+                • `loclist`: (boolean, default false) Use location list.
+                • `loclist_win`: (integer, default 0) Window for location list.
+                • `items`: Explicit quickfix/loclist array override.
+
+    Return: ~
+        Multibuffer handle.
+
+                                                      *vim.mbuf.attach_ui()*
+vim.mbuf.attach_ui({buf}, {opts})
+    Attaches lazy viewport chrome to multibuffer {buf} using the single
+    shared private namespace `vim.mbuf.ui`.
+
+    Parameters: ~
+      • {buf}   Multibuffer handle, or 0/nil for current buffer.
+      • {opts}  Optional UI options table:
+                • `headers`: (boolean, default true) Show group headers.
+                • `dividers`: (boolean, default true) Show top-of-file and
+                  inter-slice hidden-line dividers.
+                • `bottom_indicator`: (boolean, default true) Show
+                  bottom-of-file hidden-line indicator (`↓ N lines below`).
+                • `region_shading`: (boolean, default true) Alternate slice
+                  background shading (`MultibufRegionEven` /
+                  `MultibufRegionOdd`).
+                • `region_hl_even`: Highlight group for even slices.
+                • `region_hl_odd`: Highlight group for odd slices.
+                • `region_hl_odd_adjust`: RGB contrast step for default odd
+                  background (default 12).
+                • `expander_max_lines`: (integer, default 0) When `> 0`, gaps
+                  of at most this many hidden lines render as dimmed preview
+                  lines instead of a divider bar.
+                • `expander_signs`: `{ above = '↑', below = '↓', both = '↕' }`
+                • `virtual_treesitter`: (boolean, default true) Highlight
+                  unloaded virtual slices with Treesitter string parsers.
+                • `render_header`: `fun(info, ctx): virt_lines?` custom
+                  header callback.
+                • `render_divider`: `fun(info, ctx): virt_lines?` custom
+                  divider callback.
+
+                                                      *vim.mbuf.detach_ui()*
+vim.mbuf.detach_ui({buf})
+    Detaches lazy viewport chrome from {buf} and clears `vim.mbuf.ui`
+    extmarks on it.
+
+                                                        *vim.mbuf.promote()*
+vim.mbuf.promote({buf}, {row})
+    Upgrades the virtual read-only group at 0-indexed {row} (default: cursor
+    row) to a live editable buffer group by running `bufadd()` + `bufload()`
+    and atomically replacing the group via |nvim_buf_add_slice()| with
+    `replace_group`, preserving cursors across all windows viewing {buf}.
+
+    Parameters: ~
+      • {buf}  Multibuffer handle, or 0/nil for current buffer.
+      • {row}  0-indexed multibuffer row (defaults to cursor row).
+
+    Return: ~
+        Promoted live source buffer handle, or `nil` if unavailable.
+
+                                            *vim.mbuf.enable_auto_promote()*
+vim.mbuf.enable_auto_promote({buf})
+    Installs a buffer-local |InsertEnter| autocmd on {buf} that automatically
+    calls |vim.mbuf.promote()| when entering Insert mode on a disk-backed
+    virtual slice.
+
+                                                         *vim.mbuf.expand()*
+vim.mbuf.expand({buf}, {row}, {delta_above}, {delta_below})
+    Expands the slice at 0-indexed {row} outward by {delta_above} lines above
+    and {delta_below} lines below. Works on both live slices and disk-backed
+    virtual slices (without triggering `bufload()`).
+
+    If both deltas are omitted, expands 5 lines in each direction. If only
+    {delta_above} is specified, expands symmetrically by {delta_above}.
+
+    Return: ~
+        `true` on success, `false` otherwise.
+
+                                                         *vim.mbuf.shrink()*
+vim.mbuf.shrink({buf}, {row}, {delta_above}, {delta_below})
+    Shrinks the slice at 0-indexed {row} inward by {delta_above} lines from
+    the top and {delta_below} lines from the bottom. Shrinking a slice to 0
+    lines removes it.
+
+    Return: ~
+        `true` on success, `false` otherwise.
+
+                                                 *vim.mbuf.jump_to_source()*
+vim.mbuf.jump_to_source({win}, {opts})
+    Jumps from multibuffer window {win} (default: current window) to the
+    exact source buffer, line, and column under the cursor. Loads unloaded
+    virtual files via `bufadd()` + `bufload()` when jumping. Records a
+    jumplist entry so |CTRL-O| returns to the multibuffer.
+
+    Parameters: ~
+      • {win}   Window handle, or 0/nil for current window.
+      • {opts}  Optional table: `win`, `split`, `reuse_win`.
+
+    Return: ~
+        `true` if jumped, `false` otherwise.
+
+                                               *vim.mbuf.set_hl_transform()*
+vim.mbuf.set_hl_transform({buf}, {fn})
+    Sets (or clears when {fn} is `nil`) a per-multibuffer highlight transform
+    hook for interactive pickers and dimming. `{fn}(info)` receives the
+    visible slice's render info and may return `{ hl_fn?, base_hl? }`, where
+    `base_hl` overrides the slice region background and `hl_fn(hl_group)`
+    remaps highlight groups on virtual slices.
+
+                                                     *vim.mbuf.is_loading()*
+vim.mbuf.is_loading({buf})
+    Returns `true` while {buf} has pending asynchronous |vim.uv| reads.
+
+                                                           *vim.mbuf.wait()*
+vim.mbuf.wait({buf}, {timeout_ms})
+    Waits up to {timeout_ms} (default 5000) for all pending asynchronous
+    virtual-slice reads in {buf} to complete. Returns `true` if all reads
+    completed before the timeout.
+
+                                                    *vim.mbuf.clear_cache()*
+vim.mbuf.clear_cache({path})
+    Evicts {path} (or clears all entries when omitted) from the internal
+    32 MB file-reader LRU cache and virtual Treesitter highlight caches.
+
+==============================================================================
+UI CHROME & HIGHLIGHTS                             *mbuf-ui* *mbuf-highlights*
+
+The default UI attaches via a single shared decoration provider in namespace
+`vim.mbuf.ui` (plus |WinScrolled|/|WinResized| updates). It only queries
+visible slice boundaries in O(log S) time using |nvim_buf_get_slice_info()|.
+
+Custom `render_header(info, ctx)` and `render_divider(info, ctx)` callbacks
+receive:
+• `info`: All fields from |nvim_buf_get_slice_info()|, plus `display_name`,
+  `modified`, and `is_last_slice` (and for dividers: `direction`, `count`,
+  `gap_start`).
+• `ctx`: `{ buf, win, width, textoff, opts }`.
+
+Callbacks return a `virt_lines` list (same format as `virt_lines` in
+|nvim_buf_set_extmark()|), a plain string, a list of strings, or `nil`/`{}`
+to omit the element.
+
+Default highlight groups (all created with `default = true`):
+
+                                                         *hl-MultibufHeader*
+MultibufHeader          Group header banner line (links to `TabLine`).
+                                                 *hl-MultibufHeaderModified*
+MultibufHeaderModified  `[+]` modified badge in group headers (links to
+                        `WarningMsg`).
+                                                        *hl-MultibufDivider*
+MultibufDivider         Hidden-line divider bars (`↑`/`↓`/`↕`, links to
+                        `Folded`).
+                                                     *hl-MultibufGapPreview*
+MultibufGapPreview      Dimmed preview lines when `expander_max_lines > 0`
+                        (links to `Comment`).
+                                                     *hl-MultibufRegionEven*
+MultibufRegionEven      Background shading for even slices (links to `Normal`).
+                                                      *hl-MultibufRegionOdd*
+MultibufRegionOdd       Alternating background shading for odd slices
+                        (subtle background contrast from `Normal`, or links
+                        to `CursorLine`).
+
+==============================================================================
+FILETYPE PLUGIN                                              *mbuf-ftplugin*
+
+When `'filetype'` is `"multibuffer"`, `runtime/ftplugin/multibuffer.lua`
+defines the following buffer-local mappings (unless `g:no_plugin_maps` or
+`g:no_multibuffer_maps` is set):
+
+  `<CR>`  Jump to the source buffer and cursor position
+          (|vim.mbuf.jump_to_source()|).
+  `]]`    Jump to the start of the next slice group.
+  `[[`    Jump to the start of the previous slice group.
+
+ vim:tw=78:ts=8:ft=help:norl:

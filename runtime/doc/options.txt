@@ -1286,6 +1286,9 @@ A jump table for the options with a short description can be found at |Q_op|.
 			use by plugins. |prompt-buffer|
 	  quickfix	List of errors |:cwindow| or locations |:lwindow|
 	  terminal	|terminal-emulator| buffer
+	  mbuf		Multibuffer composing slices from other buffers or
+			virtual lines (do not set this manually; use
+			|nvim_create_mbuf()| or |nvim_buf_set_mbuf()|). |mbuf|
 
 	This option is used together with 'bufhidden' and 'swapfile' to
 	specify special kinds of buffers.   See |special-buffers|.
