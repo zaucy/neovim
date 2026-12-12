@@ -88,8 +88,10 @@ M.defaults = {
 --- @field opts vim.mbuf.UIOpts
 --- @field user_opts vim.mbuf.UIOpts
 --- @field hl_transform? vim.mbuf.HlTransformFn
---- @field marks table<integer, { above_id?: integer, above_sig?: string, below_id?: integer, below_sig?: string }>
+--- @field marks table<integer, { above_id?: integer, above_sig?: string, above_count?: integer, below_id?: integer, below_sig?: string }>
 --- @field win_ranges table<integer, { top: integer, bot: integer, width: integer }>
+--- @field topfill_revealed table<integer, integer>
+--- @field topfill_scheduled table<integer, boolean>
 --- @field last_tick integer
 --- @field meta_version integer
 
@@ -389,10 +391,18 @@ end
 --- @param p_bot integer
 --- @param touched_rows table<integer, boolean>
 local function prune_stale_marks(buf, state, cur_win, p_top, p_bot, touched_rows)
-  -- Drop closed or repurposed windows from win_ranges
+  -- Drop closed or repurposed windows from win_ranges and topfill tracking
   for w in pairs(state.win_ranges) do
     if w ~= cur_win and (not api.nvim_win_is_valid(w) or api.nvim_win_get_buf(w) ~= buf) then
       state.win_ranges[w] = nil
+      state.topfill_revealed[w] = nil
+      state.topfill_scheduled[w] = nil
+    end
+  end
+  for w in pairs(state.topfill_revealed) do
+    if w ~= cur_win and (not api.nvim_win_is_valid(w) or api.nvim_win_get_buf(w) ~= buf) then
+      state.topfill_revealed[w] = nil
+      state.topfill_scheduled[w] = nil
     end
   end
 
@@ -409,6 +419,76 @@ local function prune_stale_marks(buf, state, cur_win, p_top, p_bot, touched_rows
         pcall(del_extmark, buf, ui_ns, entry.below_id)
       end
       state.marks[row] = nil
+    end
+  end
+end
+
+--- Reveal row-0 `virt_lines_above` chrome (group header + top hidden-line divider)
+--- by adjusting `w_topfill` on `win` when at `topline == 1`.
+--- MUST NEVER be invoked synchronously inside `on_win`.
+--- @param win integer
+--- @param buf integer
+--- @param force? boolean
+local function maybe_reveal_row0_topfill(win, buf, force)
+  local state = attached[buf]
+  if not state or not api.nvim_buf_is_valid(buf) then
+    return
+  end
+  if not win or win == 0 or not api.nvim_win_is_valid(win) then
+    return
+  end
+  if api.nvim_win_get_buf(win) ~= buf then
+    return
+  end
+
+  local above_count = state.marks[0] and state.marks[0].above_count or 0
+  if above_count <= 0 then
+    return
+  end
+
+  local max_fill = math.max(0, api.nvim_win_get_height(win) - 1)
+  local target_fill = math.min(above_count, max_fill)
+  local prev = state.topfill_revealed[win]
+  if not force and prev ~= nil and above_count <= prev then
+    return
+  end
+  if target_fill <= 0 then
+    return
+  end
+
+  local applied = false
+  local clamped_fill = 0
+
+  api.nvim_win_call(win, function()
+    local view = vim.fn.winsaveview()
+    local ok_th, th = pcall(api.nvim_win_text_height, win, { start_row = 0, end_row = 0 })
+    if not ok_th or type(th) ~= 'table' then
+      return
+    end
+    local actual_fill = math.max(0, tonumber(th.fill) or 0)
+    clamped_fill = math.min(target_fill, actual_fill)
+    if clamped_fill <= 0 then
+      return
+    end
+
+    local should_apply = false
+    if force then
+      should_apply = (view.topline == 1 and view.topfill < clamped_fill)
+    elseif prev == nil then
+      should_apply = (view.topline == 1 and view.topfill == 0)
+    elseif above_count > prev then
+      should_apply = (view.topline == 1 and view.topfill == prev and clamped_fill > prev)
+    end
+
+    if should_apply then
+      vim.fn.winrestview({ topline = 1, topfill = clamped_fill })
+      applied = true
+    end
+  end)
+
+  if clamped_fill > 0 then
+    if applied or prev == nil or force or clamped_fill > prev then
+      state.topfill_revealed[win] = clamped_fill
     end
   end
 end
@@ -491,6 +571,8 @@ local function render_viewport(win, buf, topline, botline, emit_ephemeral)
       api.nvim_buf_clear_namespace(buf, ui_ns, 0, -1)
       state.marks = {}
     end
+    state.topfill_revealed = {}
+    state.topfill_scheduled = {}
     return
   end
 
@@ -584,13 +666,25 @@ local function render_viewport(win, buf, topline, botline, emit_ephemeral)
               priority = CHROME_PRIORITY,
             })
             mark.above_sig = sig
+            mark.above_count = #combined
           else
             if mark.above_id then
               pcall(del_extmark, buf, ui_ns, mark.above_id)
               mark.above_id = nil
             end
             mark.above_sig = sig
+            mark.above_count = 0
           end
+        end
+      else
+        local mark = state.marks[s_start]
+        if mark then
+          if mark.above_id then
+            pcall(del_extmark, buf, ui_ns, mark.above_id)
+            mark.above_id = nil
+          end
+          mark.above_sig = nil
+          mark.above_count = 0
         end
       end
     end
@@ -693,6 +787,25 @@ local function render_viewport(win, buf, topline, botline, emit_ephemeral)
   end
 
   prune_stale_marks(buf, state, win, p_top, p_bot, touched_rows)
+
+  if
+    emit_ephemeral
+    and win_valid
+    and state.topfill_revealed[win] == nil
+    and not state.topfill_scheduled[win]
+    and state.marks[0]
+    and (state.marks[0].above_count or 0) > 0
+    and api.nvim_win_get_height(win) > 1
+  then
+    state.topfill_scheduled[win] = true
+    vim.schedule(function()
+      local cur = attached[buf]
+      if cur then
+        cur.topfill_scheduled[win] = nil
+      end
+      maybe_reveal_row0_topfill(win, buf, false)
+    end)
+  end
 end
 
 -- ---------------------------------------------------------------------------
@@ -718,6 +831,7 @@ function M.refresh(buf, force)
       local top = math.max(0, vim.fn.line('w0', win) - 1)
       local bot = math.max(top, vim.fn.line('w$', win) - 1)
       render_viewport(win, buf, top, bot, false)
+      maybe_reveal_row0_topfill(win, buf, false)
     end
   end
 
@@ -766,17 +880,27 @@ local function ensure_provider()
   -- materialized promptly on scroll/resize (and before `w_topfill` settles).
   api.nvim_create_autocmd({ 'WinScrolled', 'WinResized', 'BufWinEnter' }, {
     group = augroup,
-    callback = function()
+    callback = function(args)
       if next(attached) == nil then
         return
       end
+      local is_buf_win_enter = args.event == 'BufWinEnter'
+      local enter_buf = is_buf_win_enter and args.buf or nil
+      local enter_win = is_buf_win_enter and api.nvim_get_current_win() or nil
       for _, win in ipairs(api.nvim_list_wins()) do
         if api.nvim_win_is_valid(win) then
           local buf = api.nvim_win_get_buf(win)
-          if attached[buf] then
+          local state = attached[buf]
+          if state then
+            if is_buf_win_enter and buf == enter_buf and win == enter_win then
+              state.topfill_revealed[win] = nil
+            end
             local top = math.max(0, vim.fn.line('w0', win) - 1)
             local bot = math.max(top, vim.fn.line('w$', win) - 1)
             render_viewport(win, buf, top, bot, false)
+            if is_buf_win_enter and buf == enter_buf then
+              maybe_reveal_row0_topfill(win, buf, false)
+            end
           end
         end
       end
@@ -851,6 +975,8 @@ function M.attach(buf, opts)
     hl_transform = prev and prev.hl_transform or nil,
     marks = {},
     win_ranges = {},
+    topfill_revealed = {},
+    topfill_scheduled = {},
     last_tick = -1,
     meta_version = (prev and prev.meta_version or 0) + 1,
   }
@@ -874,6 +1000,14 @@ function M.is_attached(buf)
   return attached[buf] ~= nil
 end
 
+--- Reveal row-0 `virt_lines_above` chrome via `w_topfill` on `win` if applicable.
+--- @param win integer
+--- @param buf integer
+--- @param force? boolean
+function M.reveal_topfill(win, buf, force)
+  maybe_reveal_row0_topfill(win, buf, force == true)
+end
+
 --- Set or clear the per-multibuffer `hl_transform` callback.
 --- @param buf integer
 --- @param fn? vim.mbuf.HlTransformFn
@@ -885,7 +1019,7 @@ function M.set_hl_transform(buf, fn)
   if state then
     state.hl_transform = fn
     if api.nvim_buf_is_valid(buf) then
-      pcall(vim.cmd.redraw)
+      pcall(api.nvim__redraw, { buf = buf, valid = false })
     end
   end
 end

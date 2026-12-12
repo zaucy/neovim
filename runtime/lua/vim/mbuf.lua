@@ -1182,6 +1182,7 @@ function M.open(items, opts)
   if target_win then
     api.nvim_win_set_buf(target_win, buf)
     ui.refresh(buf, false)
+    ui.reveal_topfill(target_win, buf, true)
   end
 
   -- Kick off async `vim.uv` reads for remaining unloaded files
