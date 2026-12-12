@@ -29,6 +29,7 @@
 #include "nvim/charset.h"
 #include "nvim/cmdexpand_defs.h"
 #include "nvim/cmdhist.h"
+#include "nvim/context.h"
 #include "nvim/cursor.h"
 #include "nvim/decoration.h"
 #include "nvim/dialog.h"
@@ -272,6 +273,11 @@ void ex_align(exarg_T *eap)
     }
   }
 
+  if (buf_is_slice(curbuf)
+      && !slice_check_range(curbuf, eap->line1, eap->line2, false, NULL)) {
+    return;
+  }
+
   if (u_save((linenr_T)(eap->line1 - 1), (linenr_T)(eap->line2 + 1)) == FAIL) {
     return;
   }
@@ -438,13 +444,10 @@ void ex_sort(exarg_T *eap)
     return;
   }
 
-  if (buf_is_slice(curbuf)) {
-    buf_interval_T *it1 = slice_find_interval(curbuf, eap->line1, NULL);
-    buf_interval_T *it2 = slice_find_interval(curbuf, eap->line2, NULL);
-    if (it1 == NULL || it2 == NULL || it1 != it2) {
-      emsg(_("Cannot sort across slice boundaries"));
-      return;
-    }
+  if (buf_is_slice(curbuf)
+      && !slice_check_range(curbuf, eap->line1, eap->line2, false,
+                            _("Cannot sort across slice boundaries"))) {
+    return;
   }
 
   if (u_save((linenr_T)(eap->line1 - 1), (linenr_T)(eap->line2 + 1)) == FAIL) {
@@ -723,6 +726,12 @@ void ex_uniq(exarg_T *eap)
     return;
   }
 
+  if (buf_is_slice(curbuf)
+      && !slice_check_range(curbuf, eap->line1, eap->line2, false,
+                            _("Cannot operate across slice boundaries"))) {
+    return;
+  }
+
   if (u_save((linenr_T)(eap->line1 - 1), (linenr_T)(eap->line2 + 1)) == FAIL) {
     return;
   }
@@ -915,16 +924,36 @@ int do_move(linenr_T line1, linenr_T line2, linenr_T dest)
     return FAIL;
   }
 
+  buf_T *slice_src_buf = NULL;
+  bufref_T slice_src_ref;
+  linenr_T slice_src_line1 = 0;
+  linenr_T slice_src_line2 = 0;
+  linenr_T slice_src_dest = 0;
+  bool dest_before_top = false;
   if (buf_is_slice(curbuf)) {
-    buf_interval_T *it1 = slice_find_interval(curbuf, line1, NULL);
+    buf_group_T *g1 = NULL;
+    buf_interval_T *it1 = slice_find_interval(curbuf, line1, &g1);
     buf_interval_T *it2 = slice_find_interval(curbuf, line2, NULL);
-    buf_interval_T *it_dest = (dest >= 1) ? slice_find_interval(curbuf, dest, NULL) : NULL;
+    dest_before_top = (it1 != NULL && dest == it1->slice_start - 1);
+    buf_interval_T *it_dest = (!dest_before_top && dest >= 1)
+                              ? slice_find_interval(curbuf, dest, NULL) : NULL;
     if (it1 == NULL || it2 == NULL || it1 != it2
-        || (dest > 0 && it_dest != it1)
-        || (dest == 0 && (it1->slice_start != 1))) {
+        || (!dest_before_top && it_dest != it1)) {
       emsg(_("Cannot move across slice boundaries"));
       return FAIL;
     }
+    SliceRangeStatus st = slice_group_modify_status(g1);
+    if (st != kSliceRangeOk) {
+      slice_emit_range_error(st, NULL);
+      return FAIL;
+    }
+    slice_src_buf = g1->src_buf;
+    set_bufref(&slice_src_ref, slice_src_buf);
+    slice_src_line1 = it1->src_start + (line1 - it1->slice_start);
+    slice_src_line2 = it1->src_start + (line2 - it1->slice_start);
+    slice_src_dest = dest_before_top
+                     ? (it1->src_start - 1)
+                     : (it1->src_start + (dest - it1->slice_start));
   }
 
   // Do nothing if we are not actually moving any lines.  This will prevent
@@ -947,7 +976,8 @@ int do_move(linenr_T line1, linenr_T line2, linenr_T dest)
 
   // First we copy the old text to its new location -- webb
   // Also copy the flag that ":global" command uses.
-  if (u_save(dest, dest + 1) == FAIL) {
+  int move_anchor = dest_before_top ? kSliceAppendBefore : kSliceAppendAfter;
+  if (u_save_anchor(dest, dest + 1, move_anchor) == FAIL) {
     return FAIL;
   }
 
@@ -955,7 +985,8 @@ int do_move(linenr_T line1, linenr_T line2, linenr_T dest)
   linenr_T extra;      // Num lines added before line1
   for (extra = 0, l = line1; l <= line2; l++) {
     char *str = xstrnsave(ml_get(l + extra), (size_t)ml_get_len(l + extra));
-    ml_append(dest + l - line1, str, 0, false);
+    int app_anchor = (l == line1) ? move_anchor : kSliceAppendAfter;
+    ml_append_anchor(dest + l - line1, str, 0, false, app_anchor);
     xfree(str);
     if (dest < line1) {
       extra++;
@@ -976,6 +1007,9 @@ int do_move(linenr_T line1, linenr_T line2, linenr_T dest)
   // And Finally we adjust the marks we put at the end of the file back to
   // their final destination at the new text position -- webb
   linenr_T last_line = curbuf->b_ml.ml_line_count;  // Last line in file after adding new text
+  if (slice_src_buf != NULL) {
+    curbuf->b_slices->suppress_mark_forward = true;
+  }
   mark_adjust_nofold(line1, line2, last_line - line2, 0, kExtmarkNOOP);
 
   disable_fold_update++;
@@ -1014,6 +1048,24 @@ int do_move(linenr_T line1, linenr_T line2, linenr_T dest)
   }
   mark_adjust_nofold(last_line - num_lines + 1, last_line,
                      -(last_line - dest - extra), 0, kExtmarkNOOP);
+  if (slice_src_buf != NULL) {
+    curbuf->b_slices->suppress_mark_forward = false;
+    if (bufref_valid(&slice_src_ref) && slice_src_buf->b_ml.ml_mfp != NULL) {
+      linenr_T src_last_line = slice_src_buf->b_ml.ml_line_count;
+      mark_adjust_buf(slice_src_buf, slice_src_line1, slice_src_line2,
+                      src_last_line - slice_src_line2, 0, false, kMarkAdjustNormal, kExtmarkNOOP);
+      if (slice_src_dest >= slice_src_line2) {
+        mark_adjust_buf(slice_src_buf, slice_src_line2 + 1, slice_src_dest, -num_lines, 0, false,
+                        kMarkAdjustNormal, kExtmarkNOOP);
+      } else {
+        mark_adjust_buf(slice_src_buf, slice_src_dest + 1, slice_src_line1 - 1, num_lines, 0, false,
+                        kMarkAdjustNormal, kExtmarkNOOP);
+      }
+      mark_adjust_buf(slice_src_buf, src_last_line - num_lines + 1, src_last_line,
+                      -(src_last_line - slice_src_dest - extra), 0, false,
+                      kMarkAdjustNormal, kExtmarkNOOP);
+    }
+  }
 
   disable_fold_update++;
   changed_lines(curbuf, last_line - num_lines + 1, 0, last_line + 1, -extra, false);
@@ -1073,14 +1125,22 @@ void ex_copy(linenr_T line1, linenr_T line2, linenr_T n)
     curbuf->b_op_start.col = curbuf->b_op_end.col = 0;
   }
 
+  bool dest_before_top = false;
   if (buf_is_slice(curbuf)) {
-    buf_interval_T *it1 = slice_find_interval(curbuf, line1, NULL);
+    buf_group_T *g1 = NULL;
+    buf_interval_T *it1 = slice_find_interval(curbuf, line1, &g1);
     buf_interval_T *it2 = slice_find_interval(curbuf, line2, NULL);
-    buf_interval_T *it_n = (n >= 1) ? slice_find_interval(curbuf, n, NULL) : NULL;
+    dest_before_top = (it1 != NULL && n == it1->slice_start - 1);
+    buf_interval_T *it_n = (!dest_before_top && n >= 1)
+                           ? slice_find_interval(curbuf, n, NULL) : NULL;
     if (it1 == NULL || it2 == NULL || it1 != it2
-        || (n > 0 && it_n != it1)
-        || (n == 0 && (it1->slice_start != 1))) {
+        || (!dest_before_top && it_n != it1)) {
       emsg(_("Cannot copy across slice boundaries"));
+      return;
+    }
+    SliceRangeStatus st = slice_group_modify_status(g1);
+    if (st != kSliceRangeOk) {
+      slice_emit_range_error(st, NULL);
       return;
     }
   }
@@ -1094,15 +1154,19 @@ void ex_copy(linenr_T line1, linenr_T line2, linenr_T n)
   // curwin->w_cursor.lnum = destination (while copying)
   // line1 = start of source (while copying)
   // line2 = end of source (while copying)
-  if (u_save(n, n + 1) == FAIL) {
+  int copy_anchor = dest_before_top ? kSliceAppendBefore : kSliceAppendAfter;
+  if (u_save_anchor(n, n + 1, copy_anchor) == FAIL) {
     return;
   }
 
   curwin->w_cursor.lnum = n;
+  bool first_copy = true;
   while (line1 <= line2) {
     // need to make a copy because the line will be unlocked within ml_append()
     char *p = xstrnsave(ml_get(line1), (size_t)ml_get_len(line1));
-    ml_append(curwin->w_cursor.lnum, p, 0, false);
+    ml_append_anchor(curwin->w_cursor.lnum, p, 0, false,
+                     first_copy ? copy_anchor : kSliceAppendAfter);
+    first_copy = false;
     xfree(p);
 
     // situation 2: skip already copied lines
@@ -1311,6 +1375,14 @@ static void do_filter(linenr_T line1, linenr_T line2, exarg_T *eap, char *cmd, b
     return;
   }
 
+  if (do_out && buf_is_slice(curbuf)) {
+    linenr_T check_s = do_in ? line1 : (line2 == 0 ? 1 : line2);
+    linenr_T check_e = do_in ? line2 : check_s;
+    if (!slice_check_range(curbuf, check_s, check_e, false, NULL)) {
+      return;
+    }
+  }
+
   const int save_cmod_flags = cmdmod.cmod_flags;
   // Temporarily disable lockmarks since that's needed to propagate changed
   // regions of the buffer for foldUpdate(), linecount, etc.
@@ -1388,7 +1460,8 @@ static void do_filter(linenr_T line1, linenr_T line2, exarg_T *eap, char *cmd, b
   ui_cursor_goto(Rows - 1, 0);
 
   if (do_out) {
-    if (u_save(line2, (linenr_T)(line2 + 1)) == FAIL) {
+    int filt_anchor = (!do_in && line2 == 0) ? kSliceAppendBefore : kSliceAppendAfter;
+    if (u_save_anchor(line2, (linenr_T)(line2 + 1), filt_anchor) == FAIL) {
       xfree(cmd_buf);
       goto error;
     }
@@ -1876,6 +1949,120 @@ static int handle_mkdir_p_arg(exarg_T *eap, char *fname)
   return OK;
 }
 
+/// Safely write all unique dirty (or forced named) live writable backing source
+/// buffers of multibuffer `curbuf`, running all standard `do_write()` checks per source.
+static int ex_write_mbuf(exarg_T *eap)
+{
+  if (eap->append) {
+    emsg(_("Cannot append-write a multibuffer"));
+    return FAIL;
+  }
+  if (eap->line1 != 1 || eap->line2 != curbuf->b_ml.ml_line_count) {
+    emsg(_("Cannot write partial multibuffer"));
+    return FAIL;
+  }
+
+  buf_T *mbuf = curbuf;
+  bufref_T mbuf_ref;
+  set_bufref(&mbuf_ref, mbuf);
+
+  // Snapshot unique target source buffers via bufref_T so BufWritePre/Post autocmds
+  // modifying mbuf->b_slices->groups cannot skip, double-write, or UAF.
+  kvec_t(bufref_T) targets = KV_INITIAL_VALUE;
+  for (size_t i = 0; i < kv_size(mbuf->b_slices->groups); i++) {
+    buf_group_T *cg = &kv_A(mbuf->b_slices->groups, i);
+    buf_T *sbuf = cg->src_buf;
+    if (cg->is_virtual || sbuf == NULL || sbuf == mbuf || sbuf->b_ml.ml_mfp == NULL) {
+      continue;
+    }
+    bool dup = false;
+    for (size_t j = 0; j < kv_size(targets); j++) {
+      if (kv_A(targets, j).br_buf == sbuf) {
+        dup = true;
+        break;
+      }
+    }
+    if (dup || bt_dontwrite(sbuf)) {
+      continue;
+    }
+    if (bufIsChanged(sbuf) || (eap->forceit && sbuf->b_ffname != NULL)) {
+      bufref_T ref;
+      set_bufref(&ref, sbuf);
+      kv_push(targets, ref);
+    }
+  }
+
+  int overall_ret = OK;
+  for (size_t i = 0; i < kv_size(targets); i++) {
+    bufref_T ref = kv_A(targets, i);
+    if (!bufref_valid(&ref)) {
+      continue;
+    }
+    buf_T *sbuf = ref.br_buf;
+    if (sbuf->b_ml.ml_mfp == NULL || bt_dontwrite(sbuf)) {
+      continue;
+    }
+    if (sbuf->b_ffname == NULL || *sbuf->b_ffname == NUL) {
+      if (bufIsChanged(sbuf)) {
+        emsg(_(e_noname));
+        overall_ret = FAIL;
+      }
+      continue;
+    }
+
+    exarg_T sub_ea;
+    CLEAR_FIELD(sub_ea);
+    sub_ea.cmdidx = CMD_write;
+    sub_ea.forceit = eap->forceit;
+    sub_ea.force_bin = eap->force_bin;
+    sub_ea.force_ff = eap->force_ff;
+    sub_ea.force_enc = eap->force_enc;
+    sub_ea.bad_char = eap->bad_char;
+    sub_ea.mkdir_p = eap->mkdir_p;
+    sub_ea.line1 = 1;
+    sub_ea.line2 = sbuf->b_ml.ml_line_count;
+
+#ifdef UNIX
+    if (check_writable(sbuf->b_ffname) == FAIL) {
+      overall_ret = FAIL;
+      continue;
+    }
+#endif
+    if (check_readonly(&sub_ea.forceit, sbuf)) {
+      overall_ret = FAIL;
+      continue;
+    }
+    if (check_overwrite(&sub_ea, sbuf, sbuf->b_fname, sbuf->b_ffname, false) == FAIL) {
+      overall_ret = FAIL;
+      continue;
+    }
+    if (!bufref_valid(&ref) || sbuf->b_ml.ml_mfp == NULL) {
+      continue;
+    }
+    if (handle_mkdir_p_arg(&sub_ea,
+                           sbuf->b_fname != NULL ? sbuf->b_fname : sbuf->b_ffname) == FAIL) {
+      overall_ret = FAIL;
+      continue;
+    }
+
+    sub_ea.line2 = sbuf->b_ml.ml_line_count;
+    int wret = buf_write(sbuf, sbuf->b_ffname, sbuf->b_sfname, 1, sbuf->b_ml.ml_line_count,
+                         &sub_ea, false, sub_ea.forceit, true, false);
+    if (wret == FAIL) {
+      overall_ret = FAIL;
+    }
+  }
+  kv_destroy(targets);
+
+  if (bufref_valid(&mbuf_ref) && buf_is_slice(mbuf)) {
+    slice_sync_modified(mbuf);
+    if (overall_ret == OK) {
+      u_update_save_nr(mbuf);
+    }
+  }
+  return overall_ret;
+}
+
 /// Write current buffer to file "eap->arg".
 /// If "eap->append" is true, append to the file.
 ///
@@ -1894,6 +2081,11 @@ int do_write(exarg_T *eap)
     return FAIL;
   }
 
+  if (buf_is_slice(curbuf) && eap->cmdidx == CMD_saveas) {
+    emsg(_("Cannot :saveas a multibuffer"));
+    return FAIL;
+  }
+
   char *ffname = eap->arg;
   if (*ffname == NUL) {
     if (eap->cmdidx == CMD_saveas) {
@@ -1909,7 +2101,7 @@ int do_write(exarg_T *eap)
     if (free_fname != NULL) {
       ffname = free_fname;
     }
-    other = otherfile(ffname);
+    other = buf_is_slice(curbuf) ? true : otherfile(ffname);
   }
 
   // If we have a new file, put its name in the list of alternate file names.
@@ -1929,8 +2121,7 @@ int do_write(exarg_T *eap)
   }
 
   if (buf_is_slice(curbuf) && !other) {
-    retval = buf_write(curbuf, NULL, NULL, eap->line1, eap->line2,
-                       eap, eap->append, eap->forceit, true, false);
+    retval = ex_write_mbuf(eap);
     goto theend;
   }
 
@@ -2024,9 +2215,10 @@ int do_write(exarg_T *eap)
       goto theend;
     }
 
+    bool is_slice_export = buf_is_slice(curbuf);
     int name_was_missing = curbuf->b_ffname == NULL;
     retval = buf_write(curbuf, ffname, fname, eap->line1, eap->line2,
-                       eap, eap->append, eap->forceit, true, false);
+                       eap, eap->append, eap->forceit, !is_slice_export, false);
 
     // After ":saveas fname" reset 'readonly'.
     if (eap->cmdidx == CMD_saveas) {
@@ -2038,7 +2230,7 @@ int do_write(exarg_T *eap)
 
     // Change directories when the 'acd' option is set and the file name
     // got changed or set.
-    if (eap->cmdidx == CMD_saveas || name_was_missing) {
+    if (!is_slice_export && (eap->cmdidx == CMD_saveas || name_was_missing)) {
       do_autochdir();
     }
   }
@@ -2176,7 +2368,7 @@ void do_wqall(exarg_T *eap)
       no_write_message_buf(buf);
       error++;
       continue;
-    } else if (!bufIsChanged(buf) || bt_dontwrite(buf)) {
+    } else if (buf_is_slice(buf) || !bufIsChanged(buf) || bt_dontwrite(buf)) {
       continue;
     }
     // Check if there is a reason the buffer cannot be written:
@@ -2469,15 +2661,83 @@ int do_ecmd(int fnum, char *ffname, char *sfname, exarg_T *eap, linenr_T newlnum
     }
   }
 
-  // Re-editing a terminal or slice buffer: skip file reloading.
+  // Re-editing a terminal or slice buffer: handle BufReadCmd / source reload cleanly.
   if (!other_file && (curbuf->terminal || buf_is_slice(curbuf))) {
     if (buf_is_slice(curbuf)) {
-      if (apply_autocmds_exarg(EVENT_BUFREADCMD, NULL, curbuf->b_fname,
-                               false, curbuf, eap)) {
-        retval = OK;
-        goto theend;
+      bool handled = apply_autocmds_exarg(EVENT_BUFREADCMD, NULL, curbuf->b_fname,
+                                          false, curbuf, eap);
+      if (!handled) {
+        if (!(flags & ECMD_FORCEIT) && bufIsChanged(curbuf)) {
+          no_write_message();
+          retval = FAIL;
+          goto theend;
+        }
+        // Snapshot unique live file-backed source buffers and reload them from disk.
+        kvec_t(bufref_T) srcs = KV_INITIAL_VALUE;
+        for (size_t i = 0; i < kv_size(curbuf->b_slices->groups); i++) {
+          buf_group_T *g = &kv_A(curbuf->b_slices->groups, i);
+          buf_T *sbuf = g->src_buf;
+          if (g->is_virtual || sbuf == NULL || sbuf == curbuf || sbuf->b_ml.ml_mfp == NULL
+              || sbuf->b_ffname == NULL || *sbuf->b_ffname == NUL
+              || bt_dontwrite(sbuf) || bt_nofilename(sbuf)) {
+            continue;
+          }
+          bool dup = false;
+          for (size_t j = 0; j < kv_size(srcs); j++) {
+            if (kv_A(srcs, j).br_buf == sbuf) {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup) {
+            bufref_T ref;
+            set_bufref(&ref, sbuf);
+            kv_push(srcs, ref);
+          }
+        }
+        bool reloaded_any = false;
+        for (size_t i = 0; i < kv_size(srcs); i++) {
+          bufref_T ref = kv_A(srcs, i);
+          if (!bufref_valid(&ref) || ref.br_buf->b_ml.ml_mfp == NULL
+              || ref.br_buf->b_ffname == NULL) {
+            continue;
+          }
+          buf_T *sbuf = ref.br_buf;
+          // Temporarily detach `old_curbuf` so buf_freeall() inside do_ecmd()
+          // does not prune `sbuf`'s groups while reloading it in place.
+          if (bufref_valid(&old_curbuf)) {
+            slice_observer_remove(sbuf, old_curbuf.br_buf);
+          }
+          CtxSwitch cs = { 0 };
+          ctx_switch(&cs, NULL, NULL, sbuf, kCtxNoDisplay);
+          do_ecmd(0, sbuf->b_ffname, sbuf->b_sfname, NULL, ECMD_ONE,
+                  (flags & ECMD_FORCEIT) | ECMD_HIDE, curwin);
+          ctx_restore(&cs);
+          if (bufref_valid(&old_curbuf) && buf_is_slice(old_curbuf.br_buf)
+              && bufref_valid(&ref) && sbuf->b_ml.ml_mfp != NULL) {
+            slice_observer_add(sbuf, old_curbuf.br_buf);
+          }
+          reloaded_any = true;
+        }
+        kv_destroy(srcs);
+        if (bufref_valid(&old_curbuf) && buf_is_slice(curbuf)) {
+          if (reloaded_any) {
+            slice_undo_journal_clear(&curbuf->b_slices->undo_journal);
+            slice_reindex(curbuf);
+            slice_sync_modified(curbuf);
+          }
+          redraw_buf_later(curbuf, UPD_NOT_VALID);
+        }
       }
-      redraw_buf_later(curbuf, UPD_NOT_VALID);
+      if (bufref_valid(&old_curbuf) && curbuf == old_curbuf.br_buf) {
+        if (newlnum > 0) {
+          curwin->w_cursor.lnum = MIN(newlnum, curbuf->b_ml.ml_line_count);
+          check_cursor(curwin);
+        }
+        if (command != NULL) {
+          do_cmdline(command, NULL, NULL, DOCMD_VERBOSE);
+        }
+      }
     }
     check_arg_idx(curwin);  // Needed when called from do_argfile().
     maketitle();            // Title may show the arg index, e.g. "(2 of 5)".
@@ -3070,7 +3330,7 @@ static char *get_append_line(exarg_T *eap, int indent)
 }
 
 /// ":insert" and ":append", also used by ":change"
-void ex_append(exarg_T *eap)
+static void ex_append_anchor(exarg_T *eap, int initial_anchor)
 {
   char *theline;
   bool did_undo = false;
@@ -3110,6 +3370,8 @@ void ex_append(exarg_T *eap)
     lnum = 0;
   }
 
+  bool insert_before = (initial_anchor == kSliceAppendBefore && !empty) || (lnum == 0);
+
   const int save_State = State;
   State = MODE_INSERT;                   // behave like in Insert mode
   if (curbuf->b_p_iminsert == B_IMODE_LMAP) {
@@ -3144,8 +3406,9 @@ void ex_append(exarg_T *eap)
         break;
       }
     }
+    int cur_anchor = insert_before ? kSliceAppendBefore : kSliceAppendAfter;
     if ((p[0] == '.' && p[1] == NUL)
-        || (!did_undo && u_save(lnum, lnum + 1 + (empty ? 1 : 0))
+        || (!did_undo && u_save_anchor(lnum, lnum + 1 + (empty ? 1 : 0), cur_anchor)
             == FAIL)) {
       xfree(theline);
       break;
@@ -3157,7 +3420,8 @@ void ex_append(exarg_T *eap)
     }
 
     did_undo = true;
-    ml_append(lnum, theline, 0, false);
+    ml_append_anchor(lnum, theline, 0, false, cur_anchor);
+    insert_before = false;
     if (empty) {
       // there are no marks below the inserted lines
       appended_lines(lnum, 1);
@@ -3200,6 +3464,13 @@ void ex_append(exarg_T *eap)
   need_wait_return = false;     // don't use wait_return() now
 }
 
+/// ":insert" and ":append", also used by ":change"
+void ex_append(exarg_T *eap)
+{
+  int anchor = (eap->cmdidx == CMD_insert) ? kSliceAppendBefore : kSliceAppendAfter;
+  ex_append_anchor(eap, anchor);
+}
+
 /// ":change"
 void ex_change(exarg_T *eap)
 {
@@ -3209,6 +3480,18 @@ void ex_change(exarg_T *eap)
     ex_append(eap);
     return;
   }
+  bool at_slice_start = false;
+  bool keep_slice_anchor = false;
+  if (buf_is_slice(curbuf) && eap->line2 >= eap->line1) {
+    if (!slice_check_range(curbuf, eap->line1, eap->line2, false, NULL)) {
+      return;
+    }
+    buf_interval_T *it = slice_find_interval(curbuf, eap->line1, NULL);
+    if (it != NULL) {
+      at_slice_start = (eap->line1 == it->slice_start);
+      keep_slice_anchor = at_slice_start && (eap->line2 == it->slice_end);
+    }
+  }
   if (eap->line2 >= eap->line1
       && u_save(eap->line1 - 1, eap->line2 + 1) == FAIL) {
     return;
@@ -3217,6 +3500,30 @@ void ex_change(exarg_T *eap)
   // the ! flag toggles autoindent
   if (eap->forceit ? !curbuf->b_p_ai : curbuf->b_p_ai) {
     append_indent = get_indent_lnum(eap->line1);
+  }
+
+  if (keep_slice_anchor) {
+    // Delete all lines after eap->line1 first so the slice remains anchored while
+    // ex_append_anchor() inserts new lines before eap->line1, then delete the anchor.
+    linenr_T del_count = eap->line2 - eap->line1;
+    for (linenr_T i = 0; i < del_count; i++) {
+      ml_delete(eap->line1 + 1);
+    }
+    if (del_count > 0) {
+      check_cursor_lnum(curwin);
+      deleted_lines_mark(eap->line1 + 1, del_count);
+    }
+    linenr_T pre_count = curbuf->b_ml.ml_line_count;
+    eap->line2 = eap->line1;
+    ex_append_anchor(eap, kSliceAppendBefore);
+    linenr_T added = curbuf->b_ml.ml_line_count - pre_count;
+    linenr_T anchor_lnum = eap->line1 + added;
+    if (anchor_lnum >= 1 && anchor_lnum <= curbuf->b_ml.ml_line_count) {
+      ml_delete(anchor_lnum);
+      check_cursor_lnum(curwin);
+      deleted_lines_mark(anchor_lnum, 1);
+    }
+    return;
   }
 
   for (lnum = eap->line2; lnum >= eap->line1; lnum--) {
@@ -3232,7 +3539,7 @@ void ex_change(exarg_T *eap)
 
   // ":append" on the line above the deleted lines.
   eap->line2 = eap->line1;
-  ex_append(eap);
+  ex_append_anchor(eap, at_slice_start ? kSliceAppendBefore : kSliceAppendAfter);
 }
 
 void ex_z(exarg_T *eap)
@@ -4170,6 +4477,19 @@ static int do_sub(exarg_T *eap, proftime_T tm, const int cmdpreview_ns,
           }
         }
 
+        // Prevent multi-line matches (e.g. :s/\n/ /) from crossing slice boundaries.
+        if (buf_is_slice(curbuf) && nmatch > 1) {
+          linenr_T end_m = MIN(sub_firstlnum + (linenr_T)nmatch - 1,
+                               curbuf->b_ml.ml_line_count);
+          buf_interval_T *it1 = slice_find_interval(curbuf, sub_firstlnum, NULL);
+          buf_interval_T *it2 = slice_find_interval(curbuf, end_m, NULL);
+          if (it1 == NULL || it2 == NULL || it1 != it2) {
+            matchcol = (colnr_T)sub_firstline.size;
+            skip_match = true;
+            goto skip;
+          }
+        }
+
         // Save the line numbers for the preview buffer
         // NOTE: If the pattern matches a final newline, the next line will
         // be shown also, but should not be highlighted. Intentional for now.
@@ -4307,7 +4627,7 @@ static int do_sub(exarg_T *eap, proftime_T tm, const int cmdpreview_ns,
               if (u_inssub(lnum) == OK) {             // prepare for undo
                 colnr_T plen = (colnr_T)(p1 - new_start.data + 1);
                 *p1 = NUL;                            // truncate up to the CR
-                ml_append(lnum - 1, new_start.data, plen, false);
+                ml_append_anchor(lnum - 1, new_start.data, plen, false, kSliceAppendBefore);
                 mark_adjust(lnum + 1, (linenr_T)MAXLNUM, 1, 0, kExtmarkNOOP);
 
                 if (subflags.do_ask) {
@@ -4343,7 +4663,10 @@ static int do_sub(exarg_T *eap, proftime_T tm, const int cmdpreview_ns,
           int subcols = new_endcol - ((lnum == lnum_start) ? start_col : 0);
           if (!did_save) {
             // Required for Undo to work for extmarks.
-            u_save_cursor();
+            if (u_save_cursor() == FAIL) {
+              got_quit = true;
+              break;
+            }
             did_save = true;
           }
 

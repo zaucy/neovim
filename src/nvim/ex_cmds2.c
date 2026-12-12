@@ -136,7 +136,7 @@ void autowrite_all(void)
   }
 
   FOR_ALL_BUFFERS(buf) {
-    if (bufIsChanged(buf) && !buf->b_p_ro && !bt_dontwrite(buf)) {
+    if (!buf_is_slice(buf) && bufIsChanged(buf) && !buf->b_p_ro && !bt_dontwrite(buf)) {
       bufref_T bufref;
       set_bufref(&bufref, buf);
       buf_write_all(buf, false);
@@ -157,17 +157,9 @@ bool check_changed(buf_T *buf, int flags)
   set_bufref(&bufref, buf);
 
   if (buf_is_slice(buf)) {
-    if (!bufIsChanged(buf)) {
-      return false;
-    }
-    if (!forceit && (flags & CCGD_AW) && (p_aw || p_awa) && p_write) {
-      exarg_T ea;
-      CLEAR_FIELD(ea);
-      if (buf_write(buf, NULL, NULL, 1, buf->b_ml.ml_line_count,
-                    &ea, false, forceit, true, false) == OK) {
-        return false;
-      }
-    }
+    // A multibuffer is a virtual view over live source buffers; closing or
+    // abandoning the view never discards edits in the underlying source buffers.
+    return false;
   }
 
   if (!forceit
@@ -179,7 +171,7 @@ bool check_changed(buf_T *buf, int flags)
 
       if (flags & CCGD_ALLBUF) {
         FOR_ALL_BUFFERS(buf2) {
-          if (bufIsChanged(buf2) && (buf2->b_ffname != NULL)) {
+          if (!buf_is_slice(buf2) && bufIsChanged(buf2) && (buf2->b_ffname != NULL)) {
             count++;
           }
         }
@@ -255,7 +247,7 @@ void dialog_changed(buf_T *buf, bool checkall)
     // Skip readonly buffers, these need to be confirmed
     // individually.
     FOR_ALL_BUFFERS(buf2) {
-      if (bufIsChanged(buf2) && (buf2->b_ffname != NULL) && !buf2->b_p_ro) {
+      if (!buf_is_slice(buf2) && bufIsChanged(buf2) && (buf2->b_ffname != NULL) && !buf2->b_p_ro) {
         bufref_T bufref;
         set_bufref(&bufref, buf2);
 
@@ -298,6 +290,9 @@ bool dialog_close_terminal(buf_T *buf)
 /// hidden, autowriting it or unloading it.
 bool can_abandon(buf_T *buf, bool forceit)
 {
+  if (buf_is_slice(buf)) {
+    return true;
+  }
   return buf_hide(buf)
          || !bufIsChanged(buf)
          || buf->b_nwindows > 1

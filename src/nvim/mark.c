@@ -47,6 +47,7 @@
 #include "nvim/plines.h"
 #include "nvim/pos_defs.h"
 #include "nvim/quickfix.h"
+#include "nvim/slice.h"
 #include "nvim/strings.h"
 #include "nvim/tag.h"
 #include "nvim/textobject.h"
@@ -1371,6 +1372,43 @@ void mark_adjust_buf(buf_T *buf, linenr_T line1, linenr_T line2, linenr_T amount
     WinInfo *wip = kv_A(buf->b_wininfo, i);
     if (!by_term || wip->wi_mark.mark.lnum < buf->b_ml.ml_line_count) {
       ONE_ADJUST_CURSOR(&(wip->wi_mark.mark));
+    }
+  }
+
+  // Forward line mark/jumplist/qf adjustments to backing src_buf (extmarks are
+  // forwarded separately via extmark_splice_impl so kExtmarkNOOP avoids doubling).
+  if (buf_is_slice(buf) && !buf->b_slices->syncing_source_edit
+      && !buf->b_slices->suppress_mark_forward) {
+    buf_slices_T *s = buf->b_slices;
+    buf_T *src_buf = NULL;
+    linenr_T src_line1 = 0;
+    if (amount == MAXLNUM && s->last_edit_gen == s->generation
+        && s->last_edit_src_handle != 0 && s->last_edit_mbuf_lnum == line1) {
+      src_buf = handle_get_buffer(s->last_edit_src_handle);
+      src_line1 = s->last_edit_src_lnum;
+    } else {
+      int src_row = -1;
+      if (slice_get_source_row(buf, (int)line1 - 1, &src_buf, &src_row)) {
+        src_line1 = (linenr_T)(src_row + 1);
+      } else if (s->last_edit_gen == s->generation && s->last_edit_src_handle != 0
+                 && s->last_edit_mbuf_lnum == line1) {
+        src_buf = handle_get_buffer(s->last_edit_src_handle);
+        src_line1 = s->last_edit_src_lnum;
+      }
+    }
+    if (src_buf != NULL && src_buf != buf && !buf_is_slice(src_buf)
+        && src_buf->b_ml.ml_mfp != NULL && src_line1 >= 1) {
+      linenr_T src_line2;
+      if (line2 == MAXLNUM) {
+        src_line2 = MAXLNUM;
+      } else if (line2 < line1) {
+        src_line2 = src_line1 - 1;
+      } else {
+        src_line2 = src_line1 + (line2 - line1);
+      }
+      MarkAdjustMode fwd_mode = (mode == kMarkAdjustApi) ? kMarkAdjustNormal : mode;
+      mark_adjust_buf(src_buf, src_line1, src_line2, amount, amount_after,
+                      adjust_folds, fwd_mode, kExtmarkNOOP);
     }
   }
 }

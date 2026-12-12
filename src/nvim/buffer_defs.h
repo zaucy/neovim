@@ -423,15 +423,60 @@ typedef struct {
 } buf_slice_cache_T;
 
 typedef struct {
-  buf_T *src_buf;        ///< Source buffer whose undo entry was recorded
-  int64_t src_u_seq;     ///< Source buffer undo sequence number
-  linenr_T mbuf_lnum;    ///< Cursor line in mbuf at edit time
-  colnr_T mbuf_col;      ///< Cursor col in mbuf at edit time
-} mbuf_undo_entry_T;
+  linenr_T src_start;            ///< 1-based inclusive source start line
+  linenr_T src_end;              ///< 1-based inclusive source end line
+} mbuf_undo_range_T;
 
 typedef struct {
-  kvec_t(mbuf_undo_entry_T) entries;  ///< Chronological undo/redo journal across sources
-  size_t cursor;                      ///< Current position in journal
+  handle_T src_handle;           ///< Backing source buffer handle
+  char *id;                      ///< Optional group id snapshot (owned, may be NULL)
+  char *path;                    ///< Optional group path snapshot (owned, may be NULL)
+  char *filetype;                ///< Optional group filetype snapshot (owned, may be NULL)
+  bool show_lnum;                ///< Group show_lnum snapshot
+  size_t group_idx;              ///< Original group index in buf_slices_T.groups
+  kvec_t(mbuf_undo_range_T) before;  ///< Complete pre-edit (or checkpoint) interval list
+  kvec_t(mbuf_undo_range_T) after;   ///< Complete post-edit interval list (empty if pruned)
+} mbuf_undo_group_snap_T;
+
+typedef struct {
+  handle_T src_handle;           ///< Source buffer handle (safe across wipeout)
+  int seq_before;                ///< Source buffer b_u_seq_cur before transaction
+  int seq_after;                 ///< Source buffer b_u_seq_cur after transaction
+  linenr_T src_lnum;             ///< Source cursor line (1-based) at edit start
+  colnr_T src_col;               ///< Source cursor col at edit start
+} mbuf_undo_src_T;
+
+typedef struct {
+  int64_t seq;                         ///< Monotonic mbuf transaction sequence number (1-based)
+  time_t timestamp;                    ///< Transaction creation timestamp
+  int save_nr;                         ///< Non-zero if saved right after this transaction
+  linenr_T mbuf_lnum;                  ///< Mbuf cursor line before edit
+  colnr_T mbuf_col;                    ///< Mbuf cursor col before edit
+  kvec_t(mbuf_undo_src_T) srcs;        ///< Unique source buffers touched in this transaction
+  kvec_t(mbuf_undo_group_snap_T) snaps;  ///< Complete pre/post group interval snapshots
+} mbuf_undo_txn_T;
+
+typedef struct {
+  handle_T src_handle;           ///< Checkpointed source buffer handle
+  UndoCheckpoint uc;             ///< Saved undo checkpoint for source buffer
+  bool save_b_changed;           ///< Saved b_changed before checkpoint
+  int save_b_p_ma;               ///< Saved b_p_ma before checkpoint
+  pos_T save_b_op_start;         ///< Saved b_op_start before checkpoint
+  pos_T save_b_op_end;           ///< Saved b_op_end before checkpoint
+} mbuf_undo_cp_src_T;
+
+typedef struct {
+  kvec_t(mbuf_undo_txn_T) txns;              ///< Chronological committed undo/redo transactions
+  size_t cursor;                             ///< Applied txn count (0..kv_size(txns))
+  bool has_open_txn;                         ///< True while an unsynced transaction is open
+  mbuf_undo_txn_T open_txn;                  ///< Currently open (unsynced) transaction
+  int64_t next_seq;                          ///< Next transaction sequence number (starts at 1)
+  int save_nr_last;                          ///< Last save counter on this mbuf
+  bool in_checkpoint;                        ///< True while inside u_checkpoint()
+  size_t checkpoint_cursor;                  ///< Saved journal cursor during checkpoint
+  int64_t checkpoint_next_seq;               ///< Saved next_seq during checkpoint
+  kvec_t(mbuf_undo_cp_src_T) cp_srcs;        ///< Source checkpoints owned by u_checkpoint()
+  kvec_t(mbuf_undo_group_snap_T) cp_snaps;   ///< Complete live group snapshots saved at checkpoint
 } mbuf_undo_journal_T;
 
 typedef struct {
@@ -443,9 +488,16 @@ typedef struct {
   uint64_t generation;               ///< Bumped on every topology/range mutation
   bool syncing_source_edit;          ///< Per-mbuf guard against re-entrant source sync
   int slice_op_depth;                ///< Per-mbuf nesting depth for active slice_ml_* ops
+  int undo_save_depth;               ///< Per-mbuf reentrancy guard for u_savecommon
+  bool suppress_mark_forward;        ///< Suppress mark_adjust_buf auto-forward (e.g. do_move)
+  bool mut_line_pending;             ///< True when ml_get_buf_mut returned writable src line
+  handle_T last_edit_src_handle;     ///< Source buffer handle of last delegated ml_* op
+  linenr_T last_edit_mbuf_lnum;      ///< 1-based mbuf line of last delegated ml_* op
+  linenr_T last_edit_src_lnum;       ///< 1-based src_buf line of last delegated ml_* op
+  uint64_t last_edit_gen;            ///< Generation tag when last_edit_* was recorded
   char *mut_scratch;                 ///< Writable scratch for rejected ml_get_buf_mut() calls
   size_t mut_scratch_cap;            ///< Allocated capacity of mut_scratch
-  mbuf_undo_journal_T undo_journal;  ///< Undo journal placeholder for Commit 2
+  mbuf_undo_journal_T undo_journal;  ///< Multi-file undo/redo transaction journal
 } buf_slices_T;
 
 struct file_buffer {

@@ -31,6 +31,7 @@
 #include "nvim/path.h"
 #include "nvim/pos_defs.h"
 #include "nvim/sign.h"
+#include "nvim/slice.h"
 #include "nvim/strings.h"
 #include "nvim/types_defs.h"
 #include "nvim/undo.h"
@@ -172,6 +173,31 @@ static void set_buffer_lines(buf_T *buf, linenr_T lnum_arg, bool append, typval_
     line = typval_tostring(lines, false);
   }
 
+  if (buf_is_slice(curbuf)) {
+    linenr_T check_start;
+    linenr_T check_end;
+    if (append) {
+      check_start = (lnum_arg == 0) ? 1 : lnum_arg;
+      check_end = check_start;
+    } else if (lnum > curbuf->b_ml.ml_line_count + 1) {
+      xfree(line);
+      rettv->vval.v_number = 1;
+      goto cleanup;
+    } else if (lnum == curbuf->b_ml.ml_line_count + 1) {
+      check_start = curbuf->b_ml.ml_line_count;
+      check_end = check_start;
+    } else {
+      linenr_T cnt = (l != NULL) ? (linenr_T)tv_list_len(l) : 1;
+      check_start = lnum;
+      check_end = MIN(lnum + cnt - 1, curbuf->b_ml.ml_line_count);
+    }
+    if (!slice_check_range(curbuf, check_start, check_end, false, NULL)) {
+      xfree(line);
+      rettv->vval.v_number = 1;
+      goto cleanup;
+    }
+  }
+
   // Default result is zero == OK.
   while (true) {
     if (lines->v_type == VAR_LIST) {
@@ -207,11 +233,15 @@ static void set_buffer_lines(buf_T *buf, linenr_T lnum_arg, bool append, typval_
         }
         rettv->vval.v_number = 0;  // OK
       }
-    } else if (added > 0 || u_save(lnum - 1, lnum) == OK) {
-      // append the line.
-      added++;
-      if (ml_append(lnum - 1, line, 0, false) == OK) {
-        rettv->vval.v_number = 0;  // OK
+    } else {
+      int app_anchor = (append && lnum_arg == 0 && added == 0)
+                       ? kSliceAppendBefore : kSliceAppendAfter;
+      if (added > 0 || u_save_anchor(lnum - 1, lnum, app_anchor) == OK) {
+        // append the line.
+        added++;
+        if (ml_append_anchor(lnum - 1, line, 0, false, app_anchor) == OK) {
+          rettv->vval.v_number = 0;  // OK
+        }
       }
     }
 
@@ -631,6 +661,10 @@ void f_deletebufline(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
 
   if (last > curbuf->b_ml.ml_line_count) {
     last = curbuf->b_ml.ml_line_count;
+  }
+  if (buf_is_slice(curbuf)
+      && !slice_check_range(curbuf, first, last, false, NULL)) {
+    goto cleanup;
   }
   const int count = last - first + 1;
 

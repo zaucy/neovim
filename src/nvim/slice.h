@@ -9,6 +9,16 @@ typedef enum {
   kSliceAppendBefore = 1,  ///< Insert before lnum + 1 (e.g. `O` at slice boundary)
 } SliceAppendAnchor;
 
+typedef enum {
+  kSliceRangeOk = 0,
+  kSliceRangeEmpty = 1,
+  kSliceRangeCrossBoundary = 2,
+  kSliceRangeVirtual = 3,
+  kSliceRangeUnloaded = 4,
+  kSliceRangeTerminal = 5,
+  kSliceRangeNotModifiable = 6,
+} SliceRangeStatus;
+
 #include "slice.h.generated.h"
 
 static inline bool buf_is_slice(const buf_T *buf)

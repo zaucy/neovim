@@ -114,33 +114,38 @@ void change_warning(buf_T *buf, int col)
 void changed(buf_T *buf)
 {
   if (!buf->b_changed) {
-    int save_msg_scroll = msg_scroll;
+    if (buf_is_slice(buf) && !slice_any_source_dirty(buf)) {
+      // A slice buffer only reflects dirty writable source buffers; avoid
+      // oscillating b_changed / BufModifiedSet when editing nofile sources.
+    } else {
+      int save_msg_scroll = msg_scroll;
 
-    // Give a warning about changing a read-only file.  This may also
-    // check-out the file, thus change "curbuf"!
-    change_warning(buf, 0);
+      // Give a warning about changing a read-only file.  This may also
+      // check-out the file, thus change "curbuf"!
+      change_warning(buf, 0);
 
-    // Create a swap file if that is wanted.
-    // Don't do this for "nofile", "nowrite", and "mbuf" buffer types.
-    if (buf->b_may_swap && !bt_dontwrite(buf) && !bt_mbuf(buf) && !buf_is_slice(buf)) {
-      bool save_need_wait_return = need_wait_return;
+      // Create a swap file if that is wanted.
+      // Don't do this for "nofile", "nowrite", and "mbuf" buffer types.
+      if (buf->b_may_swap && !bt_dontwrite(buf) && !bt_mbuf(buf) && !buf_is_slice(buf)) {
+        bool save_need_wait_return = need_wait_return;
 
-      need_wait_return = false;
-      ml_open_file(buf);
+        need_wait_return = false;
+        ml_open_file(buf);
 
-      // The ml_open_file() can cause an ATTENTION message.
-      // Wait two seconds, to make sure the user reads this unexpected
-      // message.  Since we could be anywhere, call wait_return() now,
-      // and don't let the emsg() set msg_scroll.
-      if (need_wait_return && emsg_silent == 0 && !in_assert_fails && !ui_has(kUIMessages)) {
-        msg_delay(2002, true);
-        wait_return(true);
-        msg_scroll = save_msg_scroll;
-      } else {
-        need_wait_return = save_need_wait_return;
+        // The ml_open_file() can cause an ATTENTION message.
+        // Wait two seconds, to make sure the user reads this unexpected
+        // message.  Since we could be anywhere, call wait_return() now,
+        // and don't let the emsg() set msg_scroll.
+        if (need_wait_return && emsg_silent == 0 && !in_assert_fails && !ui_has(kUIMessages)) {
+          msg_delay(2002, true);
+          wait_return(true);
+          msg_scroll = save_msg_scroll;
+        } else {
+          need_wait_return = save_need_wait_return;
+        }
       }
+      changed_internal(buf);
     }
-    changed_internal(buf);
   }
   buf_inc_changedtick(buf);
 
@@ -256,6 +261,12 @@ void changed_lines_invalidate_buf(buf_T *buf, linenr_T lnum, colnr_T col, linenr
 /// Careful: may trigger autocommands that reload the buffer.
 static void changed_common(buf_T *buf, linenr_T lnum, colnr_T col, linenr_T lnume, linenr_T xtra)
 {
+  // Flush & forward any in-place ml_get_buf_mut() edits (e.g. `r`/`~`/`gu`) to src_buf
+  // before marking `buf` changed so src_buf changedtick/on_lines/b_changed stay in sync.
+  if (buf_is_slice(buf) && buf->b_slices->mut_line_pending) {
+    slice_on_mbuf_mut_changed(buf, lnum, col, lnume);
+  }
+
   // mark the buffer as modified
   changed(buf);
 
@@ -975,7 +986,7 @@ int del_bytes(colnr_T count, bool fixpos_arg, bool use_delcombine)
 
   // If the old line has been allocated the deletion can be done in the
   // existing line. Otherwise a new line has to be allocated.
-  bool alloc_newp = !ml_line_alloced();     // check if oldp was allocated
+  bool alloc_newp = buf_is_slice(curbuf) || !ml_line_alloced();  // check if oldp was allocated
   char *newp;
   if (!alloc_newp) {
     ml_add_deleted_len(curbuf->b_ml.ml_line_ptr, oldlen);
@@ -1705,7 +1716,8 @@ bool open_line(int dir, int flags, int second_line_indent, bool *did_do_comment)
     curwin->w_cursor.lnum--;
   }
   if ((State & VREPLACE_FLAG) == 0 || old_cursor.lnum >= orig_line_count) {
-    if (ml_append(curwin->w_cursor.lnum, p_extra, 0, false) == FAIL) {
+    if (ml_append_anchor(curwin->w_cursor.lnum, p_extra, 0, false,
+                         dir == BACKWARD ? kSliceAppendBefore : kSliceAppendAfter) == FAIL) {
       goto theend;
     }
     // Postpone calling changed_lines(), because it would mess up folding

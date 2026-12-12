@@ -86,6 +86,7 @@
 #include "nvim/quickfix.h"
 #include "nvim/register.h"
 #include "nvim/search.h"
+#include "nvim/slice.h"
 #include "nvim/spell.h"
 #include "nvim/spell_defs.h"
 #include "nvim/spellfile.h"
@@ -5786,8 +5787,10 @@ static void n_opencmd(cmdarg_T *cap)
   }
   // trigger TextChangedI for the 'o/O' command
   curbuf->b_last_changedtick_i = buf_get_changedtick(curbuf);
-  if (u_save(curwin->w_cursor.lnum - (cap->cmdchar == 'O' ? 1 : 0),
-             curwin->w_cursor.lnum + (cap->cmdchar == 'o' ? 1 : 0))
+  const int open_anchor = (cap->cmdchar == 'O') ? kSliceAppendBefore : kSliceAppendAfter;
+  if (u_save_anchor(curwin->w_cursor.lnum - (cap->cmdchar == 'O' ? 1 : 0),
+                    curwin->w_cursor.lnum + (cap->cmdchar == 'o' ? 1 : 0),
+                    open_anchor)
       && open_line(cap->cmdchar == 'O' ? BACKWARD : FORWARD,
                    has_format_option(kFoOpenComs) ? OPENLINE_DO_COM : 0,
                    0, NULL)) {
@@ -6583,6 +6586,15 @@ static void nv_put_opt(cmdarg_T *cap, bool fix_indent)
   }
   bool vatom_prepped = false;
   if (Visual.active) {
+    if (buf_is_slice(curbuf)) {
+      linenr_T v_start = MIN(Visual.start.lnum, curwin->w_cursor.lnum);
+      linenr_T v_end = MAX(Visual.start.lnum, curwin->w_cursor.lnum);
+      if (!slice_check_range(curbuf, v_start, v_end, false, NULL)) {
+        end_visual_mode();
+        clearopbeep(cap->oap);
+        return;
+      }
+    }
     // Visual-mode put: complete the visual atom ("viw" + "p").
     vatom_prepped = atom_visual_end((CmdSpec){ .regname = cap->oap->regname, .count = cap->count0,
                                                .cmd = cap->cmdchar, .cmd2 = cap->nchar }, true);

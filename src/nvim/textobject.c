@@ -25,6 +25,7 @@
 #include "nvim/option_vars.h"
 #include "nvim/pos_defs.h"
 #include "nvim/search.h"
+#include "nvim/slice.h"
 #include "nvim/strings.h"
 #include "nvim/textobject.h"
 #include "nvim/vim_defs.h"
@@ -800,6 +801,11 @@ int current_sent(oparg_T *oap, int count, bool include)
 
   pos_T start_pos = curwin->w_cursor;
   pos_T pos = start_pos;
+  linenr_T min_lnum = 1;
+  linenr_T max_lnum = curbuf->b_ml.ml_line_count;
+  if (buf_is_slice(curbuf)) {
+    slice_get_bounds(curbuf, start_pos.lnum, &min_lnum, &max_lnum);
+  }
   findsent(FORWARD, 1);        // Find start of next sentence.
 
   // When the Visual area is bigger than one character: Extend it.
@@ -876,6 +882,16 @@ extend:
         curwin->w_cursor.col++;
       }
     }
+    if (buf_is_slice(curbuf)) {
+      if (curwin->w_cursor.lnum < min_lnum) {
+        curwin->w_cursor.lnum = min_lnum;
+        curwin->w_cursor.col = 0;
+      } else if (curwin->w_cursor.lnum > max_lnum) {
+        curwin->w_cursor.lnum = max_lnum;
+        colnr_T len = ml_get_len(max_lnum);
+        curwin->w_cursor.col = len > 0 ? len - 1 : 0;
+      }
+    }
     return OK;
   }
 
@@ -921,6 +937,24 @@ extend:
     }
   }
 
+  if (buf_is_slice(curbuf)) {
+    if (start_pos.lnum < min_lnum) {
+      start_pos.lnum = min_lnum;
+      start_pos.col = 0;
+    } else if (start_pos.lnum > max_lnum) {
+      start_pos.lnum = max_lnum;
+      start_pos.col = 0;
+    }
+    if (curwin->w_cursor.lnum < min_lnum) {
+      curwin->w_cursor.lnum = min_lnum;
+      curwin->w_cursor.col = 0;
+    } else if (curwin->w_cursor.lnum > max_lnum) {
+      curwin->w_cursor.lnum = max_lnum;
+      colnr_T len = ml_get_len(max_lnum);
+      curwin->w_cursor.col = len > 0 ? len - 1 : 0;
+    }
+  }
+
   if (Visual.active) {
     // Avoid getting stuck with "is" on a single space before a sentence.
     if (equalpos(start_pos, curwin->w_cursor)) {
@@ -934,10 +968,13 @@ extend:
     redraw_cmdline = true;    // show mode later
     redraw_curbuf_later(UPD_INVERTED);  // update the inversion
   } else {
-    // include a newline after the sentence, if there is one
-    if (incl(&curwin->w_cursor) == -1) {
+    // include a newline after the sentence, if there is one (staying inside slice bounds)
+    pos_T next_pos = curwin->w_cursor;
+    if (incl(&next_pos) == -1
+        || (buf_is_slice(curbuf) && next_pos.lnum > max_lnum)) {
       oap->inclusive = true;
     } else {
+      curwin->w_cursor = next_pos;
       oap->inclusive = false;
     }
     oap->start = start_pos;
@@ -962,6 +999,11 @@ int current_block(oparg_T *oap, int count, bool include, int what, int other)
   pos_T old_pos = curwin->w_cursor;
   pos_T old_end = curwin->w_cursor;           // remember where we started
   pos_T old_start = old_end;
+  linenr_T min_lnum = 1;
+  linenr_T max_lnum = curbuf->b_ml.ml_line_count;
+  if (buf_is_slice(curbuf)) {
+    slice_get_bounds(curbuf, old_pos.lnum, &min_lnum, &max_lnum);
+  }
 
   // If we start on '(', '{', ')', '}', etc., use the whole block inclusive.
   if (!Visual.active || equalpos(Visual.start, curwin->w_cursor)) {
@@ -1046,8 +1088,9 @@ int current_block(oparg_T *oap, int count, bool include, int what, int other)
         && !equalpos(start_pos, curwin->w_cursor)
         && Visual.active) {
       curwin->w_cursor = old_start;
-      decl(&curwin->w_cursor);
-      if ((pos = findmatch(NULL, what)) == NULL) {
+      if (decl(&curwin->w_cursor) == -1
+          || (buf_is_slice(curbuf) && curwin->w_cursor.lnum < min_lnum)
+          || (pos = findmatch(NULL, what)) == NULL) {
         curwin->w_cursor = old_pos;
         return FAIL;
       }
@@ -1341,14 +1384,18 @@ int current_par(oparg_T *oap, int count, bool include, int type)
   }
 
   linenr_T start_lnum = curwin->w_cursor.lnum;
+  linenr_T min_lnum = 1;
+  linenr_T max_lnum = curbuf->b_ml.ml_line_count;
+  if (buf_is_slice(curbuf)) {
+    slice_get_bounds(curbuf, start_lnum, &min_lnum, &max_lnum);
+  }
 
   // When visual area is more than one line: extend it.
   if (Visual.active && start_lnum != Visual.start.lnum) {
 extend:
     dir = start_lnum < Visual.start.lnum ? BACKWARD : FORWARD;
     for (int i = count; --i >= 0;) {
-      if (start_lnum ==
-          (dir == BACKWARD ? 1 : curbuf->b_ml.ml_line_count)) {
+      if (start_lnum == (dir == BACKWARD ? min_lnum : max_lnum)) {
         retval = FAIL;
         break;
       }
@@ -1362,8 +1409,7 @@ extend:
           break;
         }
         while (true) {
-          if (start_lnum == (dir == BACKWARD
-                             ? 1 : curbuf->b_ml.ml_line_count)) {
+          if (start_lnum == (dir == BACKWARD ? min_lnum : max_lnum)) {
             break;
           }
           if (start_is_white != linewhite(start_lnum + dir)
@@ -1377,8 +1423,7 @@ extend:
         if (!include) {
           break;
         }
-        if (start_lnum == (dir == BACKWARD
-                           ? 1 : curbuf->b_ml.ml_line_count)) {
+        if (start_lnum == (dir == BACKWARD ? min_lnum : max_lnum)) {
           break;
         }
         prev_start_is_white = start_is_white;
@@ -1391,7 +1436,7 @@ extend:
 
   // First move back to the start_lnum of the paragraph or white lines
   bool white_in_front = linewhite(start_lnum);
-  while (start_lnum > 1) {
+  while (start_lnum > min_lnum) {
     if (white_in_front) {           // stop at first white line
       if (!linewhite(start_lnum - 1)) {
         break;
@@ -1406,7 +1451,7 @@ extend:
 
   // Move past the end of any white lines.
   linenr_T end_lnum = start_lnum;
-  while (end_lnum <= curbuf->b_ml.ml_line_count && linewhite(end_lnum)) {
+  while (end_lnum <= max_lnum && linewhite(end_lnum)) {
     end_lnum++;
   }
 
@@ -1416,7 +1461,7 @@ extend:
     i--;
   }
   while (i--) {
-    if (end_lnum == curbuf->b_ml.ml_line_count) {
+    if (end_lnum == max_lnum) {
       return FAIL;
     }
 
@@ -1427,7 +1472,7 @@ extend:
     if (include || !do_white) {
       end_lnum++;
       // skip to end of paragraph
-      while (end_lnum < curbuf->b_ml.ml_line_count
+      while (end_lnum < max_lnum
              && !linewhite(end_lnum + 1)
              && !startPS(end_lnum + 1, 0, 0)) {
         end_lnum++;
@@ -1440,7 +1485,7 @@ extend:
 
     // skip to end of white lines after paragraph
     if (include || do_white) {
-      while (end_lnum < curbuf->b_ml.ml_line_count
+      while (end_lnum < max_lnum
              && linewhite(end_lnum + 1)) {
         end_lnum++;
       }
@@ -1450,7 +1495,7 @@ extend:
   // If there are no empty lines at the end, try to find some empty lines at
   // the start (unless that has been done already).
   if (!white_in_front && !linewhite(end_lnum) && include) {
-    while (start_lnum > 1 && linewhite(start_lnum - 1)) {
+    while (start_lnum > min_lnum && linewhite(start_lnum - 1)) {
       start_lnum--;
     }
   }

@@ -14,23 +14,95 @@
 #include "nvim/cursor.h"
 #include "nvim/diff.h"
 #include "nvim/drawscreen.h"
+#include "nvim/errors.h"
+#include "nvim/extmark_defs.h"
 #include "nvim/fold.h"
+#include "nvim/gettext_defs.h"
 #include "nvim/globals.h"
 #include "nvim/macros_defs.h"
 #include "nvim/mark.h"
+#include "nvim/mark_defs.h"
 #include "nvim/memline.h"
 #include "nvim/memline_defs.h"
 #include "nvim/memory.h"
+#include "nvim/message.h"
 #include "nvim/move.h"
 #include "nvim/option.h"
 #include "nvim/option_vars.h"
 #include "nvim/pos_defs.h"
 #include "nvim/slice.h"
 #include "nvim/types_defs.h"
+#include "nvim/undo.h"
 
 typedef kvec_t(handle_T) slice_handle_vec_t;
 
 #include "slice.c.generated.h"
+
+/// Free owned allocations inside a single multibuffer group snapshot.
+static void slice_undo_group_snap_free(mbuf_undo_group_snap_T *sn)
+{
+  if (sn == NULL) {
+    return;
+  }
+  XFREE_CLEAR(sn->id);
+  XFREE_CLEAR(sn->path);
+  XFREE_CLEAR(sn->filetype);
+  kv_destroy(sn->before);
+  kv_init(sn->before);
+  kv_destroy(sn->after);
+  kv_init(sn->after);
+}
+
+/// Free owned allocations inside a single multibuffer undo transaction.
+void slice_undo_txn_free(mbuf_undo_txn_T *txn)
+{
+  if (txn == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < kv_size(txn->snaps); i++) {
+    slice_undo_group_snap_free(&kv_A(txn->snaps, i));
+  }
+  kv_destroy(txn->srcs);
+  kv_init(txn->srcs);
+  kv_destroy(txn->snaps);
+  kv_init(txn->snaps);
+}
+
+/// Free saved checkpoint group snapshots in an undo journal.
+void slice_undo_cp_snaps_clear(mbuf_undo_journal_T *j)
+{
+  if (j == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < kv_size(j->cp_snaps); i++) {
+    slice_undo_group_snap_free(&kv_A(j->cp_snaps, i));
+  }
+  kv_size(j->cp_snaps) = 0;
+}
+
+/// Clear all committed and open transactions in an undo journal (keeping vectors valid).
+void slice_undo_journal_clear(mbuf_undo_journal_T *j)
+{
+  if (j == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < kv_size(j->txns); i++) {
+    slice_undo_txn_free(&kv_A(j->txns, i));
+  }
+  kv_size(j->txns) = 0;
+  if (j->has_open_txn) {
+    slice_undo_txn_free(&j->open_txn);
+    j->has_open_txn = false;
+  }
+  j->cursor = 0;
+  j->next_seq = 1;
+  j->save_nr_last = 0;
+  j->in_checkpoint = false;
+  j->checkpoint_cursor = 0;
+  j->checkpoint_next_seq = 1;
+  kv_size(j->cp_srcs) = 0;
+  slice_undo_cp_snaps_clear(j);
+}
 
 /// Allocate and initialize an empty buf_slices_T structure.
 buf_slices_T *slice_alloc(void)
@@ -39,15 +111,32 @@ buf_slices_T *slice_alloc(void)
   kv_init(s->groups);
   kv_init(s->flat);
   kv_init(s->marked_lines);
-  kv_init(s->undo_journal.entries);
+  kv_init(s->undo_journal.txns);
+  kv_init(s->undo_journal.open_txn.srcs);
+  kv_init(s->undo_journal.open_txn.snaps);
+  kv_init(s->undo_journal.cp_srcs);
+  kv_init(s->undo_journal.cp_snaps);
   s->marked_head = 0;
   s->generation = 1;
   s->cache.generation = 0;
   s->syncing_source_edit = false;
   s->slice_op_depth = 0;
+  s->undo_save_depth = 0;
+  s->suppress_mark_forward = false;
+  s->mut_line_pending = false;
+  s->last_edit_src_handle = 0;
+  s->last_edit_mbuf_lnum = 0;
+  s->last_edit_src_lnum = 0;
+  s->last_edit_gen = 0;
   s->mut_scratch = NULL;
   s->mut_scratch_cap = 0;
   s->undo_journal.cursor = 0;
+  s->undo_journal.has_open_txn = false;
+  s->undo_journal.next_seq = 1;
+  s->undo_journal.save_nr_last = 0;
+  s->undo_journal.in_checkpoint = false;
+  s->undo_journal.checkpoint_cursor = 0;
+  s->undo_journal.checkpoint_next_seq = 1;
   return s;
 }
 
@@ -175,8 +264,13 @@ void slice_clear_groups(buf_T *buf)
   kv_size(buf->b_slices->flat) = 0;
   kv_size(buf->b_slices->marked_lines) = 0;
   buf->b_slices->marked_head = 0;
+  buf->b_slices->mut_line_pending = false;
+  buf->b_slices->last_edit_src_handle = 0;
+  buf->b_slices->last_edit_gen = 0;
+  slice_undo_journal_clear(&buf->b_slices->undo_journal);
   buf->b_slices->generation++;
   buf->b_slices->cache.generation = 0;
+  u_clearline(buf);
   if (buf->b_ml.ml_mfp != NULL) {
     buf->b_ml.ml_line_count = 1;
     buf->b_ml.ml_flags |= ML_EMPTY;
@@ -201,7 +295,12 @@ void slice_clear(buf_T *buf)
   kv_destroy(buf->b_slices->groups);
   kv_destroy(buf->b_slices->flat);
   kv_destroy(buf->b_slices->marked_lines);
-  kv_destroy(buf->b_slices->undo_journal.entries);
+  slice_undo_journal_clear(&buf->b_slices->undo_journal);
+  kv_destroy(buf->b_slices->undo_journal.txns);
+  kv_destroy(buf->b_slices->undo_journal.open_txn.srcs);
+  kv_destroy(buf->b_slices->undo_journal.open_txn.snaps);
+  kv_destroy(buf->b_slices->undo_journal.cp_srcs);
+  kv_destroy(buf->b_slices->undo_journal.cp_snaps);
   XFREE_CLEAR(buf->b_slices->mut_scratch);
   buf->b_slices->mut_scratch_cap = 0;
   XFREE_CLEAR(buf->b_slices);
@@ -216,14 +315,129 @@ void slice_clear(buf_T *buf)
   buf->b_ml.ml_line_ptr = NULL;
 }
 
+/// Return detailed modification status for group `g`.
+SliceRangeStatus slice_group_modify_status(const buf_group_T *g)
+{
+  if (g == NULL) {
+    return kSliceRangeCrossBoundary;
+  }
+  if (g->is_virtual) {
+    return kSliceRangeVirtual;
+  }
+  if (g->src_buf == NULL || g->src_buf->b_ml.ml_mfp == NULL) {
+    return kSliceRangeUnloaded;
+  }
+  if (bt_terminal(g->src_buf) || g->src_buf->terminal != NULL) {
+    return kSliceRangeTerminal;
+  }
+  if (!MODIFIABLE(g->src_buf)) {
+    return kSliceRangeNotModifiable;
+  }
+  return kSliceRangeOk;
+}
+
 /// Return true if group `g` backs onto a loaded, modifiable, non-terminal live source buffer.
 bool slice_can_modify_group(const buf_group_T *g)
 {
-  return g != NULL && !g->is_virtual && g->src_buf != NULL
-         && g->src_buf->b_ml.ml_mfp != NULL
-         && MODIFIABLE(g->src_buf)
-         && !bt_terminal(g->src_buf)
-         && g->src_buf->terminal == NULL;
+  return slice_group_modify_status(g) == kSliceRangeOk;
+}
+
+/// Emit the standard error message for a failed SliceRangeStatus check.
+void slice_emit_range_error(SliceRangeStatus status, const char *cross_msg)
+{
+  switch (status) {
+  case kSliceRangeOk:
+    break;
+  case kSliceRangeEmpty:
+    emsg(_("Cannot modify empty multibuffer"));
+    break;
+  case kSliceRangeCrossBoundary:
+    emsg(cross_msg != NULL ? cross_msg : _("Cannot operate across slice boundaries"));
+    break;
+  case kSliceRangeVirtual:
+    emsg(_("Cannot modify read-only virtual slice"));
+    break;
+  case kSliceRangeUnloaded:
+    emsg(_("Source buffer is not loaded"));
+    break;
+  case kSliceRangeTerminal:
+    emsg(_("Cannot modify terminal slice"));
+    break;
+  case kSliceRangeNotModifiable:
+    emsg(_(e_modifiable));
+    break;
+  }
+}
+
+/// Validate that 1-based inclusive line range [start, end] in `buf` can be modified.
+/// When `allow_multi_slice` is false, `start` and `end` must lie in the same slice interval.
+/// When `allow_multi_slice` is true, every overlapped interval must be modifiable.
+SliceRangeStatus slice_validate_range(const buf_T *buf, linenr_T start, linenr_T end,
+                                      bool allow_multi_slice)
+{
+  if (!buf_is_slice(buf)) {
+    return kSliceRangeOk;
+  }
+  buf_slices_T *s = buf->b_slices;
+  size_t n = kv_size(s->flat);
+  if (n == 0) {
+    return kSliceRangeEmpty;
+  }
+  if (start < 1 || end < start || end > buf->b_ml.ml_line_count) {
+    return kSliceRangeCrossBoundary;
+  }
+
+  buf_slice_entry_T *e1 = slice_find_flat(buf, start);
+  buf_slice_entry_T *e2 = slice_find_flat(buf, end);
+  if (e1 == NULL || e2 == NULL) {
+    return kSliceRangeCrossBoundary;
+  }
+  if (!allow_multi_slice) {
+    if (e1 != e2) {
+      return kSliceRangeCrossBoundary;
+    }
+    return slice_group_modify_status(&kv_A(s->groups, e1->group_idx));
+  }
+
+  size_t idx1 = (size_t)(e1 - &kv_A(s->flat, 0));
+  size_t idx2 = (size_t)(e2 - &kv_A(s->flat, 0));
+  for (size_t i = idx1; i <= idx2; i++) {
+    const buf_group_T *g = &kv_A(s->groups, kv_A(s->flat, i).group_idx);
+    SliceRangeStatus st = slice_group_modify_status(g);
+    if (st != kSliceRangeOk) {
+      return st;
+    }
+  }
+  return kSliceRangeOk;
+}
+
+/// Validate [start, end] on `buf` and emit an error message on failure.
+/// Returns true if valid, false if rejected.
+bool slice_check_range(const buf_T *buf, linenr_T start, linenr_T end, bool allow_multi_slice,
+                       const char *cross_msg)
+{
+  SliceRangeStatus st = slice_validate_range(buf, start, end, allow_multi_slice);
+  if (st != kSliceRangeOk) {
+    slice_emit_range_error(st, cross_msg);
+    return false;
+  }
+  return true;
+}
+
+/// Get 1-based inclusive line bounds [min_lnum, max_lnum] for textobject/match clamping.
+/// For slice buffers, returns the containing slice's [slice_start, slice_end].
+void slice_get_bounds(const buf_T *buf, linenr_T lnum, linenr_T *min_lnum, linenr_T *max_lnum)
+{
+  if (buf_is_slice(buf)) {
+    buf_slice_entry_T *e = slice_find_flat(buf, lnum);
+    if (e != NULL) {
+      *min_lnum = e->slice_start;
+      *max_lnum = e->slice_end;
+      return;
+    }
+  }
+  *min_lnum = 1;
+  *max_lnum = MAX(buf->b_ml.ml_line_count, 1);
 }
 
 /// Find the flat slice entry containing 1-based line `lnum` in `buf`.
@@ -539,6 +753,19 @@ void slice_reindex(buf_T *buf)
   buf->b_ml.ml_line_lnum = 0;
   buf->b_ml.ml_line_ptr = NULL;
 
+  // Clear any orphaned pre-mbuf undo tree on `buf` itself (real undo lives in
+  // source buffers + `undo_journal`) and invalidate `U` line cache since line
+  // numbers / slice boundaries may have shifted.
+  if (buf->b_u_oldhead != NULL || buf->b_u_newhead != NULL) {
+    u_clearallandblockfree(buf);
+  }
+  u_clearline(buf);
+
+  // Sync mbuf modified flag with live writable source buffers when not mid-ml-op.
+  if (s->slice_op_depth == 0) {
+    slice_sync_modified(buf);
+  }
+
   FOR_ALL_TAB_WINDOWS(tp, wp) {
     if (wp->w_buffer == buf) {
       wp->w_nrwidth_line_count = 0;
@@ -621,6 +848,9 @@ char *slice_ml_get_buf(buf_T *buf, linenr_T lnum, bool will_change)
           buf->b_ml.ml_line_ptr = scratch;
           return scratch;
         }
+        if (will_change) {
+          buf->b_slices->mut_line_pending = true;
+        }
         char *line = will_change ? ml_get_buf_mut(g->src_buf, src_lnum)
                                  : ml_get_buf(g->src_buf, src_lnum);
         buf->b_ml.ml_line_textlen = g->src_buf->b_ml.ml_line_textlen;
@@ -670,12 +900,18 @@ int slice_ml_replace_buf_len(buf_T *buf, linenr_T lnum, char *line_arg, size_t l
   buf_group_T *g = NULL;
   buf_interval_T *it = slice_find_interval(buf, lnum, &g);
   if (it == NULL || !slice_can_modify_group(g)) {
+    if (!copy && !noalloc) {
+      xfree(line_arg);
+    }
     return FAIL;
   }
 
   buf_T *src_buf = g->src_buf;
   linenr_T src_lnum = it->src_start + (lnum - it->slice_start);
   if (src_lnum < 1 || src_lnum > src_buf->b_ml.ml_line_count) {
+    if (!copy && !noalloc) {
+      xfree(line_arg);
+    }
     return FAIL;
   }
 
@@ -685,10 +921,17 @@ int slice_ml_replace_buf_len(buf_T *buf, linenr_T lnum, char *line_arg, size_t l
   set_bufref(&src_bufref, src_buf);
 
   ml_flush_line(src_buf, false);
+  buf->b_slices->mut_line_pending = false;
   buf->b_slices->slice_op_depth++;
   int res = ml_replace_buf_len(src_buf, src_lnum, line_arg, len_arg, copy, noalloc);
   if (res == OK) {
     ml_flush_line(src_buf, false);
+    if (bufref_valid(&bufref) && buf_is_slice(buf)) {
+      buf->b_slices->last_edit_src_handle = src_buf->handle;
+      buf->b_slices->last_edit_mbuf_lnum = lnum;
+      buf->b_slices->last_edit_src_lnum = src_lnum;
+      buf->b_slices->last_edit_gen = buf->b_slices->generation;
+    }
     changed_lines(src_buf, src_lnum, 0, src_lnum + 1, 0, true);
     if (bufref_valid(&src_bufref)) {
       redraw_buf_later(src_buf, UPD_NOT_VALID);
@@ -749,27 +992,8 @@ int slice_ml_append_buf_anchor(buf_T *buf, linenr_T lnum, char *line, colnr_T le
   set_bufref(&bufref, buf);
   set_bufref(&src_bufref, src_buf);
 
-  if ((src_buf->b_ml.ml_flags & ML_EMPTY) && src_lnum == 0) {
-    ml_flush_line(src_buf, false);
-    buf->b_slices->slice_op_depth++;
-    size_t line_len = (len > 0) ? (size_t)(len - 1) : strlen(line);
-    int res = ml_replace_buf_len(src_buf, 1, line, line_len, true, false);
-    if (res == OK) {
-      ml_flush_line(src_buf, false);
-      src_buf->b_ml.ml_flags &= ~ML_EMPTY;
-      slice_reindex(buf);
-      changed_lines(src_buf, 1, 0, 2, 0, true);
-      if (bufref_valid(&src_bufref)) {
-        redraw_buf_later(src_buf, UPD_NOT_VALID);
-      }
-    }
-    if (bufref_valid(&bufref) && buf->b_slices != NULL && buf->b_slices->slice_op_depth > 0) {
-      buf->b_slices->slice_op_depth--;
-    }
-    return res;
-  }
-
   ml_flush_line(src_buf, false);
+  buf->b_slices->mut_line_pending = false;
   buf->b_slices->slice_op_depth++;
   int res = ml_append_buf(src_buf, src_lnum, line, len, false);
   if (res == OK) {
@@ -797,6 +1021,10 @@ int slice_ml_append_buf_anchor(buf_T *buf, linenr_T lnum, char *line, colnr_T le
       }
       slice_adjust_marked_insert(buf->b_slices, lnum + 1);
       slice_reindex(buf);
+      buf->b_slices->last_edit_src_handle = src_buf->handle;
+      buf->b_slices->last_edit_mbuf_lnum = lnum + 1;
+      buf->b_slices->last_edit_src_lnum = src_lnum + 1;
+      buf->b_slices->last_edit_gen = buf->b_slices->generation;
     }
     changed_lines(src_buf, src_lnum + 1, 0, src_lnum + 1, 1, true);
     if (bufref_valid(&src_bufref)) {
@@ -842,11 +1070,22 @@ int slice_ml_delete_int(buf_T *buf, linenr_T lnum, int flags)
   set_bufref(&src_bufref, src_buf);
 
   ml_flush_line(src_buf, false);
+  buf->b_slices->mut_line_pending = false;
   buf->b_slices->slice_op_depth++;
   linenr_T prev_line_count = src_buf->b_ml.ml_line_count;
+  size_t prev_del_bytes = src_buf->deleted_bytes;
+  size_t prev_del_bytes2 = src_buf->deleted_bytes2;
+  size_t prev_del_cp = src_buf->deleted_codepoints;
+  size_t prev_del_cu = src_buf->deleted_codeunits;
   int res = ml_delete_int(src_buf, src_lnum, flags);
   if (res == OK) {
     ml_flush_line(src_buf, false);
+    if (bufref_valid(&bufref)) {
+      buf->deleted_bytes += src_buf->deleted_bytes - prev_del_bytes;
+      buf->deleted_bytes2 += src_buf->deleted_bytes2 - prev_del_bytes2;
+      buf->deleted_codepoints += src_buf->deleted_codepoints - prev_del_cp;
+      buf->deleted_codeunits += src_buf->deleted_codeunits - prev_del_cu;
+    }
     bool shrank = src_buf->b_ml.ml_line_count < prev_line_count;
     if (shrank && bufref_valid(&bufref) && buf_is_slice(buf)) {
       buf_group_T *tg = &kv_A(buf->b_slices->groups, target_gi);
@@ -872,6 +1111,12 @@ int slice_ml_delete_int(buf_T *buf, linenr_T lnum, int flags)
       slice_adjust_marked_delete(buf->b_slices, lnum);
       slice_reindex(buf);
     }
+    if (bufref_valid(&bufref) && buf_is_slice(buf)) {
+      buf->b_slices->last_edit_src_handle = src_buf->handle;
+      buf->b_slices->last_edit_mbuf_lnum = lnum;
+      buf->b_slices->last_edit_src_lnum = src_lnum;
+      buf->b_slices->last_edit_gen = buf->b_slices->generation;
+    }
     changed_lines(src_buf, src_lnum, 0, src_lnum + 1, shrank ? -1 : 0, true);
     if (bufref_valid(&src_bufref)) {
       redraw_buf_later(src_buf, UPD_NOT_VALID);
@@ -881,6 +1126,75 @@ int slice_ml_delete_int(buf_T *buf, linenr_T lnum, int flags)
     buf->b_slices->slice_op_depth--;
   }
   return res;
+}
+
+/// Propagate in-place `ml_get_buf_mut()` mutations (e.g. `pbyte`/`pchar_cursor` for `r`/`~`/`gu`)
+/// from `mbuf` to every backing `src_buf` overlapped by 1-based [lnum, lnume).
+void slice_on_mbuf_mut_changed(buf_T *mbuf, linenr_T lnum, colnr_T col, linenr_T lnume)
+{
+  if (!buf_is_slice(mbuf) || !mbuf->b_slices->mut_line_pending) {
+    return;
+  }
+  mbuf->b_slices->mut_line_pending = false;
+
+  linenr_T end_inc = (lnume > lnum) ? (lnume - 1) : lnum;
+  if (lnum < 1 || end_inc < lnum || kv_size(mbuf->b_slices->flat) == 0) {
+    return;
+  }
+  end_inc = MIN(end_inc, mbuf->b_ml.ml_line_count);
+  buf_slice_entry_T *e1 = slice_find_flat(mbuf, lnum);
+  buf_slice_entry_T *e2 = slice_find_flat(mbuf, end_inc);
+  if (e1 == NULL || e2 == NULL) {
+    return;
+  }
+
+  bufref_T mbuf_ref;
+  set_bufref(&mbuf_ref, mbuf);
+  size_t idx1 = (size_t)(e1 - &kv_A(mbuf->b_slices->flat, 0));
+  size_t idx2 = (size_t)(e2 - &kv_A(mbuf->b_slices->flat, 0));
+
+  typedef struct {
+    handle_T src_handle;
+    linenr_T src_start;
+    linenr_T src_end;
+  } mut_target_T;
+  kvec_t(mut_target_T) targets = KV_INITIAL_VALUE;
+
+  for (size_t i = idx1; i <= idx2; i++) {
+    buf_slice_entry_T e = kv_A(mbuf->b_slices->flat, i);
+    buf_group_T *g = &kv_A(mbuf->b_slices->groups, e.group_idx);
+    if (!slice_can_modify_group(g)) {
+      continue;
+    }
+    linenr_T ov_s = MAX(lnum, e.slice_start);
+    linenr_T ov_e = MIN(end_inc, e.slice_end);
+    mut_target_T t = {
+      .src_handle = g->src_buf->handle,
+      .src_start = e.src_start + (ov_s - e.slice_start),
+      .src_end = e.src_start + (ov_e - e.slice_start),
+    };
+    kv_push(targets, t);
+  }
+
+  mbuf->b_slices->slice_op_depth++;
+  for (size_t i = 0; i < kv_size(targets); i++) {
+    mut_target_T t = kv_A(targets, i);
+    buf_T *src_buf = handle_get_buffer(t.src_handle);
+    if (src_buf == NULL || src_buf->b_ml.ml_mfp == NULL) {
+      continue;
+    }
+    ml_flush_line(src_buf, false);
+    changed_lines(src_buf, t.src_start, col, t.src_end + 1, 0, true);
+    src_buf = handle_get_buffer(t.src_handle);
+    if (src_buf != NULL) {
+      redraw_buf_later(src_buf, UPD_NOT_VALID);
+    }
+  }
+  kv_destroy(targets);
+
+  if (bufref_valid(&mbuf_ref) && mbuf->b_slices != NULL && mbuf->b_slices->slice_op_depth > 0) {
+    mbuf->b_slices->slice_op_depth--;
+  }
 }
 
 /// Compute byte size of `count` lines starting at offset 0 of flat entry `e` (including EOL bytes).
@@ -1324,6 +1638,16 @@ void slice_on_source_lines_changed(buf_T *src_buf, linenr_T lnum, linenr_T lnume
       linenr_T new_line_count = sbuf->b_ml.ml_line_count;
       linenr_T delta = new_line_count - old_line_count;
 
+      if (first_affected != MAXLNUM && delta != 0) {
+        if (delta > 0) {
+          mark_adjust_buf(sbuf, first_affected, MAXLNUM, delta, 0, false,
+                          kMarkAdjustNormal, kExtmarkNOOP);
+        } else {
+          mark_adjust_buf(sbuf, first_affected, first_affected - delta - 1, MAXLNUM, delta, false,
+                          kMarkAdjustNormal, kExtmarkNOOP);
+        }
+      }
+
       FOR_ALL_TAB_WINDOWS(tp, wp) {
         if (wp->w_buffer == sbuf) {
           if (first_affected != MAXLNUM && delta != 0) {
@@ -1392,19 +1716,42 @@ void slice_on_source_lines_changed(buf_T *src_buf, linenr_T lnum, linenr_T lnume
 }
 
 /// Check if any writable live source buffer in `mbuf` is currently modified.
-static bool slice_any_source_dirty(const buf_T *mbuf)
+bool slice_any_source_dirty(const buf_T *mbuf)
 {
   if (!buf_is_slice(mbuf)) {
     return false;
   }
   for (size_t i = 0; i < kv_size(mbuf->b_slices->groups); i++) {
     const buf_group_T *g = &kv_A(mbuf->b_slices->groups, i);
-    if (!g->is_virtual && g->src_buf != NULL && !bt_dontwrite(g->src_buf)
-        && g->src_buf->b_changed) {
+    if (!g->is_virtual && g->src_buf != NULL && g->src_buf != mbuf
+        && g->src_buf->b_ml.ml_mfp != NULL
+        && !bt_dontwrite(g->src_buf)
+        && bufIsChanged(g->src_buf)) {
       return true;
     }
   }
   return false;
+}
+
+/// Synchronize `mbuf->b_changed` with its backing writable source buffers via
+/// `changed_internal()` / `unchanged()` so `BufModifiedSet` fires cleanly.
+void slice_sync_modified(buf_T *mbuf)
+{
+  if (!buf_is_slice(mbuf) || mbuf->b_slices->syncing_source_edit) {
+    return;
+  }
+  bool should_be_dirty = slice_any_source_dirty(mbuf);
+  bufref_T mbuf_ref;
+  set_bufref(&mbuf_ref, mbuf);
+  mbuf->b_slices->syncing_source_edit = true;
+  if (should_be_dirty && !mbuf->b_changed) {
+    changed_internal(mbuf);
+  } else if (!should_be_dirty && mbuf->b_changed) {
+    unchanged(mbuf, false, false);
+  }
+  if (bufref_valid(&mbuf_ref) && mbuf->b_slices != NULL) {
+    mbuf->b_slices->syncing_source_edit = false;
+  }
 }
 
 /// Called when buffer `src_buf` becomes modified (`changed_internal`).
@@ -1416,16 +1763,7 @@ void slice_on_source_changed(buf_T *src_buf)
   }
 
   if (buf_is_slice(src_buf)) {
-    if (src_buf->b_slices->syncing_source_edit) {
-      return;
-    }
-    if (!slice_any_source_dirty(src_buf)) {
-      src_buf->b_slices->syncing_source_edit = true;
-      unchanged(src_buf, false, false);
-      if (src_buf->b_slices != NULL) {
-        src_buf->b_slices->syncing_source_edit = false;
-      }
-    }
+    slice_sync_modified(src_buf);
     return;
   }
 
@@ -1442,18 +1780,9 @@ void slice_on_source_changed(buf_T *src_buf)
     if (sbuf == NULL || sbuf == src_buf || !buf_is_slice(sbuf)) {
       continue;
     }
-    if (sbuf->b_slices->syncing_source_edit) {
-      continue;
-    }
-    sbuf->b_slices->syncing_source_edit = true;
-    if (!sbuf->b_changed) {
-      changed_internal(sbuf);
-    }
+    slice_sync_modified(sbuf);
     sbuf = handle_get_buffer(h);
     if (sbuf != NULL) {
-      if (sbuf->b_slices != NULL) {
-        sbuf->b_slices->syncing_source_edit = false;
-      }
       redraw_buf_later(sbuf, UPD_NOT_VALID);
     }
   }
@@ -1478,18 +1807,9 @@ void slice_on_source_unchanged(buf_T *src_buf)
     if (sbuf == NULL || sbuf == src_buf || !buf_is_slice(sbuf)) {
       continue;
     }
-    if (sbuf->b_slices->syncing_source_edit) {
-      continue;
-    }
-    sbuf->b_slices->syncing_source_edit = true;
-    if (!slice_any_source_dirty(sbuf) && sbuf->b_changed) {
-      unchanged(sbuf, false, false);
-    }
+    slice_sync_modified(sbuf);
     sbuf = handle_get_buffer(h);
     if (sbuf != NULL) {
-      if (sbuf->b_slices != NULL) {
-        sbuf->b_slices->syncing_source_edit = false;
-      }
       redraw_buf_later(sbuf, UPD_NOT_VALID);
     }
   }

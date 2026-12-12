@@ -47,7 +47,6 @@
 #include "nvim/path.h"
 #include "nvim/pos_defs.h"
 #include "nvim/sha256.h"
-#include "nvim/slice.h"
 #include "nvim/strings.h"
 #include "nvim/types_defs.h"
 #include "nvim/ui.h"
@@ -1014,58 +1013,6 @@ int buf_write(buf_T *buf, char *fname, char *sfname, linenr_T start, linenr_T en
   bool write_undo_file = false;
   context_sha256_T sha_ctx;
   unsigned bkc = get_bkc_flags(buf);
-
-  if (buf_is_slice(buf) && (fname == NULL || *fname == NUL)) {
-    bufref_T bufref;
-    set_bufref(&bufref, buf);
-    int overall_ret = OK;
-    for (size_t i = 0; i < kv_size(buf->b_slices->groups); i++) {
-      buf_group_T *cg = &kv_A(buf->b_slices->groups, i);
-      buf_T *sbuf = cg->src_buf;
-      bool already_done = false;
-      for (size_t j = 0; j < i; j++) {
-        if (kv_A(buf->b_slices->groups, j).src_buf == sbuf) {
-          already_done = true;
-          break;
-        }
-      }
-      if (already_done) {
-        continue;
-      }
-      if (!cg->is_virtual && sbuf != NULL && sbuf->b_ml.ml_mfp != NULL
-          && (sbuf->b_changed || (forceit && sbuf->b_ffname != NULL))) {
-        if (sbuf->b_p_bt != NULL && sbuf->b_p_bt[0] != NUL
-            && (strcmp(sbuf->b_p_bt, "nofile") == 0 || strcmp(sbuf->b_p_bt, "prompt") == 0)) {
-          continue;
-        }
-        if (sbuf->b_ffname == NULL || *sbuf->b_ffname == NUL) {
-          if (sbuf->b_changed) {
-            emsg(_(e_noname));
-            overall_ret = FAIL;
-          }
-          continue;
-        }
-        exarg_T sub_ea;
-        if (eap != NULL) {
-          sub_ea = *eap;
-        } else {
-          CLEAR_FIELD(sub_ea);
-        }
-        int wret = buf_write(sbuf, sbuf->b_ffname, sbuf->b_sfname, 1, sbuf->b_ml.ml_line_count,
-                             &sub_ea, append, forceit, reset_changed, filtering);
-        if (wret == FAIL) {
-          overall_ret = FAIL;
-        }
-        if (!bufref_valid(&bufref) || !buf_is_slice(buf)) {
-          return overall_ret;
-        }
-      }
-    }
-    if (overall_ret == OK && reset_changed) {
-      unchanged(buf, false, false);
-    }
-    return overall_ret;
-  }
 
   if (fname == NULL || *fname == NUL) {  // safety check
     return FAIL;

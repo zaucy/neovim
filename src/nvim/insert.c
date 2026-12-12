@@ -72,6 +72,7 @@
 #include "nvim/pos_defs.h"
 #include "nvim/register.h"
 #include "nvim/search.h"
+#include "nvim/slice.h"
 #include "nvim/state.h"
 #include "nvim/state_defs.h"
 #include "nvim/strings.h"
@@ -3438,6 +3439,13 @@ static bool ins_bs(int c, int mode, int *inserted_space_p)
 
   // Delete newline!
   if (curwin->w_cursor.col == 0) {
+    if (buf_is_slice(curbuf)
+        && (curwin->w_cursor.lnum <= 1
+            || slice_validate_range(curbuf, curwin->w_cursor.lnum - 1,
+                                    curwin->w_cursor.lnum, false) != kSliceRangeOk)) {
+      vim_beep(kOptBoFlagBackspace);
+      return false;
+    }
     mc_ins_join();
     linenr_T lnum = Ins.start.lnum;
     if (curwin->w_cursor.lnum == lnum || Ins.revins_on) {
@@ -3475,12 +3483,16 @@ static bool ins_bs(int c, int mode, int *inserted_space_p)
           if (len > 0 && ptr[len - 1] == ' ') {
             char *newp = xmemdupz(ptr, (size_t)(len - 1));
 
-            if (curbuf->b_ml.ml_flags & (ML_LINE_DIRTY | ML_ALLOCATED)) {
-              xfree(curbuf->b_ml.ml_line_ptr);
+            if (buf_is_slice(curbuf)) {
+              ml_replace(curwin->w_cursor.lnum, newp, false);
+            } else {
+              if (curbuf->b_ml.ml_flags & (ML_LINE_DIRTY | ML_ALLOCATED)) {
+                xfree(curbuf->b_ml.ml_line_ptr);
+              }
+              curbuf->b_ml.ml_line_ptr = newp;
+              curbuf->b_ml.ml_line_textlen--;
+              curbuf->b_ml.ml_flags |= ML_LINE_DIRTY;
             }
-            curbuf->b_ml.ml_line_ptr = newp;
-            curbuf->b_ml.ml_line_textlen--;
-            curbuf->b_ml.ml_flags |= ML_LINE_DIRTY;
           }
         }
 
@@ -4034,13 +4046,18 @@ static bool ins_tab(void)
     int change_col = -1;
     int save_list = curwin->w_p_list;
 
-    // Get the current line.  For MODE_VREPLACE state, don't make real
-    // changes yet, just work on a copy of the line.
+    // Get the current line.  For MODE_VREPLACE state or slice buffers, work on
+    // a copy of the line so we never mutate borrowed pointers or set ML_LINE_DIRTY.
+    const bool use_slice_copy = buf_is_slice(curbuf) && !(State & VREPLACE_FLAG);
     if (State & VREPLACE_FLAG) {
       pos = curwin->w_cursor;
       cursor = &pos;
       saved_line = xstrnsave(get_cursor_line_ptr(), (size_t)get_cursor_line_len());
       ptr = saved_line + pos.col;
+    } else if (use_slice_copy) {
+      cursor = &curwin->w_cursor;
+      saved_line = xstrnsave(get_cursor_line_ptr(), (size_t)get_cursor_line_len());
+      ptr = saved_line + cursor->col;
     } else {
       ptr = get_cursor_pos_ptr();
       cursor = &curwin->w_cursor;
@@ -4117,7 +4134,24 @@ static bool ins_tab(void)
 
       // Delete following spaces.
       int i = cursor->col - fpos.col;
-      if (i > 0) {
+      if (use_slice_copy) {
+        if (i > 0) {
+          STRMOVE(ptr, ptr + i);
+        }
+        ml_replace(fpos.lnum, saved_line, false);
+        saved_line = NULL;
+        if (i > 0) {
+          inserted_bytes(fpos.lnum, change_col,
+                         cursor->col - change_col, fpos.col - change_col);
+          if (State & REPLACE_FLAG) {
+            for (temp = i; --temp >= 0;) {
+              replace_join(repl_off);
+            }
+          }
+        } else {
+          changed_bytes(fpos.lnum, change_col);
+        }
+      } else if (i > 0) {
         if (!(State & VREPLACE_FLAG)) {
           const colnr_T newp_len = curbuf->b_ml.ml_line_textlen - i;
           char *newp = xmalloc((size_t)newp_len);
@@ -4159,7 +4193,7 @@ static bool ins_tab(void)
       }
     }
 
-    if (State & VREPLACE_FLAG) {
+    if ((State & VREPLACE_FLAG) || saved_line != NULL) {
       xfree(saved_line);
     }
     curwin->w_p_list = save_list;

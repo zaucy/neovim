@@ -201,6 +201,11 @@ void op_shift(oparg_T *oap, bool curs_top, int amount)
 {
   int block_col = 0;
 
+  if (buf_is_slice(curbuf)
+      && !slice_check_range(curbuf, oap->start.lnum, oap->end.lnum, false, NULL)) {
+    return;
+  }
+
   if (u_save((linenr_T)(oap->start.lnum - 1),
              (linenr_T)(oap->end.lnum + 1)) == FAIL) {
     return;
@@ -746,13 +751,9 @@ int op_delete(oparg_T *oap)
     return FAIL;
   }
 
-  if (buf_is_slice(curbuf) && oap->line_count > 1) {
-    buf_interval_T *it1 = slice_find_interval(curbuf, oap->start.lnum, NULL);
-    buf_interval_T *it2 = slice_find_interval(curbuf, oap->end.lnum, NULL);
-    if (it1 == NULL || it2 == NULL || it1 != it2) {
-      emsg(_("Cannot operate across slice boundaries"));
-      return FAIL;
-    }
+  if (buf_is_slice(curbuf)
+      && !slice_check_range(curbuf, oap->start.lnum, oap->end.lnum, false, NULL)) {
+    return FAIL;
   }
 
   if (Visual.select && oap->is_VIsual) {
@@ -1122,15 +1123,6 @@ static int op_replace(oparg_T *oap, int c)
   }
 
   mb_adjust_opend(oap);
-
-  if (buf_is_slice(curbuf) && oap->line_count > 1) {
-    buf_interval_T *it1 = slice_find_interval(curbuf, oap->start.lnum, NULL);
-    buf_interval_T *it2 = slice_find_interval(curbuf, oap->end.lnum, NULL);
-    if (it1 == NULL || it2 == NULL || it1 != it2) {
-      emsg(_("Cannot operate across slice boundaries"));
-      return FAIL;
-    }
-  }
 
   if (u_save((linenr_T)(oap->start.lnum - 1),
              (linenr_T)(oap->end.lnum + 1)) == FAIL) {
@@ -1944,13 +1936,11 @@ int do_join(size_t count, bool insert_space, bool save_undo, bool use_formatopti
   assert(count >= 1);
 
   if (buf_is_slice(curbuf)) {
-    buf_interval_T *it_first = slice_find_interval(curbuf, curwin->w_cursor.lnum, NULL);
-    for (size_t t = 1; t < count; t++) {
-      buf_interval_T *it_curr = slice_find_interval(curbuf, curwin->w_cursor.lnum + (linenr_T)t, NULL);
-      if (it_first != it_curr || it_first == NULL) {
-        emsg(_("Cannot join across slice boundaries"));
-        return FAIL;
-      }
+    linenr_T join_end = MIN(curwin->w_cursor.lnum + (linenr_T)count - 1,
+                            curbuf->b_ml.ml_line_count);
+    if (!slice_check_range(curbuf, curwin->w_cursor.lnum, join_end, false,
+                           _("Cannot join across slice boundaries"))) {
+      return FAIL;
     }
   }
 
@@ -3736,11 +3726,17 @@ void do_pending_operator(cmdarg_T *cap, int old_col, bool gui_yank)
         && oap->op_type != OP_NOP
         && oap->op_type != OP_COLON
         && oap->op_type != OP_FOLD
-        && oap->line_count > 1) {
-      buf_interval_T *it1 = slice_find_interval(curbuf, oap->start.lnum, NULL);
-      buf_interval_T *it2 = slice_find_interval(curbuf, oap->end.lnum, NULL);
-      if (it1 == NULL || it2 == NULL || it1 != it2) {
-        emsg(_("Cannot operate across slice boundaries"));
+        && oap->op_type != OP_FOLDOPEN
+        && oap->op_type != OP_FOLDOPENREC
+        && oap->op_type != OP_FOLDCLOSE
+        && oap->op_type != OP_FOLDCLOSEREC
+        && oap->op_type != OP_FOLDDEL
+        && oap->op_type != OP_FOLDDELREC
+        && oap->op_type != OP_FUNCTION
+        && oap->op_type != OP_MCURSOR) {
+      const char *cross_msg = (oap->op_type == OP_JOIN || oap->op_type == OP_JOIN_NS)
+                              ? _("Cannot join across slice boundaries") : NULL;
+      if (!slice_check_range(curbuf, oap->start.lnum, oap->end.lnum, false, cross_msg)) {
         clearopbeep(oap);
         curwin->w_cursor = old_cursor;
         restore_lbr(lbr_saved);

@@ -44,6 +44,7 @@
 #include "nvim/regexp.h"
 #include "nvim/regexp_defs.h"
 #include "nvim/search.h"
+#include "nvim/slice.h"
 #include "nvim/state_defs.h"
 #include "nvim/strings.h"
 #include "nvim/textformat.h"
@@ -1429,6 +1430,11 @@ void ex_retab(exarg_T *eap)
   linenr_T last_line = 0;               // last changed line
   bool is_indent_only = false;
 
+  if (buf_is_slice(curbuf)
+      && !slice_check_range(curbuf, eap->line1, eap->line2, false, NULL)) {
+    return;
+  }
+
   char *ptr = eap->arg;
   if (strncmp(ptr, "-indentonly", 11) == 0 && ascii_iswhite_or_nul(ptr[11])) {
     is_indent_only = true;
@@ -1526,6 +1532,9 @@ void ex_retab(exarg_T *eap)
               new_line = curbuf->b_ml.ml_line_ptr;
               extmark_splice_cols(curbuf, lnum - 1, 0, (colnr_T)old_len,
                                   (colnr_T)new_len - 1, kExtmarkUndo);
+            } else {
+              new_line = NULL;
+              break;
             }
             if (first_line == 0) {
               first_line = lnum;

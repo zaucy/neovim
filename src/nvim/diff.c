@@ -64,6 +64,7 @@
 #include "nvim/os/shell.h"
 #include "nvim/path.h"
 #include "nvim/pos_defs.h"
+#include "nvim/slice.h"
 #include "nvim/strings.h"
 #include "nvim/types_defs.h"
 #include "nvim/ui.h"
@@ -3900,8 +3901,22 @@ static void diffgetput(const int addr_count, const int idx_cur, const int idx_fr
     // the undo information, otherwise undo leaves a line behind.
     linenr_T undo_bot = lnum + count + (count == 0 && buf_is_empty(curbuf) ? 1 : 0);
 
-    if ((dp->df_lnum[idx_cur] + dp->df_count[idx_cur] > line1 + off)
-        && (u_save(lnum - 1, undo_bot) != FAIL)) {
+    bool slice_ok = true;
+    int diff_anchor = kSliceAppendAfter;
+    if (dp->df_lnum[idx_cur] + dp->df_count[idx_cur] > line1 + off && buf_is_slice(curbuf)) {
+      if (count > 0) {
+        slice_ok = slice_check_range(curbuf, lnum, lnum + count - 1, false, NULL);
+      } else if (lnum <= curbuf->b_ml.ml_line_count) {
+        diff_anchor = kSliceAppendBefore;
+        slice_ok = slice_check_range(curbuf, lnum, lnum, false, NULL);
+      } else {
+        linenr_T target = MAX(curbuf->b_ml.ml_line_count, 1);
+        slice_ok = slice_check_range(curbuf, target, target, false, NULL);
+      }
+    }
+
+    if (slice_ok && (dp->df_lnum[idx_cur] + dp->df_count[idx_cur] > line1 + off)
+        && (u_save_anchor(lnum - 1, undo_bot, diff_anchor) != FAIL)) {
       // Inside the specified range and saving for undo worked.
       linenr_T start_skip = 0;
       linenr_T end_skip = 0;
@@ -3951,13 +3966,16 @@ static void diffgetput(const int addr_count, const int idx_cur, const int idx_fr
         }
       }
 
+      bool first_diff_insert = (count == 0 && diff_anchor == kSliceAppendBefore);
       for (int i = 0; i < dp->df_count[idx_from] - start_skip - end_skip; i++) {
         linenr_T nr = dp->df_lnum[idx_from] + start_skip + i;
         if (nr > curtab->tp_diffbuf[idx_from]->b_ml.ml_line_count) {
           break;
         }
         char *p = xstrdup(ml_get_buf(curtab->tp_diffbuf[idx_from], nr));
-        ml_append(lnum + i - 1, p, 0, false);
+        int app_anchor = (first_diff_insert && i == 0)
+                         ? kSliceAppendBefore : kSliceAppendAfter;
+        ml_append_anchor(lnum + i - 1, p, 0, false, app_anchor);
         xfree(p);
         added++;
         if (buf_empty && (curbuf->b_ml.ml_line_count == 2)) {

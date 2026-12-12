@@ -41,6 +41,7 @@
 #include "nvim/plines.h"
 #include "nvim/register.h"
 #include "nvim/search.h"
+#include "nvim/slice.h"
 #include "nvim/strings.h"
 #include "nvim/terminal.h"
 #include "nvim/types_defs.h"
@@ -1683,8 +1684,20 @@ void do_put(int regname, yankreg_T *reg, int dir, int count, int flags)
   }
 
   if (y_type == kMTBlockWise) {
+    linenr_T block_end = MIN(curwin->w_cursor.lnum + (linenr_T)y_size - 1,
+                             curbuf->b_ml.ml_line_count);
+    if (buf_is_slice(curbuf)
+        && !slice_check_range(curbuf, curwin->w_cursor.lnum, block_end, false, NULL)) {
+      goto end;
+    }
     lnum = curwin->w_cursor.lnum + (linenr_T)y_size + 1;
     lnum = MIN(lnum, curbuf->b_ml.ml_line_count + 1);
+    if (buf_is_slice(curbuf)) {
+      buf_interval_T *it = slice_find_interval(curbuf, curwin->w_cursor.lnum, NULL);
+      if (it != NULL) {
+        lnum = MIN(lnum, it->slice_end + 1);
+      }
+    }
     if (u_save(curwin->w_cursor.lnum - 1, lnum) == FAIL) {
       goto end;
     }
@@ -1697,13 +1710,18 @@ void do_put(int regname, yankreg_T *reg, int dir, int count, int flags)
     } else {
       hasFolding(curwin, lnum, NULL, &lnum);
     }
+    if (buf_is_slice(curbuf)
+        && !slice_check_range(curbuf, lnum, lnum, false, NULL)) {
+      goto end;
+    }
     if (dir == FORWARD) {
       lnum++;
     }
     // In an empty buffer the empty line is going to be replaced, include
     // it in the saved lines.
+    int put_anchor = (dir == BACKWARD) ? kSliceAppendBefore : kSliceAppendAfter;
     if ((buf_is_empty(curbuf)
-         ? u_save(0, 2) : u_save(lnum - 1, lnum)) == FAIL) {
+         ? u_save(0, 2) : u_save_anchor(lnum - 1, lnum, put_anchor)) == FAIL) {
       goto end;
     }
     if (dir == FORWARD) {
@@ -1712,8 +1730,20 @@ void do_put(int regname, yankreg_T *reg, int dir, int count, int flags)
       curwin->w_cursor.lnum = lnum;
     }
     curbuf->b_op_start = curwin->w_cursor;      // for mark_adjust()
-  } else if (u_save_cursor() == FAIL) {
-    goto end;
+  } else {
+    if (buf_is_slice(curbuf)) {
+      linenr_T check_end = curwin->w_cursor.lnum;
+      if (Visual.active) {
+        linenr_T vend = MAX(curbuf->b_visual.vi_end.lnum, curbuf->b_visual.vi_start.lnum);
+        check_end = MAX(check_end, vend);
+      }
+      if (!slice_check_range(curbuf, curwin->w_cursor.lnum, check_end, false, NULL)) {
+        goto end;
+      }
+    }
+    if (u_save_cursor() == FAIL) {
+      goto end;
+    }
   }
 
   if (cur_ve_flags == kOptVeFlagAll && y_type == kMTCharWise) {
@@ -2084,7 +2114,9 @@ void do_put(int regname, yankreg_T *reg, int dir, int count, int flags)
 
         for (; i < y_size; i++) {
           if ((y_type != kMTCharWise || i < y_size - 1)) {
-            if (ml_append(lnum, y_array[i].data, 0, false) == FAIL) {
+            int app_anchor = (cnt == 1 && i == 0 && y_type == kMTLineWise && dir == BACKWARD)
+                             ? kSliceAppendBefore : kSliceAppendAfter;
+            if (ml_append_anchor(lnum, y_array[i].data, 0, false, app_anchor) == FAIL) {
               goto error;
             }
             new_lnum++;

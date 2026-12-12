@@ -109,6 +109,7 @@
 #include "nvim/runtime_defs.h"
 #include "nvim/search.h"
 #include "nvim/shada.h"
+#include "nvim/slice.h"
 #include "nvim/state.h"
 #include "nvim/state_defs.h"
 #include "nvim/statusline.h"
@@ -6292,7 +6293,8 @@ static void ex_read(exarg_T *eap)
     return;
   }
 
-  if (u_save(eap->line2, (linenr_T)(eap->line2 + 1)) == FAIL) {
+  int read_anchor = (eap->line2 == 0) ? kSliceAppendBefore : kSliceAppendAfter;
+  if (u_save_anchor(eap->line2, (linenr_T)(eap->line2 + 1), read_anchor) == FAIL) {
     return;
   }
 
@@ -6695,6 +6697,10 @@ static void ex_operators(exarg_T *eap)
     break;
 
   default:          // CMD_rshift or CMD_lshift
+    if (buf_is_slice(curbuf)
+        && !slice_check_range(curbuf, oa.start.lnum, oa.end.lnum, false, NULL)) {
+      break;
+    }
     if (
         (eap->cmdidx == CMD_rshift) ^ curwin->w_p_rl) {
       oa.op_type = OP_RSHIFT;
@@ -6855,6 +6861,29 @@ static void ex_undo(exarg_T *eap)
   linenr_T step = eap->line2;
 
   if (eap->forceit) {             // undo! 123
+    if (buf_is_slice(curbuf)) {
+      if (!curbuf->b_u_synced) {
+        u_sync(curbuf, true);
+      }
+      mbuf_undo_journal_T *j = &curbuf->b_slices->undo_journal;
+      int64_t cur_seq = j->cursor > 0 ? kv_A(j->txns, j->cursor - 1).seq : 0;
+      if (step >= cur_seq || step < 0) {
+        emsg(_(e_undobang_cannot_redo_or_move_branch));
+        return;
+      }
+      int count = 0;
+      size_t idx = j->cursor;
+      while (idx > 0 && kv_A(j->txns, idx - 1).seq > step) {
+        idx--;
+        count++;
+      }
+      if (step != 0 && (idx == 0 || kv_A(j->txns, idx - 1).seq != step)) {
+        emsg(_(e_undobang_cannot_redo_or_move_branch));
+        return;
+      }
+      u_undo_and_forget(count, true);
+      return;
+    }
     // change number for "undo!" must be lesser than current change number
     if (step >= curbuf->b_u_seq_cur) {
       emsg(_(e_undobang_cannot_redo_or_move_branch));
@@ -6880,6 +6909,10 @@ static void ex_undo(exarg_T *eap)
 
 static void ex_wundo(exarg_T *eap)
 {
+  if (buf_is_slice(curbuf)) {
+    emsg(_("Cannot write undo file for a multibuffer"));
+    return;
+  }
   uint8_t hash[UNDO_HASH_SIZE];
 
   u_compute_hash(curbuf, hash);
@@ -6888,6 +6921,10 @@ static void ex_wundo(exarg_T *eap)
 
 static void ex_rundo(exarg_T *eap)
 {
+  if (buf_is_slice(curbuf)) {
+    emsg(_("Cannot read undo file for a multibuffer"));
+    return;
+  }
   uint8_t hash[UNDO_HASH_SIZE];
 
   u_compute_hash(curbuf, hash);

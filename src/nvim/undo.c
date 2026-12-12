@@ -82,6 +82,7 @@
 
 #include "auto/config.h"
 #include "klib/kvec.h"
+#include "nvim/api/private/helpers.h"
 #include "nvim/ascii_defs.h"
 #include "nvim/autocmd.h"
 #include "nvim/buffer.h"
@@ -90,6 +91,7 @@
 #include "nvim/change.h"
 #include "nvim/context.h"
 #include "nvim/cursor.h"
+#include "nvim/diff.h"
 #include "nvim/drawscreen.h"
 #include "nvim/errors.h"
 #include "nvim/eval/funcs.h"
@@ -258,10 +260,23 @@ int u_save_cursor(void)
 /// Returns FAIL when lines could not be saved, OK otherwise.
 int u_save(linenr_T top, linenr_T bot)
 {
-  return u_save_buf(curbuf, top, bot);
+  return u_save_buf_anchor(curbuf, top, bot, kSliceAppendAfter);
+}
+
+/// Like u_save(), passing an explicit SliceAppendAnchor (`kSliceAppendAfter` or
+/// `kSliceAppendBefore`) for slice buffers to disambiguate slice boundaries.
+int u_save_anchor(linenr_T top, linenr_T bot, int anchor)
+{
+  return u_save_buf_anchor(curbuf, top, bot, anchor);
 }
 
 int u_save_buf(buf_T *buf, linenr_T top, linenr_T bot)
+{
+  return u_save_buf_anchor(buf, top, bot, kSliceAppendAfter);
+}
+
+/// Like u_save_buf() with an explicit SliceAppendAnchor for slice buffers.
+int u_save_buf_anchor(buf_T *buf, linenr_T top, linenr_T bot, int anchor)
 {
   if (top >= bot || bot > (buf->b_ml.ml_line_count + 1)) {
     return FAIL;        // rely on caller to do error messages
@@ -271,7 +286,7 @@ int u_save_buf(buf_T *buf, linenr_T top, linenr_T bot)
     u_saveline(buf, top + 1);
   }
 
-  return u_savecommon(buf, top, bot, 0, false);
+  return u_savecommon_anchor(buf, top, bot, 0, false, anchor);
 }
 
 /// Save the line "lnum" (used by ":s" and "~" command).
@@ -280,7 +295,7 @@ int u_save_buf(buf_T *buf, linenr_T top, linenr_T bot)
 /// Returns FAIL when lines could not be saved, OK otherwise.
 int u_savesub(linenr_T lnum)
 {
-  return u_savecommon(curbuf, lnum - 1, lnum + 1, lnum + 1, false);
+  return u_savecommon_anchor(curbuf, lnum - 1, lnum + 1, lnum + 1, false, kSliceAppendAfter);
 }
 
 /// A new line is inserted before line "lnum" (used by :s command).
@@ -289,7 +304,7 @@ int u_savesub(linenr_T lnum)
 /// Returns FAIL when lines could not be saved, OK otherwise.
 int u_inssub(linenr_T lnum)
 {
-  return u_savecommon(curbuf, lnum - 1, lnum, lnum + 1, false);
+  return u_savecommon_anchor(curbuf, lnum - 1, lnum, lnum + 1, false, kSliceAppendBefore);
 }
 
 /// Save the lines "lnum" - "lnum" + nlines (used by delete command).
@@ -299,8 +314,9 @@ int u_inssub(linenr_T lnum)
 /// Returns FAIL when lines could not be saved, OK otherwise.
 int u_savedel(linenr_T lnum, linenr_T nlines)
 {
-  return u_savecommon(curbuf, lnum - 1, lnum + nlines,
-                      nlines == curbuf->b_ml.ml_line_count ? 2 : lnum, false);
+  return u_savecommon_anchor(curbuf, lnum - 1, lnum + nlines,
+                             nlines == curbuf->b_ml.ml_line_count ? 2 : lnum,
+                             false, kSliceAppendAfter);
 }
 
 /// Return true when undo is allowed. Otherwise print an error message and
@@ -350,6 +366,244 @@ static inline void zero_fmark_additional_data(fmark_T *fmarks)
   }
 }
 
+/// Save undo across all touched live slice(s) in multibuffer `buf` and record
+/// touched source buffers and slice snapshots in the active undo transaction.
+static int mbuf_u_savecommon(buf_T *buf, linenr_T top, linenr_T bot, int anchor)
+{
+  buf_slices_T *s = buf->b_slices;
+  if (s->undo_save_depth > 0) {
+    return OK;
+  }
+  if (kv_size(s->flat) == 0) {
+    slice_emit_range_error(kSliceRangeEmpty, NULL);
+    return FAIL;
+  }
+
+  typedef struct {
+    handle_T src_handle;
+    linenr_T src_top;
+    linenr_T src_bot;
+    linenr_T src_cursor_lnum;
+  } mbuf_save_target_T;
+
+  kvec_t(mbuf_save_target_T) targets = KV_INITIAL_VALUE;
+  bool pure_insert = (bot == top + 1);
+
+  if (pure_insert) {
+    bool insert_before = ((SliceAppendAnchor)anchor == kSliceAppendBefore || top == 0);
+    linenr_T target_lnum = insert_before ? (top + 1) : top;
+    buf_slice_entry_T *e = slice_find_flat(buf, target_lnum);
+    if (e == NULL) {
+      slice_emit_range_error(kSliceRangeCrossBoundary, NULL);
+      kv_destroy(targets);
+      return FAIL;
+    }
+    buf_group_T *g = &kv_A(s->groups, e->group_idx);
+    SliceRangeStatus st = slice_group_modify_status(g);
+    if (st != kSliceRangeOk) {
+      slice_emit_range_error(st, NULL);
+      kv_destroy(targets);
+      return FAIL;
+    }
+    linenr_T src_top = insert_before
+                       ? (e->src_start + (target_lnum - e->slice_start) - 1)
+                       : (e->src_start + (target_lnum - e->slice_start));
+    linenr_T src_bot = src_top + 1;
+    mbuf_save_target_T t = {
+      .src_handle = g->src_buf->handle,
+      .src_top = src_top,
+      .src_bot = src_bot,
+      .src_cursor_lnum = MAX(src_top, 1),
+    };
+    kv_push(targets, t);
+  } else {
+    linenr_T first_lnum = MAX(top + 1, 1);
+    linenr_T last_lnum = MIN(bot - 1, buf->b_ml.ml_line_count);
+    if (last_lnum < first_lnum) {
+      kv_destroy(targets);
+      return OK;
+    }
+    buf_slice_entry_T *e1 = slice_find_flat(buf, first_lnum);
+    buf_slice_entry_T *e2 = slice_find_flat(buf, last_lnum);
+    if (e1 == NULL || e2 == NULL) {
+      slice_emit_range_error(kSliceRangeCrossBoundary, NULL);
+      kv_destroy(targets);
+      return FAIL;
+    }
+    size_t idx1 = (size_t)(e1 - &kv_A(s->flat, 0));
+    size_t idx2 = (size_t)(e2 - &kv_A(s->flat, 0));
+    for (size_t i = idx1; i <= idx2; i++) {
+      buf_group_T *g = &kv_A(s->groups, kv_A(s->flat, i).group_idx);
+      SliceRangeStatus st = slice_group_modify_status(g);
+      if (st != kSliceRangeOk) {
+        slice_emit_range_error(st, NULL);
+        kv_destroy(targets);
+        return FAIL;
+      }
+    }
+    for (size_t i = idx1; i <= idx2; i++) {
+      buf_slice_entry_T e = kv_A(s->flat, i);
+      buf_group_T *g = &kv_A(s->groups, e.group_idx);
+      linenr_T ov_s = MAX(first_lnum, e.slice_start);
+      linenr_T ov_e = MIN(last_lnum, e.slice_end);
+      mbuf_save_target_T t = {
+        .src_handle = g->src_buf->handle,
+        .src_top = e.src_start + (ov_s - e.slice_start) - 1,
+        .src_bot = e.src_start + (ov_e - e.slice_start) + 1,
+        .src_cursor_lnum = e.src_start + (ov_s - e.slice_start),
+      };
+      kv_push(targets, t);
+    }
+  }
+
+  bufref_T mbuf_ref;
+  set_bufref(&mbuf_ref, buf);
+  s->undo_save_depth++;
+
+  mbuf_undo_journal_T *j = &s->undo_journal;
+  if (!j->has_open_txn || buf->b_u_synced) {
+    if (j->has_open_txn) {
+      slice_undo_txn_free(&j->open_txn);
+    }
+    kv_init(j->open_txn.srcs);
+    kv_init(j->open_txn.snaps);
+    j->open_txn.seq = 0;
+    j->open_txn.timestamp = time(NULL);
+    j->open_txn.save_nr = 0;
+    j->open_txn.mbuf_lnum = (buf == curwin->w_buffer) ? curwin->w_cursor.lnum : 1;
+    j->open_txn.mbuf_col = (buf == curwin->w_buffer) ? curwin->w_cursor.col : 0;
+    j->has_open_txn = true;
+    buf->b_new_change = true;
+  }
+
+  int overall_ret = OK;
+  for (size_t i = 0; i < kv_size(targets); i++) {
+    mbuf_save_target_T *t = &kv_A(targets, i);
+    buf_T *sbuf = handle_get_buffer(t->src_handle);
+    if (sbuf == NULL || sbuf->b_ml.ml_mfp == NULL || buf_is_slice(sbuf)) {
+      overall_ret = FAIL;
+      break;
+    }
+
+    // Fire FileChangedRO / W10 warning on readonly backing source buffer.
+    if (!sbuf->b_changed) {
+      bufref_T sref;
+      set_bufref(&sref, sbuf);
+      change_warning(sbuf, 0);
+      if (!bufref_valid(&sref) || !bufref_valid(&mbuf_ref) || !buf_is_slice(buf)
+          || sbuf->b_ml.ml_mfp == NULL) {
+        overall_ret = FAIL;
+        break;
+      }
+      if (t->src_bot > sbuf->b_ml.ml_line_count + 1) {
+        emsg(_("E881: Line count changed unexpectedly"));
+        overall_ret = FAIL;
+        break;
+      }
+    }
+
+    s = buf->b_slices;
+    j = &s->undo_journal;
+
+    // Record unique touched source buffer in active transaction.
+    mbuf_undo_src_T *rec = NULL;
+    for (size_t k = 0; k < kv_size(j->open_txn.srcs); k++) {
+      if (kv_A(j->open_txn.srcs, k).src_handle == t->src_handle) {
+        rec = &kv_A(j->open_txn.srcs, k);
+        break;
+      }
+    }
+    if (rec == NULL) {
+      // Ensure prior unrelated unsynced edits in sbuf don't merge into this mbuf txn.
+      if (!sbuf->b_u_synced) {
+        u_sync(sbuf, true);
+      }
+      mbuf_undo_src_T new_rec = {
+        .src_handle = t->src_handle,
+        .seq_before = sbuf->b_u_seq_cur,
+        .seq_after = sbuf->b_u_seq_cur,
+        .src_lnum = t->src_cursor_lnum,
+        .src_col = (buf == curwin->w_buffer) ? curwin->w_cursor.col : 0,
+      };
+      kv_push(j->open_txn.srcs, new_rec);
+      rec = &kv_A(j->open_txn.srcs, kv_size(j->open_txn.srcs) - 1);
+
+      // Snapshot every live group referencing `sbuf` with its complete pre-edit interval list,
+      // kept sorted by ascending group_idx for deterministic restore order.
+      for (size_t gi = 0; gi < kv_size(s->groups); gi++) {
+        buf_group_T *g = &kv_A(s->groups, gi);
+        if (g->is_virtual || g->src_buf != sbuf) {
+          continue;
+        }
+        bool snap_exists = false;
+        size_t ins_at = kv_size(j->open_txn.snaps);
+        for (size_t k = 0; k < kv_size(j->open_txn.snaps); k++) {
+          mbuf_undo_group_snap_T *ex = &kv_A(j->open_txn.snaps, k);
+          if (ex->group_idx == gi && ex->src_handle == t->src_handle) {
+            snap_exists = true;
+            break;
+          }
+          if (ex->group_idx > gi && ins_at == kv_size(j->open_txn.snaps)) {
+            ins_at = k;
+          }
+        }
+        if (!snap_exists) {
+          mbuf_undo_group_snap_T snap = {
+            .src_handle = t->src_handle,
+            .id = g->id != NULL ? xstrdup(g->id) : NULL,
+            .path = g->path != NULL ? xstrdup(g->path) : NULL,
+            .filetype = g->filetype != NULL ? xstrdup(g->filetype) : NULL,
+            .show_lnum = g->show_lnum,
+            .group_idx = gi,
+            .before = KV_INITIAL_VALUE,
+            .after = KV_INITIAL_VALUE,
+          };
+          for (size_t ii = 0; ii < kv_size(g->intervals); ii++) {
+            buf_interval_T *it = &kv_A(g->intervals, ii);
+            kv_push(snap.before, ((mbuf_undo_range_T){
+              .src_start = it->src_start,
+              .src_end = it->src_end,
+            }));
+          }
+          kv_push(j->open_txn.snaps, snap);
+          if (ins_at < kv_size(j->open_txn.snaps) - 1) {
+            memmove(&kv_A(j->open_txn.snaps, ins_at + 1), &kv_A(j->open_txn.snaps, ins_at),
+                    (kv_size(j->open_txn.snaps) - 1 - ins_at) * sizeof(mbuf_undo_group_snap_T));
+            kv_A(j->open_txn.snaps, ins_at) = snap;
+          }
+        }
+      }
+    }
+
+    // Pass src_newbot = 0 so u_getbot() computes accurate ue_bot in source coordinates.
+    int res = u_savecommon(sbuf, t->src_top, t->src_bot, 0, false);
+    if (res == FAIL) {
+      overall_ret = FAIL;
+      break;
+    }
+
+    // Fix uh_cursor when sbuf != curwin->w_buffer (atom_origin_pos returned {0, 0}).
+    if (sbuf->b_u_newhead != NULL && sbuf->b_u_newhead->uh_cursor.lnum == 0) {
+      sbuf->b_u_newhead->uh_cursor.lnum = MIN(t->src_cursor_lnum, sbuf->b_ml.ml_line_count);
+      sbuf->b_u_newhead->uh_cursor.col = (buf == curwin->w_buffer) ? curwin->w_cursor.col : 0;
+    }
+    rec->seq_after = sbuf->b_u_seq_cur;
+  }
+
+  kv_destroy(targets);
+
+  if (bufref_valid(&mbuf_ref) && buf_is_slice(buf)) {
+    if (buf->b_slices->undo_save_depth > 0) {
+      buf->b_slices->undo_save_depth--;
+    }
+    if (overall_ret == OK) {
+      buf->b_u_synced = false;
+      undo_undoes = false;
+    }
+  }
+  return overall_ret;
+}
+
 /// Common code for various ways to save text before a change.
 /// "top" is the line above the first changed line.
 /// "bot" is the line below the last changed line.
@@ -358,6 +612,13 @@ static inline void zero_fmark_additional_data(fmark_T *fmarks)
 /// Careful: may trigger autocommands that reload the buffer.
 /// Returns FAIL when lines could not be saved, OK otherwise.
 int u_savecommon(buf_T *buf, linenr_T top, linenr_T bot, linenr_T newbot, bool reload)
+{
+  return u_savecommon_anchor(buf, top, bot, newbot, reload, kSliceAppendAfter);
+}
+
+/// Like u_savecommon(), passing an explicit SliceAppendAnchor for slice buffers.
+int u_savecommon_anchor(buf_T *buf, linenr_T top, linenr_T bot, linenr_T newbot, bool reload,
+                        int anchor)
 {
   if (!reload) {
     // When making changes is not allowed return FAIL.  It's a crude way
@@ -370,7 +631,7 @@ int u_savecommon(buf_T *buf, linenr_T top, linenr_T bot, linenr_T newbot, bool r
     // warning for a read-only file before making the change, so that the
     // FileChangedRO event can replace the buffer with a read-write version
     // (e.g., obtained from a source control system).
-    if (buf == curbuf) {
+    if (buf == curbuf && !buf_is_slice(buf)) {
       change_warning(buf, 0);
     }
 
@@ -387,31 +648,7 @@ int u_savecommon(buf_T *buf, linenr_T top, linenr_T bot, linenr_T newbot, bool r
 #endif
 
   if (buf_is_slice(buf)) {
-    static bool syncing_undo = false;
-    if (!syncing_undo) {
-      syncing_undo = true;
-      linenr_T check_lnum = (top >= 0 && top < buf->b_ml.ml_line_count) ? (top + 1) : top;
-      if (check_lnum < 1) {
-        check_lnum = 1;
-      }
-      buf_group_T *g = NULL;
-      buf_interval_T *it = slice_find_interval(buf, check_lnum, &g);
-      if (it != NULL && g != NULL && !g->is_virtual && g->src_buf != NULL
-          && g->src_buf->b_ml.ml_mfp != NULL) {
-        linenr_T src_top = (top < it->slice_start)
-                           ? (it->src_start - 1)
-                           : (it->src_start + (top - it->slice_start));
-        linenr_T src_bot = (bot > it->slice_end + 1)
-                           ? (it->src_end + 1)
-                           : (it->src_start + (bot - it->slice_start));
-        linenr_T src_newbot = 0;
-        if (newbot != 0) {
-          src_newbot = it->src_start + (newbot - it->slice_start);
-        }
-        u_savecommon(g->src_buf, src_top, src_bot, src_newbot, false);
-      }
-      syncing_undo = false;
-    }
+    return mbuf_u_savecommon(buf, top, bot, anchor);
   }
 
   u_entry_T *uep;
@@ -1886,25 +2123,389 @@ static char *undo_read_string(bufinfo_T *bi, size_t len)
   return ptr;
 }
 
+/// Check whether two optional group IDs match (both NULL or equal strings).
+static bool mbuf_group_id_eq(const char *a, const char *b)
+{
+  if (a == NULL && b == NULL) {
+    return true;
+  }
+  if (a == NULL || b == NULL) {
+    return false;
+  }
+  return strcmp(a, b) == 0;
+}
+
+/// Find an unmatched live group in `s->groups` corresponding to `sn`.
+/// Returns index into `s->groups`, or `SIZE_MAX` if no live group matches.
+static size_t mbuf_match_live_group(const buf_slices_T *s, const mbuf_undo_group_snap_T *sn,
+                                    const buf_T *sbuf, const bool *used)
+{
+  size_t ng = kv_size(s->groups);
+  if (sn->group_idx < ng && !used[sn->group_idx]) {
+    const buf_group_T *cand = &kv_A(s->groups, sn->group_idx);
+    if (!cand->is_virtual && cand->src_buf == sbuf && mbuf_group_id_eq(cand->id, sn->id)) {
+      return sn->group_idx;
+    }
+  }
+  for (size_t gi = 0; gi < ng; gi++) {
+    if (used[gi]) {
+      continue;
+    }
+    const buf_group_T *cand = &kv_A(s->groups, gi);
+    if (!cand->is_virtual && cand->src_buf == sbuf && mbuf_group_id_eq(cand->id, sn->id)) {
+      return gi;
+    }
+  }
+  for (size_t gi = 0; gi < ng; gi++) {
+    if (used[gi]) {
+      continue;
+    }
+    const buf_group_T *cand = &kv_A(s->groups, gi);
+    if (!cand->is_virtual && cand->src_buf == sbuf) {
+      return gi;
+    }
+  }
+  return SIZE_MAX;
+}
+
+/// Replace each snapshotted live group's complete interval list wholesale from `snaps`
+/// (`before` when `use_before` is true, else `after`), re-inserting pruned groups or
+/// emptying groups whose target interval list is empty.
+/// Returns true if any group or interval topology changed.
+static bool mbuf_restore_group_snaps(buf_T *mbuf, const mbuf_undo_group_snap_T *snaps,
+                                     size_t nsnaps, bool use_before)
+{
+  if (!buf_is_slice(mbuf) || snaps == NULL || nsnaps == 0) {
+    return false;
+  }
+  buf_slices_T *s = mbuf->b_slices;
+  bool changed_topology = false;
+
+  kvec_t(bool) used = KV_INITIAL_VALUE;
+  for (size_t gi = 0; gi < kv_size(s->groups); gi++) {
+    kv_push(used, false);
+  }
+
+  kvec_t(mbuf_undo_range_T) clamped = KV_INITIAL_VALUE;
+  for (size_t i = 0; i < nsnaps; i++) {
+    const mbuf_undo_group_snap_T *sn = &snaps[i];
+    buf_T *sbuf = handle_get_buffer(sn->src_handle);
+    if (sbuf == NULL || sbuf->b_ml.ml_mfp == NULL || buf_is_slice(sbuf)) {
+      continue;
+    }
+
+    const size_t nwant = use_before ? kv_size(sn->before) : kv_size(sn->after);
+    const mbuf_undo_range_T *want_items =
+      nwant > 0 ? (use_before ? &kv_A(sn->before, 0) : &kv_A(sn->after, 0)) : NULL;
+
+    kv_size(clamped) = 0;
+    for (size_t k = 0; k < nwant; k++) {
+      linenr_T ws = MAX(1, MIN(want_items[k].src_start, sbuf->b_ml.ml_line_count));
+      linenr_T we = MIN(want_items[k].src_end, sbuf->b_ml.ml_line_count);
+      if (we >= ws) {
+        kv_push(clamped, ((mbuf_undo_range_T){ .src_start = ws, .src_end = we }));
+      }
+    }
+
+    const bool *used_ptr = kv_size(used) > 0 ? &kv_A(used, 0) : NULL;
+    size_t gi = mbuf_match_live_group(s, sn, sbuf, used_ptr);
+
+    if (kv_size(clamped) == 0) {
+      // Group was emptied/pruned in this target state: clear its intervals so slice_reindex prunes.
+      if (gi != SIZE_MAX) {
+        kv_A(used, gi) = true;
+        buf_group_T *g = &kv_A(s->groups, gi);
+        if (kv_size(g->intervals) > 0) {
+          kv_size(g->intervals) = 0;
+          changed_topology = true;
+        }
+      }
+      continue;
+    }
+
+    if (gi == SIZE_MAX) {
+      // Entire group had been pruned: re-insert it with its complete interval list.
+      buf_group_T ng = {
+        .src_buf = sbuf,
+        .id = sn->id != NULL ? xstrdup(sn->id) : NULL,
+        .path = sn->path != NULL ? xstrdup(sn->path) : NULL,
+        .filetype = sn->filetype != NULL ? xstrdup(sn->filetype) : NULL,
+        .is_virtual = false,
+        .show_lnum = sn->show_lnum,
+        .total_lines = 0,
+        .intervals = KV_INITIAL_VALUE,
+        .group_slice_start = 0,
+        .group_slice_end = 0,
+      };
+      for (size_t k = 0; k < kv_size(clamped); k++) {
+        buf_interval_T nit = {
+          .src_start = kv_A(clamped, k).src_start,
+          .src_end = kv_A(clamped, k).src_end,
+        };
+        kv_push(ng.intervals, nit);
+      }
+      slice_normalize_intervals(&ng);
+      size_t ins_at = MIN(sn->group_idx, kv_size(s->groups));
+      kv_push(s->groups, ng);
+      kv_push(used, true);
+      if (ins_at < kv_size(s->groups) - 1) {
+        memmove(&kv_A(s->groups, ins_at + 1), &kv_A(s->groups, ins_at),
+                (kv_size(s->groups) - 1 - ins_at) * sizeof(buf_group_T));
+        kv_A(s->groups, ins_at) = ng;
+        memmove(&kv_A(used, ins_at + 1), &kv_A(used, ins_at),
+                (kv_size(used) - 1 - ins_at) * sizeof(bool));
+        kv_A(used, ins_at) = true;
+      }
+      slice_observer_add(sbuf, mbuf);
+      changed_topology = true;
+    } else {
+      kv_A(used, gi) = true;
+      buf_group_T *g = &kv_A(s->groups, gi);
+      bool differs = (kv_size(g->intervals) != kv_size(clamped));
+      for (size_t k = 0; !differs && k < kv_size(clamped); k++) {
+        if (kv_A(g->intervals, k).src_start != kv_A(clamped, k).src_start
+            || kv_A(g->intervals, k).src_end != kv_A(clamped, k).src_end) {
+          differs = true;
+        }
+      }
+      if (differs) {
+        kv_size(g->intervals) = 0;
+        for (size_t k = 0; k < kv_size(clamped); k++) {
+          buf_interval_T nit = {
+            .src_start = kv_A(clamped, k).src_start,
+            .src_end = kv_A(clamped, k).src_end,
+          };
+          kv_push(g->intervals, nit);
+        }
+        slice_normalize_intervals(g);
+        changed_topology = true;
+      }
+    }
+  }
+
+  kv_destroy(clamped);
+  kv_destroy(used);
+  return changed_topology;
+}
+
+/// Restore exact multibuffer group intervals for `txn` after source buffer undo/redo.
+static void mbuf_u_apply_snaps(buf_T *mbuf, const mbuf_undo_txn_T *txn, bool undo)
+{
+  if (!buf_is_slice(mbuf) || kv_size(txn->snaps) == 0) {
+    return;
+  }
+  bool changed_topology = mbuf_restore_group_snaps(mbuf, &kv_A(txn->snaps, 0),
+                                                   kv_size(txn->snaps), undo);
+  if (changed_topology) {
+    linenr_T old_lcount = mbuf->b_ml.ml_line_count;
+    slice_reindex(mbuf);
+    diff_invalidate(mbuf);
+    buf_inc_changedtick(mbuf);
+    if (buf_updates_active(mbuf)) {
+      buf_updates_send_changes(mbuf, 1, mbuf->b_ml.ml_line_count, old_lcount);
+    }
+  }
+}
+
+/// Undo or redo `count` multibuffer transactions atomically across all touched source buffers.
+/// Returns the number of transactions actually applied.
+static int mbuf_u_doit(int count, bool undo, bool quiet)
+{
+  if (!buf_is_slice(curbuf) || !undo_allowed(curbuf)) {
+    return 0;
+  }
+  atom_did_global_op();
+
+  buf_T *mbuf = curbuf;
+  bufref_T mbuf_ref;
+  set_bufref(&mbuf_ref, mbuf);
+  mbuf_undo_journal_T *j = &mbuf->b_slices->undo_journal;
+
+  int applied = 0;
+  bool warned_diverged = false;
+  linenr_T old_mbuf_lines = mbuf->b_ml.ml_line_count;
+  linenr_T final_lnum = curwin->w_cursor.lnum;
+  colnr_T final_col = curwin->w_cursor.col;
+  int64_t last_txn_seq = 0;
+  time_t last_txn_time = 0;
+
+  for (int step = 0; step < count; step++) {
+    if (!bufref_valid(&mbuf_ref) || !buf_is_slice(mbuf)) {
+      break;
+    }
+    j = &mbuf->b_slices->undo_journal;
+    if (undo) {
+      if (j->cursor == 0) {
+        break;
+      }
+    } else {
+      if (j->cursor >= kv_size(j->txns)) {
+        break;
+      }
+    }
+
+    size_t txn_idx = undo ? (j->cursor - 1) : j->cursor;
+    mbuf_undo_txn_T *txn = &kv_A(j->txns, txn_idx);
+    last_txn_seq = txn->seq;
+    last_txn_time = txn->timestamp;
+    size_t nsrcs = kv_size(txn->srcs);
+
+    buf_T *primary_sbuf = NULL;
+    linenr_T primary_src_lnum = 0;
+    colnr_T primary_src_col = 0;
+    bool all_ok = true;
+
+    for (size_t idx = 0; idx < nsrcs; idx++) {
+      size_t si = undo ? (nsrcs - 1 - idx) : idx;
+      mbuf_undo_src_T *rec = &kv_A(txn->srcs, si);
+      buf_T *sbuf = handle_get_buffer(rec->src_handle);
+      if (sbuf == NULL || sbuf->b_ml.ml_mfp == NULL || buf_is_slice(sbuf)) {
+        continue;
+      }
+
+      int expected_cur = undo ? rec->seq_after : rec->seq_before;
+      int target_seq = undo ? rec->seq_before : rec->seq_after;
+
+      if (sbuf->b_u_seq_cur == target_seq) {
+        // Already at target state (e.g. undone directly in source buffer).
+        continue;
+      }
+      if (sbuf->b_u_seq_cur != expected_cur) {
+        all_ok = false;
+        if (!warned_diverged && !quiet) {
+          msg(_("Source buffer changed externally; skipping diverged undo"), 0);
+          warned_diverged = true;
+        }
+        continue;
+      }
+
+      CtxSwitch cs = { 0 };
+      ctx_switch(&cs, NULL, NULL, sbuf, kCtxNoDisplay | kCtxNoEvents);
+      bool save_undo_undoes = undo_undoes;
+      undo_undoes = undo;
+      if (undo) {
+        if (sbuf->b_u_newhead != NULL && sbuf->b_u_newhead->uh_seq == expected_cur
+            && sbuf->b_u_curhead == NULL) {
+          u_doit(1, true, true);
+        }
+        if (sbuf->b_u_seq_cur != target_seq) {
+          msg_silent++;
+          undo_time(target_seq, false, false, true);
+          msg_silent--;
+        }
+      } else {
+        if (sbuf->b_u_curhead != NULL && sbuf->b_u_curhead->uh_seq == target_seq) {
+          u_doit(1, true, true);
+        }
+        if (sbuf->b_u_seq_cur != target_seq) {
+          msg_silent++;
+          undo_time(target_seq, false, false, true);
+          msg_silent--;
+        }
+      }
+      undo_undoes = save_undo_undoes;
+      linenr_T restored_lnum = curwin->w_cursor.lnum;
+      colnr_T restored_col = curwin->w_cursor.col;
+      ctx_restore(&cs);
+
+      if (si == 0 || primary_sbuf == NULL) {
+        primary_sbuf = sbuf;
+        primary_src_lnum = restored_lnum > 0 ? restored_lnum : rec->src_lnum;
+        primary_src_col = restored_col;
+      }
+    }
+
+    if (!bufref_valid(&mbuf_ref) || !buf_is_slice(mbuf)) {
+      break;
+    }
+
+    j = &mbuf->b_slices->undo_journal;
+    txn = &kv_A(j->txns, txn_idx);
+    if (all_ok) {
+      mbuf_u_apply_snaps(mbuf, txn, undo);
+    }
+
+    if (undo) {
+      j->cursor--;
+    } else {
+      j->cursor++;
+    }
+    applied++;
+
+    // Map restored cursor back into mbuf coordinates.
+    int mapped = (primary_sbuf != NULL && primary_src_lnum >= 1)
+                 ? slice_src_row_to_mbuf_row(mbuf, primary_sbuf, (int)(primary_src_lnum - 1))
+                 : -1;
+    if (mapped >= 0) {
+      final_lnum = (linenr_T)(mapped + 1);
+      final_col = primary_src_col;
+    } else {
+      final_lnum = MIN(txn->mbuf_lnum, mbuf->b_ml.ml_line_count);
+      final_col = txn->mbuf_col;
+    }
+  }
+
+  if (bufref_valid(&mbuf_ref) && buf_is_slice(mbuf)) {
+    slice_sync_modified(mbuf);
+    if (applied > 0) {
+      curwin->w_cursor.lnum = MAX(1, MIN(final_lnum, mbuf->b_ml.ml_line_count));
+      curwin->w_cursor.col = final_col;
+      check_cursor(curwin);
+      redraw_buf_later(mbuf, UPD_NOT_VALID);
+      if ((fdo_flags & kOptFdoFlagUndo) && KeyTyped) {
+        foldOpenCursor();
+      }
+      if (!quiet && !global_busy && messaging() && !shortmess(kShmUndo)) {
+        linenr_T delta = mbuf->b_ml.ml_line_count - old_mbuf_lines;
+        const char *msgstr;
+        int64_t report_n;
+        if (delta == 1) {
+          msgstr = N_("more line");
+          report_n = 1;
+        } else if (delta > 1) {
+          msgstr = N_("more lines");
+          report_n = delta;
+        } else if (delta == -1) {
+          msgstr = N_("line less");
+          report_n = 1;
+        } else if (delta < -1) {
+          msgstr = N_("fewer lines");
+          report_n = -delta;
+        } else {
+          msgstr = (applied == 1) ? N_("change") : N_("changes");
+          report_n = applied;
+        }
+        char msgbuf[80];
+        undo_fmt_time(msgbuf, sizeof(msgbuf), last_txn_time);
+        msg_ext_set_kind("undo");
+        smsg_keep(0, _("%" PRId64 " %s; %s #%" PRId64 "  %s"),
+                  report_n, _(msgstr), undo ? _("before") : _("after"),
+                  (int64_t)last_txn_seq, msgbuf);
+      }
+    } else if (!quiet && !warned_diverged && !shortmess(kShmUndo)) {
+      msg(undo ? _("Already at oldest change") : _("Already at newest change"), 0);
+    }
+  }
+
+  return applied;
+}
+
 /// If 'cpoptions' contains 'u': Undo the previous undo or redo (vi compatible).
 /// If 'cpoptions' does not contain 'u': Always undo.
 void u_undo(int count)
 {
   if (buf_is_slice(curbuf)) {
-    buf_group_T *g = NULL;
-    buf_interval_T *it = slice_find_interval(curbuf, curwin->w_cursor.lnum, &g);
-    if (it != NULL && g != NULL && !g->is_virtual && g->src_buf != NULL
-        && g->src_buf->b_ml.ml_mfp != NULL) {
-      buf_T *sbuf = g->src_buf;
-      linenr_T src_lnum = it->src_start + (curwin->w_cursor.lnum - it->slice_start);
-      CtxSwitch cs = { 0 };
-      ctx_switch(&cs, NULL, NULL, sbuf, kCtxNoDisplay | kCtxNoEvents);
-      curwin->w_cursor.lnum = src_lnum;
-      u_undo(count);
-      ctx_restore(&cs);
-      redraw_buf_later(curbuf, UPD_NOT_VALID);
-      return;
+    if (!curbuf->b_u_synced) {
+      u_sync(curbuf, true);
+      count = 1;
     }
+    if (vim_strchr(p_cpo, kCpoUndo) == NULL) {
+      undo_undoes = true;
+    } else {
+      undo_undoes = !undo_undoes;
+    }
+    mbuf_u_doit(count, undo_undoes, false);
+    return;
   }
 
   // If we get an undo command while executing a macro, we behave like the
@@ -1928,20 +2529,11 @@ void u_undo(int count)
 void u_redo(int count)
 {
   if (buf_is_slice(curbuf)) {
-    buf_group_T *g = NULL;
-    buf_interval_T *it = slice_find_interval(curbuf, curwin->w_cursor.lnum, &g);
-    if (it != NULL && g != NULL && !g->is_virtual && g->src_buf != NULL
-        && g->src_buf->b_ml.ml_mfp != NULL) {
-      buf_T *sbuf = g->src_buf;
-      linenr_T src_lnum = it->src_start + (curwin->w_cursor.lnum - it->slice_start);
-      CtxSwitch cs = { 0 };
-      ctx_switch(&cs, NULL, NULL, sbuf, kCtxNoDisplay | kCtxNoEvents);
-      curwin->w_cursor.lnum = src_lnum;
-      u_redo(count);
-      ctx_restore(&cs);
-      redraw_buf_later(curbuf, UPD_NOT_VALID);
-      return;
+    if (vim_strchr(p_cpo, kCpoUndo) == NULL) {
+      undo_undoes = false;
     }
+    mbuf_u_doit(count, undo_undoes, false);
+    return;
   }
 
   if (vim_strchr(p_cpo, kCpoUndo) == NULL) {
@@ -1957,6 +2549,35 @@ void u_redo(int count)
 /// @param do_buf_event If `true`, send the changedtick with the buffer updates
 bool u_undo_and_forget(int count, bool do_buf_event)
 {
+  if (buf_is_slice(curbuf)) {
+    if (!curbuf->b_u_synced) {
+      u_sync(curbuf, true);
+      count = 1;
+    }
+    mbuf_undo_journal_T *j = &curbuf->b_slices->undo_journal;
+    size_t old_cursor = j->cursor;
+    int applied = mbuf_u_doit(count, true, true);
+    if (applied == 0 || !buf_is_slice(curbuf)) {
+      return false;
+    }
+    j = &curbuf->b_slices->undo_journal;
+    // Forget undone source undo branches and truncate journal tail.
+    for (size_t i = j->cursor; i < old_cursor && i < kv_size(j->txns); i++) {
+      mbuf_undo_txn_T *txn = &kv_A(j->txns, i);
+      for (size_t si = 0; si < kv_size(txn->srcs); si++) {
+        buf_T *sbuf = handle_get_buffer(kv_A(txn->srcs, si).src_handle);
+        if (sbuf != NULL && sbuf->b_u_curhead != NULL) {
+          u_forget_header(sbuf, sbuf->b_u_curhead);
+        }
+      }
+    }
+    for (size_t i = j->cursor; i < kv_size(j->txns); i++) {
+      slice_undo_txn_free(&kv_A(j->txns, i));
+    }
+    kv_size(j->txns) = j->cursor;
+    return true;
+  }
+
   if (curbuf->b_u_synced == false) {
     u_sync(curbuf, true);
     count = 1;
@@ -2065,6 +2686,78 @@ void undo_time(int step, bool sec, bool file, bool absolute)
   // First make sure the current undoable change is synced.
   if (!curbuf->b_u_synced) {
     u_sync(curbuf, true);
+  }
+
+  if (buf_is_slice(curbuf)) {
+    mbuf_undo_journal_T *j = &curbuf->b_slices->undo_journal;
+    size_t n = kv_size(j->txns);
+    size_t target_cursor = j->cursor;
+    if (absolute) {
+      if (step <= 0) {
+        target_cursor = 0;
+      } else {
+        target_cursor = n;
+        for (size_t i = 0; i < n; i++) {
+          if (kv_A(j->txns, i).seq >= step) {
+            target_cursor = (kv_A(j->txns, i).seq == step) ? (i + 1) : i;
+            break;
+          }
+        }
+      }
+    } else if (sec) {
+      time_t cur_t = (j->cursor > 0) ? kv_A(j->txns, j->cursor - 1).timestamp : time(NULL);
+      time_t target_t = cur_t + step;
+      if (step < 0) {
+        target_cursor = 0;
+        for (size_t i = j->cursor; i > 0; i--) {
+          if (kv_A(j->txns, i - 1).timestamp <= target_t) {
+            target_cursor = i;
+            break;
+          }
+        }
+      } else {
+        target_cursor = n;
+        for (size_t i = j->cursor; i < n; i++) {
+          if (kv_A(j->txns, i).timestamp >= target_t) {
+            target_cursor = i + 1;
+            break;
+          }
+        }
+      }
+    } else if (file) {
+      int cur_save = (j->cursor > 0) ? kv_A(j->txns, j->cursor - 1).save_nr : 0;
+      int want_save = (step < 0)
+                      ? (cur_save > 0 ? cur_save + step : j->save_nr_last + step + 1)
+                      : (cur_save + step);
+      if (want_save <= 0) {
+        target_cursor = 0;
+      } else {
+        target_cursor = (step < 0) ? 0 : n;
+        for (size_t i = 0; i < n; i++) {
+          if (kv_A(j->txns, i).save_nr >= want_save) {
+            target_cursor = i + 1;
+            break;
+          }
+        }
+      }
+    } else {
+      ptrdiff_t want = (ptrdiff_t)j->cursor + (ptrdiff_t)step;
+      if (want < 0) {
+        want = 0;
+      } else if ((size_t)want > n) {
+        want = (ptrdiff_t)n;
+      }
+      target_cursor = (size_t)want;
+    }
+
+    if (target_cursor < j->cursor) {
+      mbuf_u_doit((int)(j->cursor - target_cursor), true, false);
+    } else if (target_cursor > j->cursor) {
+      mbuf_u_doit((int)(target_cursor - j->cursor), false, false);
+    } else {
+      msg(step < 0 ? _("Already at oldest change") : _("Already at newest change"), 0);
+    }
+    return;
   }
 
   u_newcount = 0;
@@ -2426,27 +3119,12 @@ static void u_undoredo(bool undo, bool do_buf_event)
     if (bot == 0) {
       bot = curbuf->b_ml.ml_line_count + 1;
     }
-    if (buf_is_slice(curbuf)) {
-      if (top >= curbuf->b_ml.ml_line_count) {
-        continue;
-      }
-      if (bot > curbuf->b_ml.ml_line_count + 1) {
-        bot = curbuf->b_ml.ml_line_count + 1;
-      }
-      if (top >= bot) {
-        bot = top + 1 + uep->ue_size;
-        if (bot > curbuf->b_ml.ml_line_count + 1) {
-          bot = curbuf->b_ml.ml_line_count + 1;
-        }
-      }
-    } else {
-      if (top > curbuf->b_ml.ml_line_count || top >= bot
-          || bot > curbuf->b_ml.ml_line_count + 1) {
-        unblock_autocmds();
-        iemsg(_("E438: u_undo: line numbers wrong"));
-        changed(curbuf);                // don't want UNCHANGED now
-        return;
-      }
+    if (top > curbuf->b_ml.ml_line_count || top >= bot
+        || bot > curbuf->b_ml.ml_line_count + 1) {
+      unblock_autocmds();
+      iemsg(_("E438: u_undo: line numbers wrong"));
+      changed(curbuf);                // don't want UNCHANGED now
+      return;
     }
 
     linenr_T oldsize = bot - top - 1;        // number of lines before undo
@@ -2817,24 +3495,81 @@ void undo_fmt_time(char *buf, size_t buflen, time_t tt)
 /// @param force  If true, also syncs even when `no_u_sync` is set.
 void u_sync(buf_T *buf, bool force)
 {
-  if (buf_is_slice(buf)) {
-    for (size_t i = 0; i < kv_size(buf->b_slices->groups); i++) {
-      buf_group_T *g = &kv_A(buf->b_slices->groups, i);
-      if (!g->is_virtual && g->src_buf != NULL && !g->src_buf->b_u_synced) {
-        if (get_undolevel(g->src_buf) < 0) {
-          g->src_buf->b_u_synced = true;
-        } else {
-          u_getbot(g->src_buf);
-          g->src_buf->b_u_curhead = NULL;
-        }
-      }
-    }
-    buf->b_u_synced = true;
+  // Skip it when already synced or syncing is disabled (applies to slice buffers too!).
+  if (buf->b_u_synced || (!force && no_u_sync > 0)) {
     return;
   }
 
-  // Skip it when already synced or syncing is disabled.
-  if (buf->b_u_synced || (!force && no_u_sync > 0)) {
+  if (buf_is_slice(buf)) {
+    buf_slices_T *s = buf->b_slices;
+    mbuf_undo_journal_T *j = &s->undo_journal;
+    if (j->has_open_txn) {
+      for (size_t i = 0; i < kv_size(j->open_txn.srcs); i++) {
+        mbuf_undo_src_T *rec = &kv_A(j->open_txn.srcs, i);
+        buf_T *sbuf = handle_get_buffer(rec->src_handle);
+        if (sbuf != NULL && !buf_is_slice(sbuf)) {
+          if (!sbuf->b_u_synced) {
+            u_sync(sbuf, true);
+          }
+          rec->seq_after = sbuf->b_u_seq_cur;
+        }
+      }
+
+      if (j->in_checkpoint) {
+        // Speculative preview edit: do not commit into persistent mbuf journal.
+        slice_undo_txn_free(&j->open_txn);
+        j->has_open_txn = false;
+      } else {
+        // Capture complete post-edit interval list per snapshotted group for accurate redo.
+        kvec_t(bool) used = KV_INITIAL_VALUE;
+        for (size_t gi = 0; gi < kv_size(s->groups); gi++) {
+          kv_push(used, false);
+        }
+        const bool *used_ptr = kv_size(used) > 0 ? &kv_A(used, 0) : NULL;
+        for (size_t i = 0; i < kv_size(j->open_txn.snaps); i++) {
+          mbuf_undo_group_snap_T *sn = &kv_A(j->open_txn.snaps, i);
+          kv_size(sn->after) = 0;
+          buf_T *sbuf = handle_get_buffer(sn->src_handle);
+          if (sbuf == NULL) {
+            continue;
+          }
+          size_t gi = mbuf_match_live_group(s, sn, sbuf, used_ptr);
+          if (gi != SIZE_MAX) {
+            kv_A(used, gi) = true;
+            buf_group_T *g = &kv_A(s->groups, gi);
+            for (size_t ii = 0; ii < kv_size(g->intervals); ii++) {
+              buf_interval_T *it = &kv_A(g->intervals, ii);
+              kv_push(sn->after, ((mbuf_undo_range_T){
+                .src_start = it->src_start,
+                .src_end = it->src_end,
+              }));
+            }
+          }
+        }
+        kv_destroy(used);
+
+        // Drop redo tail if editing after undo.
+        if (j->cursor < kv_size(j->txns)) {
+          for (size_t i = j->cursor; i < kv_size(j->txns); i++) {
+            slice_undo_txn_free(&kv_A(j->txns, i));
+          }
+          kv_size(j->txns) = j->cursor;
+        }
+
+        if (kv_size(j->open_txn.srcs) > 0) {
+          j->open_txn.seq = j->next_seq++;
+          j->open_txn.timestamp = time(NULL);
+          kv_push(j->txns, j->open_txn);
+          j->cursor = kv_size(j->txns);
+          kv_init(j->open_txn.srcs);
+          kv_init(j->open_txn.snaps);
+        } else {
+          slice_undo_txn_free(&j->open_txn);
+        }
+        j->has_open_txn = false;
+      }
+    }
+    buf->b_u_synced = true;
     return;
   }
 
@@ -2849,6 +3584,35 @@ void u_sync(buf_T *buf, bool force)
 /// ":undolist": List the leafs of the undo tree
 void ex_undolist(exarg_T *eap)
 {
+  if (buf_is_slice(curbuf)) {
+    mbuf_undo_journal_T *j = &curbuf->b_slices->undo_journal;
+    msg_ext_set_kind("list_cmd");
+    if (kv_size(j->txns) == 0) {
+      msg(_("Nothing to undo"), 0);
+      return;
+    }
+    msg_start();
+    msg_puts_hl(_("number changes  when               saved"), HLF_T, false);
+    for (size_t i = 0; i < kv_size(j->txns) && !got_int; i++) {
+      mbuf_undo_txn_T *txn = &kv_A(j->txns, i);
+      vim_snprintf(IObuff, IOSIZE, "%6" PRId64 " %7zu  ", txn->seq, i + 1);
+      undo_fmt_time(IObuff + strlen(IObuff), IOSIZE - strlen(IObuff), txn->timestamp);
+      if (txn->save_nr > 0) {
+        while (strlen(IObuff) < 33) {
+          xstrlcat(IObuff, " ", IOSIZE);
+        }
+        vim_snprintf_add(IObuff, IOSIZE, "  %3d", txn->save_nr);
+      }
+      msg_putchar('\n');
+      if (got_int) {
+        break;
+      }
+      msg_puts(IObuff);
+    }
+    msg_end();
+    return;
+  }
+
   int changes = 1;
 
   // 1: walk the tree to find all leafs, put the info in "ga".
@@ -2929,6 +3693,35 @@ void ex_undolist(exarg_T *eap)
 /// ":undojoin": continue adding to the last entry list
 void ex_undojoin(exarg_T *eap)
 {
+  if (buf_is_slice(curbuf)) {
+    mbuf_undo_journal_T *j = &curbuf->b_slices->undo_journal;
+    if (kv_size(j->txns) == 0 && !j->has_open_txn) {
+      return;  // nothing changed before
+    }
+    if (j->cursor < kv_size(j->txns)) {
+      emsg(_("E790: undojoin is not allowed after undo"));
+      return;
+    }
+    if (!curbuf->b_u_synced && j->has_open_txn) {
+      return;  // already unsynced
+    }
+    if (kv_size(j->txns) == 0) {
+      return;
+    }
+    j->open_txn = kv_pop(j->txns);
+    j->cursor = kv_size(j->txns);
+    j->has_open_txn = true;
+    for (size_t i = 0; i < kv_size(j->open_txn.srcs); i++) {
+      buf_T *sbuf = handle_get_buffer(kv_A(j->open_txn.srcs, i).src_handle);
+      if (sbuf != NULL && sbuf->b_u_newhead != NULL && sbuf->b_u_curhead == NULL
+          && sbuf->b_u_synced && get_undolevel(sbuf) >= 0) {
+        sbuf->b_u_synced = false;
+      }
+    }
+    curbuf->b_u_synced = false;
+    return;
+  }
+
   if (curbuf->b_u_newhead == NULL) {
     return;                 // nothing changed before
   }
@@ -2988,6 +3781,15 @@ void u_find_first_changed(void)
 /// used for "u".
 void u_update_save_nr(buf_T *buf)
 {
+  if (buf_is_slice(buf)) {
+    mbuf_undo_journal_T *j = &buf->b_slices->undo_journal;
+    j->save_nr_last++;
+    if (j->cursor > 0 && j->cursor <= kv_size(j->txns)) {
+      kv_A(j->txns, j->cursor - 1).save_nr = j->save_nr_last;
+    }
+    return;
+  }
+
   buf->b_u_save_nr_last++;
   buf->b_u_save_nr_cur = buf->b_u_save_nr_last;
   u_header_T *uhp = buf->b_u_curhead;
@@ -3036,23 +3838,14 @@ static void u_getbot(buf_T *buf)
     // the new ue_bot is computed from the number of lines that has been
     // inserted (0 - deleted) since calling u_save. This is equal to the
     // old line count subtracted from the current line count.
-    if (buf_is_slice(buf)) {
-      // In a slice buffer, ml_line_count may have changed due to external slice
-      // reindexing (e.g. search updates), not by local line insertion/deletion.
-      uep->ue_bot = uep->ue_top + uep->ue_size + 1;
-      if (uep->ue_bot > buf->b_ml.ml_line_count + 1) {
-        uep->ue_bot = buf->b_ml.ml_line_count + 1;
-      }
-    } else {
-      linenr_T extra = buf->b_ml.ml_line_count - uep->ue_lcount;
-      uep->ue_bot = uep->ue_top + uep->ue_size + 1 + extra;
-      if (uep->ue_bot < 1 || uep->ue_bot > buf->b_ml.ml_line_count) {
-        iemsg(_(e_undo_line_missing));
-        uep->ue_bot = uep->ue_top + 1;        // assume all lines deleted, will
-                                              // get all the old lines back
-                                              // without deleting the current
-                                              // ones
-      }
+    linenr_T extra = buf->b_ml.ml_line_count - uep->ue_lcount;
+    uep->ue_bot = uep->ue_top + uep->ue_size + 1 + extra;
+    if (uep->ue_bot < 1 || uep->ue_bot > buf->b_ml.ml_line_count) {
+      iemsg(_(e_undo_line_missing));
+      uep->ue_bot = uep->ue_top + 1;        // assume all lines deleted, will
+                                            // get all the old lines back
+                                            // without deleting the current
+                                            // ones
     }
 
     buf->b_u_newhead->uh_getbot_entry = NULL;
@@ -3305,6 +4098,10 @@ void u_undoline(void)
     beep_flush();
     return;
   }
+  if (buf_is_slice(curbuf)
+      && !slice_check_range(curbuf, curbuf->b_u_line_lnum, curbuf->b_u_line_lnum, false, NULL)) {
+    return;
+  }
   atom_did_global_op();  // multicursor: treat "U" as a global op.
 
   // first save the line for the 'u' command
@@ -3360,17 +4157,7 @@ bool bufIsChanged(buf_T *buf)
   FUNC_ATTR_NONNULL_ALL FUNC_ATTR_WARN_UNUSED_RESULT
 {
   if (buf_is_slice(buf)) {
-    if (buf->b_slices != NULL) {
-      for (size_t i = 0; i < kv_size(buf->b_slices->groups); i++) {
-        buf_group_T *cg = &kv_A(buf->b_slices->groups, i);
-        buf_T *sbuf = cg->is_virtual ? NULL : cg->src_buf;
-        if (sbuf != NULL && sbuf != buf && !bt_dontwrite(sbuf)
-            && sbuf->b_ffname != NULL && bufIsChanged(sbuf)) {
-          return true;
-        }
-      }
-    }
-    return false;
+    return slice_any_source_dirty(buf);
   }
 
   // In a "prompt" buffer we respect 'modified' if the user or a plugin explicitly set it.
@@ -3468,6 +4255,45 @@ void f_undotree(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
 
   dict_T *dict = rettv->vval.v_dict;
 
+  if (buf_is_slice(buf)) {
+    mbuf_undo_journal_T *j = &buf->b_slices->undo_journal;
+    size_t n = kv_size(j->txns);
+    int64_t seq_last = j->next_seq > 1 ? j->next_seq - 1 : 0;
+    int64_t seq_cur = (j->cursor > 0 && j->cursor <= n)
+                      ? kv_A(j->txns, j->cursor - 1).seq : 0;
+    time_t time_cur = (j->cursor > 0 && j->cursor <= n)
+                      ? kv_A(j->txns, j->cursor - 1).timestamp : 0;
+    int save_cur = (j->cursor > 0 && j->cursor <= n)
+                   ? kv_A(j->txns, j->cursor - 1).save_nr : 0;
+
+    tv_dict_add_nr(dict, S_LEN("synced"), (varnumber_T)buf->b_u_synced);
+    tv_dict_add_nr(dict, S_LEN("seq_last"), (varnumber_T)seq_last);
+    tv_dict_add_nr(dict, S_LEN("save_last"), (varnumber_T)j->save_nr_last);
+    tv_dict_add_nr(dict, S_LEN("seq_cur"), (varnumber_T)seq_cur);
+    tv_dict_add_nr(dict, S_LEN("time_cur"), (varnumber_T)time_cur);
+    tv_dict_add_nr(dict, S_LEN("save_cur"), (varnumber_T)save_cur);
+
+    list_T *const list = tv_list_alloc((ptrdiff_t)n);
+    for (size_t i = 0; i < n; i++) {
+      mbuf_undo_txn_T *txn = &kv_A(j->txns, i);
+      dict_T *const ed = tv_dict_alloc();
+      tv_dict_add_nr(ed, S_LEN("seq"), (varnumber_T)txn->seq);
+      tv_dict_add_nr(ed, S_LEN("time"), (varnumber_T)txn->timestamp);
+      if (i + 1 == n) {
+        tv_dict_add_nr(ed, S_LEN("newhead"), 1);
+      }
+      if (i == j->cursor) {
+        tv_dict_add_nr(ed, S_LEN("curhead"), 1);
+      }
+      if (txn->save_nr > 0) {
+        tv_dict_add_nr(ed, S_LEN("save"), (varnumber_T)txn->save_nr);
+      }
+      tv_list_append_dict(list, ed);
+    }
+    tv_dict_add_list(dict, S_LEN("entries"), list);
+    return;
+  }
+
   tv_dict_add_nr(dict, S_LEN("synced"), (varnumber_T)buf->b_u_synced);
   tv_dict_add_nr(dict, S_LEN("seq_last"), (varnumber_T)buf->b_u_seq_last);
   tv_dict_add_nr(dict, S_LEN("save_last"), (varnumber_T)buf->b_u_save_nr_last);
@@ -3546,6 +4372,75 @@ void u_checkpoint(UndoCheckpoint *uc, buf_T *buf)
   uc->uc_undolevels = buf->b_p_ul;
   uc->uc_changedtick = buf_get_changedtick(buf);
 
+  if (buf_is_slice(buf)) {
+    buf_slices_T *s = buf->b_slices;
+    mbuf_undo_journal_T *j = &s->undo_journal;
+    bool caller_owns_srcs = j->in_checkpoint;
+    j->checkpoint_cursor = j->cursor;
+    j->checkpoint_next_seq = j->next_seq;
+    j->in_checkpoint = true;
+
+    // Snapshot every live group's complete interval list so destructive previews
+    // restore exact multi-slice topology on rollback.
+    slice_undo_cp_snaps_clear(j);
+    kv_size(j->cp_srcs) = 0;
+    for (size_t gi = 0; gi < kv_size(s->groups); gi++) {
+      buf_group_T *g = &kv_A(s->groups, gi);
+      if (g->is_virtual || g->src_buf == NULL || g->src_buf->b_ml.ml_mfp == NULL) {
+        continue;
+      }
+      buf_T *sbuf = g->src_buf;
+      mbuf_undo_group_snap_T snap = {
+        .src_handle = sbuf->handle,
+        .id = g->id != NULL ? xstrdup(g->id) : NULL,
+        .path = g->path != NULL ? xstrdup(g->path) : NULL,
+        .filetype = g->filetype != NULL ? xstrdup(g->filetype) : NULL,
+        .show_lnum = g->show_lnum,
+        .group_idx = gi,
+        .before = KV_INITIAL_VALUE,
+        .after = KV_INITIAL_VALUE,
+      };
+      for (size_t ii = 0; ii < kv_size(g->intervals); ii++) {
+        buf_interval_T *it = &kv_A(g->intervals, ii);
+        kv_push(snap.before, ((mbuf_undo_range_T){
+          .src_start = it->src_start,
+          .src_end = it->src_end,
+        }));
+      }
+      kv_push(j->cp_snaps, snap);
+
+      if (!caller_owns_srcs) {
+        bool already = false;
+        for (size_t k = 0; k < kv_size(j->cp_srcs); k++) {
+          if (kv_A(j->cp_srcs, k).src_handle == sbuf->handle) {
+            already = true;
+            break;
+          }
+        }
+        if (!already) {
+          mbuf_undo_cp_src_T cp = {
+            .src_handle = sbuf->handle,
+            .save_b_changed = sbuf->b_changed,
+            .save_b_p_ma = sbuf->b_p_ma,
+            .save_b_op_start = sbuf->b_op_start,
+            .save_b_op_end = sbuf->b_op_end,
+          };
+          u_checkpoint(&cp.uc, sbuf);
+          kv_push(j->cp_srcs, cp);
+        }
+      }
+    }
+
+    // Detach U-line buffer (owned by `uc` until u_rollback) so slice_reindex()
+    // calling u_clearline(buf) during preview cannot free uc->uc_line_ptr.
+    buf->b_u_line_ptr = NULL;
+    buf->b_u_line_lnum = 0;
+    buf->b_u_line_colnr = 0;
+    buf->b_u_synced = true;
+    buf->b_p_ul = INT_MAX;
+    return;
+  }
+
   u_clearall(buf);
   buf->b_p_ul = INT_MAX;  // Make sure we can undo all changes
 }
@@ -3555,6 +4450,65 @@ void u_checkpoint(UndoCheckpoint *uc, buf_T *buf)
 void u_rollback(UndoCheckpoint *uc, buf_T *buf)
   FUNC_ATTR_NONNULL_ALL
 {
+  if (buf_is_slice(buf)) {
+    buf_slices_T *s = buf->b_slices;
+    mbuf_undo_journal_T *j = &s->undo_journal;
+
+    // Discard any unsynced preview transaction.
+    if (j->has_open_txn) {
+      slice_undo_txn_free(&j->open_txn);
+      j->has_open_txn = false;
+    }
+
+    // Roll back any backing source buffers checkpointed directly by u_checkpoint().
+    for (size_t i = 0; i < kv_size(j->cp_srcs); i++) {
+      mbuf_undo_cp_src_T *cp = &kv_A(j->cp_srcs, i);
+      buf_T *sbuf = handle_get_buffer(cp->src_handle);
+      if (sbuf != NULL && !buf_is_slice(sbuf)) {
+        sbuf->b_changed = cp->save_b_changed;
+        u_rollback(&cp->uc, sbuf);
+        sbuf->b_op_start = cp->save_b_op_start;
+        sbuf->b_op_end = cp->save_b_op_end;
+        sbuf->b_p_ma = cp->save_b_p_ma;
+      }
+    }
+    kv_size(j->cp_srcs) = 0;
+
+    // Restore every snapshotted live group's complete interval list wholesale.
+    bool restored_any = mbuf_restore_group_snaps(
+      buf, kv_size(j->cp_snaps) > 0 ? &kv_A(j->cp_snaps, 0) : NULL, kv_size(j->cp_snaps), true);
+    slice_undo_cp_snaps_clear(j);
+
+    // Truncate any transactions past checkpoint_cursor and restore journal counters.
+    if (j->checkpoint_cursor < kv_size(j->txns)) {
+      for (size_t i = j->checkpoint_cursor; i < kv_size(j->txns); i++) {
+        slice_undo_txn_free(&kv_A(j->txns, i));
+      }
+      kv_size(j->txns) = j->checkpoint_cursor;
+    }
+    j->cursor = j->checkpoint_cursor;
+    j->next_seq = j->checkpoint_next_seq;
+    j->in_checkpoint = false;
+
+    if (restored_any) {
+      slice_reindex(buf);
+    }
+
+    // Free any preview-allocated U-line buffer before restoring the checkpointed pointer.
+    u_clearline(buf);
+    buf->b_u_synced = uc->uc_synced;
+    buf->b_u_line_ptr = uc->uc_line_ptr;
+    buf->b_u_line_lnum = uc->uc_line_lnum;
+    buf->b_u_line_colnr = uc->uc_line_colnr;
+    if (uc->uc_changedtick != buf_get_changedtick(buf)) {
+      buf_set_changedtick(buf, uc->uc_changedtick);
+    }
+    buf->b_p_ul = uc->uc_undolevels;
+    slice_sync_modified(buf);
+    redraw_buf_later(buf, UPD_NOT_VALID);
+    return;
+  }
+
   if (buf->b_u_seq_cur != uc->uc_seq_cur) {
     int count = 0;
 

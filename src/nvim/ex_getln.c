@@ -80,6 +80,7 @@
 #include "nvim/regexp_defs.h"
 #include "nvim/register.h"
 #include "nvim/search.h"
+#include "nvim/slice.h"
 #include "nvim/state.h"
 #include "nvim/state_defs.h"
 #include "nvim/strings.h"
@@ -2517,6 +2518,31 @@ static void cmdpreview_prepare(CpInfo *cpinfo)
     }
 
     if (!set_has(ptr_t, &saved_bufs, buf)) {
+      // Checkpoint backing source buffers BEFORE the multibuffer itself so
+      // cmdpreview_restore_state() rolls back source buffers before restoring
+      // multibuffer intervals, and avoids double-checkpointing visible sources.
+      if (buf_is_slice(buf)) {
+        for (size_t gi = 0; gi < kv_size(buf->b_slices->groups); gi++) {
+          buf_group_T *g = &kv_A(buf->b_slices->groups, gi);
+          if (g->is_virtual || g->src_buf == NULL || g->src_buf->b_ml.ml_mfp == NULL) {
+            continue;
+          }
+          buf_T *sbuf = g->src_buf;
+          if (!set_has(ptr_t, &saved_bufs, sbuf)) {
+            CpBufInfo src_info;
+            src_info.buf = sbuf;
+            src_info.save_b_p_ma = sbuf->b_p_ma;
+            src_info.save_b_changed = sbuf->b_changed;
+            src_info.save_b_op_start = sbuf->b_op_start;
+            src_info.save_b_op_end = sbuf->b_op_end;
+            u_checkpoint(&src_info.undo_checkpoint, sbuf);
+            kv_push(cpinfo->buf_info, src_info);
+            set_put(ptr_t, &saved_bufs, sbuf);
+          }
+        }
+        buf->b_slices->undo_journal.in_checkpoint = true;
+      }
+
       CpBufInfo cp_bufinfo;
       cp_bufinfo.buf = buf;
       cp_bufinfo.save_b_p_ma = buf->b_p_ma;

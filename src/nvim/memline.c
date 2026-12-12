@@ -2487,6 +2487,13 @@ int ml_append(linenr_T lnum, char *line, colnr_T len, bool newfile)
   return ml_append_flags(lnum, line, len, newfile ? ML_APPEND_NEW : 0);
 }
 
+/// Like ml_append(), but passes an explicit SliceAppendAnchor (`kSliceAppendAfter` or
+/// `kSliceAppendBefore`) for slice buffers to disambiguate slice boundaries.
+int ml_append_anchor(linenr_T lnum, char *line, colnr_T len, bool newfile, int anchor)
+{
+  return ml_append_flags_anchor(lnum, line, len, newfile ? ML_APPEND_NEW : 0, anchor);
+}
+
 /// @param lnum  append after this line (can be 0)
 /// @param line  text of the new line
 /// @param len  length of new line, including nul, or 0
@@ -2495,8 +2502,16 @@ int ml_append(linenr_T lnum, char *line, colnr_T len, bool newfile)
 /// @return  FAIL for failure, OK otherwise
 int ml_append_flags(linenr_T lnum, char *line, colnr_T len, int flags)
 {
+  return ml_append_flags_anchor(lnum, line, len, flags, kSliceAppendAfter);
+}
+
+/// Like ml_append_flags() with an explicit SliceAppendAnchor for slice buffers.
+int ml_append_flags_anchor(linenr_T lnum, char *line, colnr_T len, int flags, int anchor)
+{
   if (buf_is_slice(curbuf)) {
-    return slice_ml_append_buf(curbuf, lnum, line, len, (flags & ML_APPEND_NEW) != 0);
+    return slice_ml_append_buf_anchor(curbuf, lnum, line, len,
+                                      (flags & ML_APPEND_NEW) != 0,
+                                      (SliceAppendAnchor)anchor);
   }
 
   // When starting up, we might still need to create the memfile
@@ -2517,8 +2532,17 @@ int ml_append_flags(linenr_T lnum, char *line, colnr_T len, int flags)
 int ml_append_buf(buf_T *buf, linenr_T lnum, char *line, colnr_T len, bool newfile)
   FUNC_ATTR_NONNULL_ARG(1)
 {
+  return ml_append_buf_anchor(buf, lnum, line, len, newfile, kSliceAppendAfter);
+}
+
+/// Like ml_append_buf() with an explicit SliceAppendAnchor for slice buffers.
+int ml_append_buf_anchor(buf_T *buf, linenr_T lnum, char *line, colnr_T len, bool newfile,
+                         int anchor)
+  FUNC_ATTR_NONNULL_ARG(1)
+{
   if (buf_is_slice(buf)) {
-    return slice_ml_append_buf(buf, lnum, line, len, newfile);
+    return slice_ml_append_buf_anchor(buf, lnum, line, len, newfile,
+                                      (SliceAppendAnchor)anchor);
   }
 
   if (buf->b_ml.ml_mfp == NULL) {

@@ -354,11 +354,22 @@ void nvim_buf_set_lines(uint64_t channel_id, Buffer buf, Integer start, Integer 
     return;
   });
 
+  bool is_pure_insert = (start == end);
+  bool insert_before = is_pure_insert && (start <= b->b_ml.ml_line_count);
+  int slice_anchor = insert_before ? kSliceAppendBefore : kSliceAppendAfter;
   if (buf_is_slice(b)) {
-    linenr_T check_lnum1 = (end > start)
-                           ? (linenr_T)start
-                           : (linenr_T)(start == 1 ? 1 : start - 1);
-    linenr_T check_lnum2 = (end > start) ? (linenr_T)(end - 1) : check_lnum1;
+    linenr_T check_lnum1;
+    linenr_T check_lnum2;
+    if (!is_pure_insert) {
+      check_lnum1 = (linenr_T)start;
+      check_lnum2 = (linenr_T)(end - 1);
+    } else if (insert_before) {
+      check_lnum1 = (linenr_T)start;
+      check_lnum2 = check_lnum1;
+    } else {
+      check_lnum1 = (linenr_T)(start > 1 ? start - 1 : 1);
+      check_lnum2 = check_lnum1;
+    }
     if (!mbuf_validate_edit_slice(b, check_lnum1, check_lnum2, err)) {
       return;
     }
@@ -390,7 +401,7 @@ void nvim_buf_set_lines(uint64_t channel_id, Buffer buf, Integer start, Integer 
       goto end;
     }
 
-    if (u_save_buf(b, (linenr_T)(start - 1), (linenr_T)end) == FAIL) {
+    if (u_save_buf_anchor(b, (linenr_T)(start - 1), (linenr_T)end, slice_anchor) == FAIL) {
       api_set_error(err, kErrorTypeException, "Failed to save undo information");
       goto end;
     }
@@ -440,7 +451,8 @@ void nvim_buf_set_lines(uint64_t channel_id, Buffer buf, Integer start, Integer 
         goto end;
       });
 
-      if (ml_append_buf(b, (linenr_T)lnum, new_lines[i], 0, false) == FAIL) {
+      int app_anchor = (insert_before && i == 0) ? kSliceAppendBefore : kSliceAppendAfter;
+      if (ml_append_buf_anchor(b, (linenr_T)lnum, new_lines[i], 0, false, app_anchor) == FAIL) {
         api_set_error(err, kErrorTypeException, "Failed to insert line");
         goto end;
       }

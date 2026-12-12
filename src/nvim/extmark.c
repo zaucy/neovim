@@ -29,6 +29,7 @@
 #include <stddef.h>
 
 #include "nvim/api/private/defs.h"
+#include "nvim/api/private/helpers.h"
 #include "nvim/buffer_defs.h"
 #include "nvim/buffer_updates.h"
 #include "nvim/decoration.h"
@@ -42,6 +43,7 @@
 #include "nvim/memline.h"
 #include "nvim/memory.h"
 #include "nvim/pos_defs.h"
+#include "nvim/slice.h"
 #include "nvim/types_defs.h"
 #include "nvim/undo.h"
 #include "nvim/undo_defs.h"
@@ -684,58 +686,93 @@ void extmark_splice_impl(buf_T *buf, int start_row, colnr_T start_col, bcount_t 
 
   if (undo == kExtmarkUndo) {
     u_header_T *uhp = u_force_get_undo_header(buf);
-    if (!uhp) {
-      return;
-    }
-
-    bool merged = false;
-    // TODO(bfredl): this is quite rudimentary. We merge small (within line)
-    // inserts with each other and small deletes with each other. Add full
-    // merge algorithm later.
-    if (old_row == 0 && new_row == 0 && kv_size(uhp->uh_extmark)) {
-      ExtmarkUndoObject *item = &kv_A(uhp->uh_extmark,
-                                      kv_size(uhp->uh_extmark) - 1);
-      if (item->type == kExtmarkSplice) {
-        ExtmarkSplice *splice = &item->data.splice;
-        if (splice->start_row == start_row && splice->old_row == 0
-            && splice->new_row == 0) {
-          if (old_col == 0 && start_col >= splice->start_col
-              && start_col <= splice->start_col + splice->new_col) {
-            splice->new_col += new_col;
-            splice->new_byte += new_byte;
-            merged = true;
-          } else if (new_col == 0
-                     && start_col == splice->start_col + splice->new_col) {
-            splice->old_col += old_col;
-            splice->old_byte += old_byte;
-            merged = true;
-          } else if (new_col == 0
-                     && start_col + old_col == splice->start_col) {
-            splice->start_col = start_col;
-            splice->start_byte = start_byte;
-            splice->old_col += old_col;
-            splice->old_byte += old_byte;
-            merged = true;
+    if (uhp != NULL) {
+      bool merged = false;
+      // TODO(bfredl): this is quite rudimentary. We merge small (within line)
+      // inserts with each other and small deletes with each other. Add full
+      // merge algorithm later.
+      if (old_row == 0 && new_row == 0 && kv_size(uhp->uh_extmark)) {
+        ExtmarkUndoObject *item = &kv_A(uhp->uh_extmark,
+                                        kv_size(uhp->uh_extmark) - 1);
+        if (item->type == kExtmarkSplice) {
+          ExtmarkSplice *splice = &item->data.splice;
+          if (splice->start_row == start_row && splice->old_row == 0
+              && splice->new_row == 0) {
+            if (old_col == 0 && start_col >= splice->start_col
+                && start_col <= splice->start_col + splice->new_col) {
+              splice->new_col += new_col;
+              splice->new_byte += new_byte;
+              merged = true;
+            } else if (new_col == 0
+                       && start_col == splice->start_col + splice->new_col) {
+              splice->old_col += old_col;
+              splice->old_byte += old_byte;
+              merged = true;
+            } else if (new_col == 0
+                       && start_col + old_col == splice->start_col) {
+              splice->start_col = start_col;
+              splice->start_byte = start_byte;
+              splice->old_col += old_col;
+              splice->old_byte += old_byte;
+              merged = true;
+            }
           }
         }
       }
+
+      if (!merged) {
+        ExtmarkSplice splice;
+        splice.start_row = start_row;
+        splice.start_col = start_col;
+        splice.start_byte = start_byte;
+        splice.old_row = old_row;
+        splice.old_col = old_col;
+        splice.old_byte = old_byte;
+        splice.new_row = new_row;
+        splice.new_col = new_col;
+        splice.new_byte = new_byte;
+
+        kv_push(uhp->uh_extmark,
+                ((ExtmarkUndoObject){ .type = kExtmarkSplice,
+                                      .data.splice = splice }));
+      }
     }
+  }
 
-    if (!merged) {
-      ExtmarkSplice splice;
-      splice.start_row = start_row;
-      splice.start_col = start_col;
-      splice.start_byte = start_byte;
-      splice.old_row = old_row;
-      splice.old_col = old_col;
-      splice.old_byte = old_byte;
-      splice.new_row = new_row;
-      splice.new_col = new_col;
-      splice.new_byte = new_byte;
-
-      kv_push(uhp->uh_extmark,
-              ((ExtmarkUndoObject){ .type = kExtmarkSplice,
-                                    .data.splice = splice }));
+  // Forward extmark splice (including on_bytes and undo recording) to backing src_buf.
+  if (buf_is_slice(buf) && !buf->b_slices->syncing_source_edit) {
+    buf_slices_T *s = buf->b_slices;
+    buf_T *src_buf = NULL;
+    int src_row = -1;
+    if (old_row > 0 && new_row == 0 && s->last_edit_gen == s->generation
+        && s->last_edit_src_handle != 0 && s->last_edit_mbuf_lnum == start_row + 1) {
+      src_buf = handle_get_buffer(s->last_edit_src_handle);
+      src_row = (int)s->last_edit_src_lnum - 1;
+    }
+    if ((src_buf == NULL || src_row < 0)
+        && !slice_get_source_row(buf, start_row, &src_buf, &src_row)) {
+      if (s->last_edit_gen == s->generation && s->last_edit_src_handle != 0
+          && s->last_edit_mbuf_lnum == start_row + 1) {
+        src_buf = handle_get_buffer(s->last_edit_src_handle);
+        src_row = (int)s->last_edit_src_lnum - 1;
+      }
+    }
+    if (src_buf != NULL && src_buf != buf && !buf_is_slice(src_buf)
+        && src_buf->b_ml.ml_mfp != NULL && src_row >= 0) {
+      int src_offset = ml_find_line_or_offset(src_buf, src_row + 1, NULL, true);
+      if (src_offset < 0 && src_buf->b_ml.ml_line_count > 0
+          && src_row >= src_buf->b_ml.ml_line_count) {
+        int last_off = ml_find_line_or_offset(src_buf, src_buf->b_ml.ml_line_count, NULL, true);
+        if (last_off >= 0) {
+          src_offset = last_off + (int)ml_get_buf_len(src_buf, src_buf->b_ml.ml_line_count) + 1;
+        }
+      }
+      if (src_offset < 0) {
+        src_offset = 0;
+      }
+      extmark_splice_impl(src_buf, src_row, start_col, src_offset + start_col,
+                          old_row, old_col, old_byte,
+                          new_row, new_col, new_byte, undo);
     }
   }
 }
@@ -776,23 +813,42 @@ void extmark_move_region(buf_T *buf, int start_row, colnr_T start_col, bcount_t 
 
   if (undo == kExtmarkUndo) {
     u_header_T *uhp = u_force_get_undo_header(buf);
-    if (!uhp) {
-      return;
+    if (uhp != NULL) {
+      ExtmarkMove move;
+      move.start_row = start_row;
+      move.start_col = start_col;
+      move.start_byte = start_byte;
+      move.extent_row = extent_row;
+      move.extent_col = extent_col;
+      move.extent_byte = extent_byte;
+      move.new_row = new_row;
+      move.new_col = new_col;
+      move.new_byte = new_byte;
+
+      kv_push(uhp->uh_extmark,
+              ((ExtmarkUndoObject){ .type = kExtmarkMove,
+                                    .data.move = move }));
     }
+  }
 
-    ExtmarkMove move;
-    move.start_row = start_row;
-    move.start_col = start_col;
-    move.start_byte = start_byte;
-    move.extent_row = extent_row;
-    move.extent_col = extent_col;
-    move.extent_byte = extent_byte;
-    move.new_row = new_row;
-    move.new_col = new_col;
-    move.new_byte = new_byte;
-
-    kv_push(uhp->uh_extmark,
-            ((ExtmarkUndoObject){ .type = kExtmarkMove,
-                                  .data.move = move }));
+  // Forward region move to backing src_buf.
+  if (buf_is_slice(buf) && !buf->b_slices->syncing_source_edit) {
+    buf_group_T *g = NULL;
+    buf_interval_T *it = slice_find_interval(buf, (linenr_T)(start_row + 1), &g);
+    buf_T *src_buf = NULL;
+    int src_start_row = -1;
+    int src_new_row = -1;
+    if (it != NULL && g != NULL && !g->is_virtual && g->src_buf != NULL
+        && !buf_is_slice(g->src_buf) && g->src_buf->b_ml.ml_mfp != NULL
+        && slice_get_source_row(buf, start_row, &src_buf, &src_start_row)
+        && slice_get_source_row(buf, new_row, NULL, &src_new_row)
+        && src_buf == g->src_buf) {
+      int src_base = ml_find_line_or_offset(src_buf, it->src_start, NULL, true);
+      int mbuf_base = ml_find_line_or_offset(buf, it->slice_start, NULL, true);
+      bcount_t delta = (src_base >= 0 && mbuf_base >= 0) ? (bcount_t)(src_base - mbuf_base) : 0;
+      extmark_move_region(src_buf, src_start_row, start_col, start_byte + delta,
+                          extent_row, extent_col, extent_byte,
+                          src_new_row, new_col, new_byte + delta, undo);
+    }
   }
 }

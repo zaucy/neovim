@@ -55,6 +55,7 @@
 #include "nvim/profile.h"
 #include "nvim/regexp.h"
 #include "nvim/search.h"
+#include "nvim/slice.h"
 #include "nvim/state_defs.h"
 #include "nvim/strings.h"
 #include "nvim/tag.h"
@@ -1803,6 +1804,11 @@ pos_T *findmatchlimit(oparg_T *oap, int initc, int flags, int64_t maxtravel)
 
   pos = curwin->w_cursor;
   pos.coladd = 0;
+  linenr_T min_lnum = 1;
+  linenr_T max_lnum = curbuf->b_ml.ml_line_count;
+  if (buf_is_slice(curbuf)) {
+    slice_get_bounds(curbuf, pos.lnum, &min_lnum, &max_lnum);
+  }
   char *linep = ml_get(pos.lnum);     // pointer to current line
 
   // vi compatible matching
@@ -1937,10 +1943,10 @@ pos_T *findmatchlimit(oparg_T *oap, int initc, int flags, int64_t maxtravel)
       pos.col = 0;
       while (!got_int) {
         if (hash_dir > 0) {
-          if (pos.lnum == curbuf->b_ml.ml_line_count) {
+          if (pos.lnum >= max_lnum) {
             break;
           }
-        } else if (pos.lnum == 1) {
+        } else if (pos.lnum <= min_lnum) {
           break;
         }
         pos.lnum += hash_dir;
@@ -2018,7 +2024,7 @@ pos_T *findmatchlimit(oparg_T *oap, int initc, int flags, int64_t maxtravel)
         break;
       }
       if (pos.col == 0) {               // at start of line, go to prev. one
-        if (pos.lnum == 1) {            // start of file
+        if (pos.lnum <= min_lnum) {     // start of file / slice
           break;
         }
         pos.lnum--;
@@ -2054,7 +2060,7 @@ pos_T *findmatchlimit(oparg_T *oap, int initc, int flags, int64_t maxtravel)
           // For lisp don't search for match in comment
           || (lisp && comment_col != MAXCOL
               && pos.col == (colnr_T)comment_col)) {
-        if (pos.lnum == curbuf->b_ml.ml_line_count          // end of file
+        if (pos.lnum >= max_lnum                            // end of file / slice
             // line is exhausted and comment with it,
             // don't search for match in code
             || lispcomm) {
