@@ -91,6 +91,7 @@ M.defaults = {
 --- @field marks table<integer, { above_id?: integer, above_sig?: string, above_count?: integer, below_id?: integer, below_sig?: string }>
 --- @field win_ranges table<integer, { top: integer, bot: integer, width: integer }>
 --- @field topfill_revealed table<integer, integer>
+--- @field topfill_restore table<integer, integer>
 --- @field topfill_scheduled table<integer, boolean>
 --- @field last_tick integer
 --- @field meta_version integer
@@ -396,12 +397,20 @@ local function prune_stale_marks(buf, state, cur_win, p_top, p_bot, touched_rows
     if w ~= cur_win and (not api.nvim_win_is_valid(w) or api.nvim_win_get_buf(w) ~= buf) then
       state.win_ranges[w] = nil
       state.topfill_revealed[w] = nil
+      state.topfill_restore[w] = nil
       state.topfill_scheduled[w] = nil
     end
   end
   for w in pairs(state.topfill_revealed) do
     if w ~= cur_win and (not api.nvim_win_is_valid(w) or api.nvim_win_get_buf(w) ~= buf) then
       state.topfill_revealed[w] = nil
+      state.topfill_restore[w] = nil
+      state.topfill_scheduled[w] = nil
+    end
+  end
+  for w in pairs(state.topfill_restore) do
+    if w ~= cur_win and (not api.nvim_win_is_valid(w) or api.nvim_win_get_buf(w) ~= buf) then
+      state.topfill_restore[w] = nil
       state.topfill_scheduled[w] = nil
     end
   end
@@ -441,26 +450,34 @@ local function maybe_reveal_row0_topfill(win, buf, force)
     return
   end
 
+  local restore_target = state.topfill_restore[win]
   local above_count = state.marks[0] and state.marks[0].above_count or 0
   if above_count <= 0 then
+    state.topfill_restore[win] = nil
     return
   end
 
   local max_fill = math.max(0, api.nvim_win_get_height(win) - 1)
   local target_fill = math.min(above_count, max_fill)
   local prev = state.topfill_revealed[win]
-  if not force and prev ~= nil and above_count <= prev then
+  if not force and restore_target == nil and prev ~= nil and above_count <= prev then
     return
   end
+  state.topfill_restore[win] = nil
   if target_fill <= 0 then
     return
   end
 
   local applied = false
   local clamped_fill = 0
+  local desired = 0
+  local view_topline = 0
+  local view_topfill = 0
 
   api.nvim_win_call(win, function()
     local view = vim.fn.winsaveview()
+    view_topline = view.topline
+    view_topfill = view.topfill
     local ok_th, th = pcall(api.nvim_win_text_height, win, { start_row = 0, end_row = 0 })
     if not ok_th or type(th) ~= 'table' then
       return
@@ -473,22 +490,34 @@ local function maybe_reveal_row0_topfill(win, buf, force)
 
     local should_apply = false
     if force then
-      should_apply = (view.topline == 1 and view.topfill < clamped_fill)
+      desired = clamped_fill
+      should_apply = (view.topline == 1 and view.topfill < desired)
+    elseif restore_target ~= nil then
+      desired = math.min(restore_target, clamped_fill)
+      should_apply = (view.topline == 1 and view.topfill == 0 and desired > 0)
     elseif prev == nil then
-      should_apply = (view.topline == 1 and view.topfill == 0)
+      desired = clamped_fill
+      should_apply = (view.topline == 1 and view.topfill == 0 and desired > 0)
     elseif above_count > prev then
-      should_apply = (view.topline == 1 and view.topfill == prev and clamped_fill > prev)
+      desired = clamped_fill
+      should_apply = (view.topline == 1 and view.topfill == prev and desired > prev)
     end
 
     if should_apply then
-      vim.fn.winrestview({ topline = 1, topfill = clamped_fill })
+      vim.fn.winrestview({ topline = 1, topfill = desired })
       applied = true
     end
   end)
 
   if clamped_fill > 0 then
-    if applied or prev == nil or force or clamped_fill > prev then
-      state.topfill_revealed[win] = clamped_fill
+    if applied then
+      state.topfill_revealed[win] = desired
+    elseif prev == nil then
+      state.topfill_revealed[win] = (view_topline == 1) and view_topfill or 0
+    elseif force and view_topline == 1 then
+      state.topfill_revealed[win] = math.max(view_topfill, clamped_fill)
+    elseif restore_target ~= nil and view_topline == 1 then
+      state.topfill_revealed[win] = view_topfill
     end
   end
 end
@@ -517,6 +546,11 @@ local function render_viewport(win, buf, topline, botline, emit_ephemeral)
 
   local tick = api.nvim_buf_get_changedtick(buf)
   if state.last_tick ~= tick then
+    for w, desired in pairs(state.topfill_revealed) do
+      if desired and desired > 0 then
+        state.topfill_restore[w] = desired
+      end
+    end
     api.nvim_buf_clear_namespace(buf, ui_ns, 0, -1)
     state.marks = {}
     state.last_tick = tick
@@ -572,6 +606,7 @@ local function render_viewport(win, buf, topline, botline, emit_ephemeral)
       state.marks = {}
     end
     state.topfill_revealed = {}
+    state.topfill_restore = {}
     state.topfill_scheduled = {}
     return
   end
@@ -663,6 +698,7 @@ local function render_viewport(win, buf, topline, botline, emit_ephemeral)
               virt_lines_above = true,
               virt_lines_leftcol = true,
               virt_lines_overflow = 'trunc',
+              right_gravity = false,
               priority = CHROME_PRIORITY,
             })
             mark.above_sig = sig
@@ -791,7 +827,7 @@ local function render_viewport(win, buf, topline, botline, emit_ephemeral)
   if
     emit_ephemeral
     and win_valid
-    and state.topfill_revealed[win] == nil
+    and (state.topfill_revealed[win] == nil or state.topfill_restore[win] ~= nil)
     and not state.topfill_scheduled[win]
     and state.marks[0]
     and (state.marks[0].above_count or 0) > 0
@@ -885,6 +921,7 @@ local function ensure_provider()
         return
       end
       local is_buf_win_enter = args.event == 'BufWinEnter'
+      local is_win_scrolled = args.event == 'WinScrolled'
       local enter_buf = is_buf_win_enter and args.buf or nil
       local enter_win = is_buf_win_enter and api.nvim_get_current_win() or nil
       for _, win in ipairs(api.nvim_list_wins()) do
@@ -894,11 +931,24 @@ local function ensure_provider()
           if state then
             if is_buf_win_enter and buf == enter_buf and win == enter_win then
               state.topfill_revealed[win] = nil
+              state.topfill_restore[win] = nil
+            elseif is_win_scrolled then
+              local tick_changed = api.nvim_buf_get_changedtick(buf) ~= state.last_tick
+              if
+                not tick_changed
+                and state.topfill_restore[win] == nil
+                and not state.topfill_scheduled[win]
+              then
+                local view = api.nvim_win_call(win, vim.fn.winsaveview)
+                if view and view.topline == 1 then
+                  state.topfill_revealed[win] = view.topfill
+                end
+              end
             end
             local top = math.max(0, vim.fn.line('w0', win) - 1)
             local bot = math.max(top, vim.fn.line('w$', win) - 1)
             render_viewport(win, buf, top, bot, false)
-            if is_buf_win_enter and buf == enter_buf then
+            if (is_buf_win_enter and buf == enter_buf) or state.topfill_restore[win] ~= nil then
               maybe_reveal_row0_topfill(win, buf, false)
             end
           end
@@ -924,6 +974,9 @@ local function ensure_provider()
             local top = math.max(0, vim.fn.line('w0', win) - 1)
             local bot = math.max(top, vim.fn.line('w$', win) - 1)
             render_viewport(win, buf, top, bot, false)
+            if attached[buf] and attached[buf].topfill_restore[win] ~= nil then
+              maybe_reveal_row0_topfill(win, buf, false)
+            end
           end
         end
       end
@@ -976,6 +1029,7 @@ function M.attach(buf, opts)
     marks = {},
     win_ranges = {},
     topfill_revealed = {},
+    topfill_restore = {},
     topfill_scheduled = {},
     last_tick = -1,
     meta_version = (prev and prev.meta_version or 0) + 1,
