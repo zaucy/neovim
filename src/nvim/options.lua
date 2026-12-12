@@ -5,7 +5,7 @@
 --- @field alias? string|string[]
 --- Defaults to 'did_set_str_generic' when `flags_varname` is present.
 --- @field cb? string Applies the stored value and updates derived state.
---- @field validation_cb? string Checks a candidate value without side effects.
+--- @field validation_cb? string Checks a candidate and may prepare data without side effects.
 --- @field defaults? vim.option_defaults|vim.option_value|fun(): string
 --- @field deny_duplicates? boolean
 --- @field desc? string
@@ -445,6 +445,7 @@ local options = {
         Influences the working of <BS>, <Del>, CTRL-W and CTRL-U in Insert
         mode.  This is a list of items, separated by commas.  Each item allows
         a way to backspace over something:
+
         value	effect	~
         indent	allow backspacing over autoindent
         eol	allow backspacing over line breaks (join lines)
@@ -498,11 +499,15 @@ local options = {
         done.  This is a comma-separated list of words.
 
         The main values are:
+
+        Value	Meaning ~
         "yes"	make a copy of the file and overwrite the original one
         "no"	rename the file and write a new one
         "auto"	one of the previous, what works best
 
         Extra values that can be combined with the ones above are:
+
+        Value		Meaning ~
         "breaksymlink"	always break symlinks when writing
         "breakhardlink"	always break hardlinks when writing
 
@@ -600,6 +605,7 @@ local options = {
           get one in the option (see |option-backslash|), for example: >vim
             set bdir=c:\\tmp,\ dir\\,with\\,commas,\\\ dir\ with\ spaces
         <
+
         See also 'backup' and 'writebackup' options.
         If you want to hide your backup files on Unix, consider this value: >vim
         	set backupdir=./.backup,~/.backup,.,/tmp
@@ -719,31 +725,31 @@ local options = {
         mode to be silenced.
         You can also make it flash by using 'visualbell'.
 
-        item	    meaning when present	~
-        all	    All events.
-        backspace   When hitting <BS> or <Del> and deleting results in an
-        	    error.
-        cursor	    Fail to move around using the cursor keys or
-        	    <PageUp>/<PageDown> in |Insert-mode|.
-        complete    Error occurred when using |i_CTRL-X_CTRL-K| or
-        	    |i_CTRL-X_CTRL-T|.
-        copy	    Cannot copy char from insert mode using |i_CTRL-Y| or
-        	    |i_CTRL-E|.
-        ctrlg	    Unknown Char after <C-G> in Insert mode.
-        error	    Other Error occurred (e.g. try to join last line)
-        	    (mostly used in |Normal-mode| or |Cmdline-mode|).
-        esc	    hitting <Esc> in |Normal-mode|.
-        hangul	    Ignored.
-        lang	    Calling the beep module for Lua/Mzscheme/TCL.
-        mess	    No output available for |g<|.
-        showmatch   Error occurred for 'showmatch' function.
-        operator    Empty region error |cpo-E|.
-        register    Unknown register after <C-R> in |Insert-mode|.
-        shell	    Bell from shell output |:!|.
-        spell	    Error happened on spell suggest.
-        term	    Bell from |:terminal| output.
-        wildmode    More matches in |cmdline-completion| available
-        	    (depends on the 'wildmode' setting).
+        item		meaning when present ~
+        all		All events.
+        backspace	When hitting <BS> or <Del> and deleting results in an
+        		error.
+        cursor		Fail to move around using the cursor keys or
+        		<PageUp>/<PageDown> in |Insert-mode|.
+        complete	Error occurred when using |i_CTRL-X_CTRL-K| or
+        		|i_CTRL-X_CTRL-T|.
+        copy		Cannot copy char from insert mode using |i_CTRL-Y| or
+        		|i_CTRL-E|.
+        ctrlg		Unknown Char after <C-G> in Insert mode.
+        error		Other Error occurred (e.g. try to join last line)
+        		(mostly used in |Normal-mode| or |Cmdline-mode|).
+        esc		hitting <Esc> in |Normal-mode|.
+        hangul		Ignored.
+        lang		Calling the beep module for Lua/Mzscheme/TCL.
+        mess		No output available for |g<|.
+        showmatch	Error occurred for 'showmatch' function.
+        operator	Empty region error |cpo-E|.
+        register	Unknown register after <C-R> in |Insert-mode|.
+        shell		Bell from shell output |:!|.
+        spell		Error happened on spell suggest.
+        term		Bell from |:terminal| output.
+        wildmode	More matches in |cmdline-completion| available
+        		(depends on the 'wildmode' setting).
 
         This is most useful to fine tune when in Insert mode the bell should
         be rung.  For Normal mode and Ex commands, the bell is often rung to
@@ -1152,6 +1158,7 @@ local options = {
     },
     {
       cb = 'did_set_cedit',
+      validation_cb = 'validate_cedit',
       defaults = {
         if_true = macros('CTRL_F_STR', 'string'),
         doc = 'CTRL-F',
@@ -1631,6 +1638,7 @@ local options = {
     {
       abbreviation = 'cia',
       cb = 'did_set_completeitemalign',
+      validation_cb = 'validate_completeitemalign',
       defaults = 'abbr,kind,menu',
       deny_duplicates = true,
       desc = [=[
@@ -1663,6 +1671,7 @@ local options = {
           'noinsert',
           'noselect',
           'nosort',
+          'pathopt',
           'popup',
           'preinsert',
           'preselect',
@@ -1723,6 +1732,11 @@ local options = {
            nosort   Disable sorting of completion candidates based on fuzzy
         	    scores when "fuzzy" is enabled.  Candidates will appear
         	    in their original order.
+
+           pathopt  Additionally consult the 'path' option during filename
+        	    completion.  Depending on the patterns in 'path', setting
+        	    this option may result in performance degradation due to
+        	    path expansions |i_CTRL-X_CTRL-F|
 
            popup    Show extra information about the currently selected
         	    completion in a popup window.  Only works in combination
@@ -1918,7 +1932,7 @@ local options = {
         To avoid problems with flags that are added in the future, use the
         "+=" and "-=" feature of ":set" |add-option-flags|.
 
-            contains	behavior	~
+            contains    behavior        ~
         							*cpo-a*
         	a	When included, a ":read" command with a file name
         		argument will set the alternate file name for the
@@ -2248,6 +2262,7 @@ local options = {
       desc = [=[
         Highlighting used for the line the cursor is on:
 
+        Group			Highlights ~
         CursorLine		the text line |hl-CursorLine|
         CursorLineFold		the fold column |hl-CursorLineFold|
         CursorLineSign		the sign column |hl-CursorLineSign|
@@ -2267,6 +2282,7 @@ local options = {
     {
       abbreviation = 'culopt',
       cb = 'did_set_cursorlineopt',
+      validation_cb = 'validate_cursorlineopt',
       defaults = 'both',
       -- Keep this in sync with fill_culopt_flags(). "both" is an alias (line+number), not its own bit.
       schema = {
@@ -2699,6 +2715,7 @@ local options = {
           get one in the option (see |option-backslash|), for example: >vim
             set dir=c:\\tmp,\ dir\\,with\\,commas,\\\ dir\ with\ spaces
         <
+
         Editing the same file twice will result in a warning.  Using "/tmp" on
         is discouraged: if the system crashes you lose the swap file. And
         others on the computer may be able to see the files.
@@ -2803,6 +2820,7 @@ local options = {
     {
       abbreviation = 'enc',
       cb = 'did_set_encoding',
+      validation_cb = 'validate_encoding',
       defaults = macros('ENC_DFLT', 'string'),
       desc = [=[
         String-encoding used internally and for |RPC| communication.
@@ -3057,6 +3075,7 @@ local options = {
     {
       abbreviation = 'fenc',
       cb = 'did_set_encoding',
+      validation_cb = 'validate_encoding',
       defaults = '',
       desc = [=[
         File-content encoding for the current buffer. Conversion is done with
@@ -3414,6 +3433,7 @@ local options = {
         double-width characters are not supported. |E1512|
 
         The highlighting used for these items:
+
           item		highlight group ~
           stl		StatusLine		|hl-StatusLine|
           stlnc		StatusLineNC		|hl-StatusLineNC|
@@ -3803,6 +3823,7 @@ local options = {
         			Also for |[s| and |]s|.
         	tag		jumping to a tag: ":ta", CTRL-T, etc.
         	undo		undo or redo: "u" and CTRL-R
+
         When a movement command is used for an operator (e.g., "dl" or "y%")
         this option is not used.  This means the operator will include the
         whole closed fold.
@@ -3847,6 +3868,20 @@ local options = {
       scope = { 'win' },
       short_desc = N_('expression used to display for a closed fold'),
       type = 'expr',
+    },
+    {
+      cb = 'did_set_follow',
+      defaults = false,
+      desc = [=[
+        Enables |multicursor| follow-mode: cursor-relative motions performed
+        by the primary cursor, cascade to all cursors.  Toggled by |q=|
+        (buffer-local).
+      ]=],
+      full_name = 'follow',
+      scope = { 'buf' },
+      short_desc = N_('multicursor: motions cascade to all cursors'),
+      type = 'boolean',
+      varname = 'p_follow',
     },
     {
       abbreviation = 'fex',
@@ -4770,6 +4805,8 @@ local options = {
         type.
 
         Possible values:
+
+        	Value	Meaning ~
         	nosplit	Shows the effects of a command incrementally in the
         		buffer.
         	split	Like "nosplit", but also shows partial off-screen
@@ -5058,25 +5095,15 @@ local options = {
       abbreviation = 'isi',
       cb = 'did_set_isopt',
       validation_cb = 'validate_isopt',
-      defaults = {
-        condition = 'MSWIN',
-        if_false = '@,48-57,_,192-255',
-        if_true = '@,48-57,_,128-167,224-235',
-        doc = [[for Windows:
-                    "@,48-57,_,128-167,224-235"
-         otherwise: "@,48-57,_,192-255"]],
-      },
+      defaults = '@,48-57,_,192-255',
       deny_duplicates = true,
       desc = [=[
         The characters given by this option are included in identifiers.
-        Identifiers are used in recognizing environment variables and after a
-        match of the 'define' option.  It is also used for "\i" in a
-        |pattern|.  See 'isfname' for a description of the format of this
-        option.  For '@' only characters up to 255 are used.
-        Careful: If you change this option, it might break expanding
-        environment variables.  E.g., when '/' is included and Vim tries to
-        expand "$HOME/.local/state/nvim/shada/main.shada".  Maybe you should
-        change 'iskeyword' instead.
+        Identifiers are used after a match of the 'define' option.  It is also
+        used for "\i" in a |pattern|.  See 'isfname' for a description of the
+        format of this option.  For '@' only characters up to 255 are used.
+
+        Does not affect environment variable names |expr-env|.
       ]=],
       full_name = 'isident',
       list = 'comma',
@@ -5774,6 +5801,7 @@ local options = {
     {
       abbreviation = 'menc',
       cb = 'did_set_encoding',
+      validation_cb = 'validate_encoding',
       defaults = '',
       desc = [=[
         Encoding used for reading the output of external commands.  When
@@ -6003,6 +6031,7 @@ local options = {
     {
       abbreviation = 'mopt',
       cb = 'did_set_messagesopt',
+      validation_cb = 'validate_messagesopt',
       defaults = 'hit-enter,history:500,progress:c',
       schema = {
         dict = {
@@ -6130,7 +6159,7 @@ local options = {
       defaults = false,
       desc = [=[
         When on allow some options that are an expression to be set in the
-        modeline.  Check the option for whether it is affected by
+        modeline.  Each option documents whether it is affected by
         'modelineexpr'.  Also see |modeline|.
       ]=],
       full_name = 'modelineexpr',
@@ -6236,6 +6265,8 @@ local options = {
         the mouse.
 
         Mouse support can be enabled for different modes:
+
+        	Flag	Mode ~
         	n	Normal mode
         	v	Visual mode
         	i	Insert mode
@@ -6260,6 +6291,8 @@ local options = {
         "* register if possible. See also 'clipboard'.
 
         Related options:
+
+        Option		Description ~
         'mousefocus'	window focus follows mouse pointer
         'mousemodel'	what mouse button does which action
         'mousehide'	hide mouse pointer while typing text
@@ -6839,7 +6872,9 @@ local options = {
         	set path=.,c:\\include
         <	  Or just use '/' instead: >vim
         	set path=.,c:/include
-        <	Don't forget "." or files won't even be found in the same directory as
+        <
+
+        Don't forget "." or files won't even be found in the same directory as
         the file!
         The maximum length is limited.  How much depends on the system, mostly
         it is something like 256 or 1024 characters.
@@ -7725,10 +7760,12 @@ local options = {
         This option defines the behavior of the selection.  It is only used
         in Visual and Select mode.
         Possible values:
-           value	past line     inclusive ~
+
+           value		past line	inclusive ~
            old		   no		yes
            inclusive	   yes		yes
            exclusive	   yes		no
+
         "past line" means that the cursor is allowed to be positioned one
         character past the line.
         "inclusive" means that the last character of the selection is included
@@ -7809,6 +7846,7 @@ local options = {
         Changes the effect of the |:mksession| command.  It is a comma-
         separated list of words.  Each word enables saving and restoring
         something:
+
            word		save and restore ~
            blank	empty windows
            buffers	hidden and unloaded buffers, not just those in windows
@@ -7867,6 +7905,7 @@ local options = {
         character is left out, then the default value is used for that
         parameter.  The following is a list of the identifying characters and
         the effect of their value.
+
         CHAR	VALUE	~
         						*shada-!*
         !	When included, save and restore global variables that start
@@ -8040,6 +8079,7 @@ local options = {
            'a"b', '"a\b"' is the same as "a\b" again.
         4. Outside of quotes backslash always means itself, it cannot be used
            to escape quote: 'a\"b"' is the same as "a\b".
+
         Note that such processing is done after |:set| did its own round of
         unescaping, so to keep yourself sane use |:let-&| like shown above.
         						*shell-powershell*
@@ -8334,44 +8374,45 @@ local options = {
         messages.
 
         It is a list of flags:
-         flag	meaning when present	~
-          l	use "999L, 888B" instead of "999 lines, 888 bytes"	*shm-l*
-          m	use "[+]" instead of "[Modified]"			*shm-m*
-          r	use "[RO]" instead of "[readonly]"			*shm-r*
-          w	use "[w]" instead of "written" for file write message	*shm-w*
-        	and "[a]" instead of "appended" for ':w >> file' command
-          a	all of the above abbreviations				*shm-a*
 
-          o	overwrite message for writing a file with subsequent	*shm-o*
+         flag	meaning when present	~
+          l	use "999L, 888B" instead of "999 lines, 888 bytes"      *shm-l*
+          m	use "[+]" instead of "[Modified]"                       *shm-m*
+          r	use "[RO]" instead of "[readonly]"                      *shm-r*
+          w	use "[w]" instead of "written" for file write message   *shm-w*
+        	and "[a]" instead of "appended" for ':w >> file' command
+          a	all of the above abbreviations                          *shm-a*
+        ----------------------------------------------------------------------
+          o	overwrite message for writing a file with subsequent    *shm-o*
         	message for reading a file (useful for ":wn" or when
         	'autowrite' on)
-          O	message for reading a file overwrites any previous	*shm-O*
+          O	message for reading a file overwrites any previous      *shm-O*
         	message;  also for quickfix message (e.g., ":cn")
-          s	don't give "search hit BOTTOM, continuing at TOP" or	*shm-s*
+          s	don't give "search hit BOTTOM, continuing at TOP" or    *shm-s*
         	"search hit TOP, continuing at BOTTOM" messages; when using
         	the search count do not show "W" before the count message
         	(see |shm-S| below)
-          t	truncate file message at the start if it is too long	*shm-t*
+          t	truncate file message at the start if it is too long    *shm-t*
         	to fit on the command-line, "<" will appear in the left most
         	column; ignored in Ex mode
-          T	truncate other messages in the middle if they are too	*shm-T*
+          T	truncate other messages in the middle if they are too   *shm-T*
         	long to fit on the command line; "..." will appear in the
         	middle; ignored in Ex mode
-          W	don't give "written" or "[w]" when writing a file	*shm-W*
-          A	don't give the "ATTENTION" message when an existing	*shm-A*
+          W	don't give "written" or "[w]" when writing a file       *shm-W*
+          A	don't give the "ATTENTION" message when an existing     *shm-A*
         	swap file is found
-          I	don't give the intro message when starting Vim,		*shm-I*
+          I	don't give the intro message when starting Vim,         *shm-I*
         	see |:intro|
-          c	don't give |ins-completion-menu| messages; for		*shm-c*
+          c	don't give |ins-completion-menu| messages; for          *shm-c*
         	example, "-- XXX completion (YYY)", "match 1 of 2", "The only
         	match", "Pattern not found", "Back at original", etc.
-          C	don't give messages while scanning for ins-completion	*shm-C*
+          C	don't give messages while scanning for ins-completion   *shm-C*
         	items, for instance "scanning tags"
-          q	do not show "recording @a" when recording a macro	*shm-q*
-          F	don't give the file info when editing a file, like	*shm-F*
+          q	do not show "recording @a" when recording a macro       *shm-q*
+          F	don't give the file info when editing a file, like      *shm-F*
         	`:silent` was used for the command; note that this also
         	affects messages from 'autoread' reloading
-          S	do not show search count message when searching, e.g.	*shm-S*
+          S	do not show search count message when searching, e.g.   *shm-S*
         	"[1/5]".  When the "S" flag is not present (e.g. search count
         	is shown), the "search hit BOTTOM, continuing at TOP" and
         	"search hit TOP, continuing at BOTTOM" messages are only
@@ -8379,7 +8420,7 @@ local options = {
         	search count statistics.  The maximum limit can be set with
         	the 'maxsearchcount' option, see also |searchcount()|
         	function.
-          u	don't give undo and redo messages like			*shm-u*
+          u	don't give undo and redo messages like                  *shm-u*
         	"1 line less; before #1  1 second ago", "Already at oldest
         	change" or "Already at newest change"
 
@@ -8812,6 +8853,7 @@ local options = {
     {
       abbreviation = 'spc',
       cb = 'did_set_spellcapcheck',
+      validation_cb = 'validate_spellcapcheck',
       defaults = '[.?!]\\_[\\])\'"\\t ]\\+',
       desc = [=[
         Pattern to locate the end of a sentence.  The following word will be
@@ -8951,6 +8993,7 @@ local options = {
     {
       abbreviation = 'sps',
       cb = 'did_set_spellsuggest',
+      validation_cb = 'validate_spellsuggest',
       defaults = 'best',
       -- Keep this in sync with spell_check_sps().
       schema = {
@@ -8990,9 +9033,9 @@ local options = {
         file:{filename} Read file {filename}, which must have two columns,
         		separated by a slash.  The first column contains the
         		bad word, the second column the suggested good word.
-        		Example:
-        			theribal/terrible ~
-        		Use this for common mistakes that do not appear at the
+        		Example: >
+        			theribal/terrible
+        <			Use this for common mistakes that do not appear at the
         		top of the suggestion list with the internal methods.
         		Lines without a slash are ignored, use this for
         		comments.
@@ -9008,9 +9051,9 @@ local options = {
         		|v:val| holds the badly spelled word.  The expression
         		must evaluate to a List of Lists, each with a
         		suggestion and a score.
-        		Example:
-        			[['the', 33], ['that', 44]] ~
-        		Set 'verbose' and use |z=| to see the scores that the
+        		Example: >
+        			[['the', 33], ['that', 44]]
+        <			Set 'verbose' and use |z=| to see the scores that the
         		internal methods use.  A lower score is better.
         		This may invoke |spellsuggest()| if you temporarily
         		set 'spellsuggest' to exclude the "expr:" part.
@@ -9058,6 +9101,8 @@ local options = {
         closing or resizing horizontal splits.
 
         Possible values are:
+
+          Value		Meaning ~
           cursor	Keep the same relative cursor position.
           screen	Keep the text on the same screen line.
           topline	Keep the topline the same.
@@ -9122,6 +9167,7 @@ local options = {
         Some of the items from the 'statusline' format are different for
         'statuscolumn':
 
+        Item	Meaning ~
         %l	line number column for currently drawn line
         %s	sign column for currently drawn line
         %C	fold column for currently drawn line
@@ -9176,6 +9222,7 @@ local options = {
       validation_cb = 'validate_statustabline_rulerformat',
       defaults = {
         if_true = table.concat({
+          "%(%#(%#StatusLineRemote# @%.30(%{ v:lua.require('vim._core.util').remote_host() }%<%) %#) %)",
           '%<', -- guards the default truncation from the left against a %< injected via rulerformat
           '%f',
           "%( %h%w%m%r%{ v:lua.require('vim._core.util').term_exitcode() }%)",
@@ -9223,11 +9270,10 @@ local options = {
         is 2 or 3) is controlling the output of |CTRL-G|.
 
         field	    meaning ~
-        -	    Left justify the item.  The default is right justified
+        `-`	    Left justify the item.  The default is right justified
         	    when minwid is larger than the length of the item.
         0	    Leading zeroes in numeric items.  Overridden by "-".
         minwid	    Minimum width of the item, padding as set by "-" & "0".
-        	    Value must be 50 or less.
         maxwid	    Maximum width of the item.  Truncation occurs with a "<"
         	    on the left for text items.  Numeric items will be
         	    shifted down to maxwid-2 digits followed by ">"number
@@ -9359,6 +9405,9 @@ local options = {
               applied to StatusLineNC for the statusline of non-current
               windows.
               The number N must be between 1 and 9.  See |hl-User1..9|
+        #( -  Start of a highlight scope.  The exact highlighting before the
+              scope is reset at the end.  No width fields allowed.
+        #) -  End of highlight scope.  No width fields allowed.
 
         When displaying a flag, Vim removes the leading comma, if any, when
         that flag comes right after plaintext.  This will make a nice display
@@ -9621,6 +9670,8 @@ local options = {
         |:tabclose|).  When empty Vim goes to the next (right) tabpage.
 
         Possible values (comma-separated list):
+
+           Value	Meaning ~
            left		If included, go to the previous tabpage instead of
         		the next one.
            uselast	If included, go to the previously used tabpage if
@@ -9929,7 +9980,7 @@ local options = {
     {
       abbreviation = 'tpf',
       validation_cb = 'validate_str_generic',
-      defaults = 'BS,HT,ESC,DEL',
+      defaults = 'BS,ESC,DEL',
       schema = {
         flags = { 'BS', 'HT', 'FF', 'ESC', 'DEL', 'C0', 'C1' },
       },
@@ -10186,17 +10237,20 @@ local options = {
     {
       defaults = true,
       desc = [=[
-        This option and 'ttimeoutlen' determine the behavior when part of a
-        key code sequence has been received by the |TUI|.
+        This option and 'ttimeoutlen' decide how the |TUI| treats a (possibly)
+        incomplete key code sequence.
 
         For example if <Esc> (the \x1b byte) is received and 'ttimeout' is
-        set, Nvim waits 'ttimeoutlen' milliseconds for the terminal to
+        enabled, Nvim waits 'ttimeoutlen' milliseconds for the terminal to
         complete a key code sequence. If no input arrives before the timeout,
-        a single <Esc> is assumed. Many TUI cursor key codes start with <Esc>.
+        a single <Esc> is assumed.
 
-        On very slow systems this may fail, causing cursor keys not to work
-        sometimes.  If you discover this problem you can ":set ttimeoutlen=9999".
-        Nvim will wait for the next character to arrive after an <Esc>.
+        On very slow systems this may fail, so e.g. cursor keys may not work
+        consistently (they often start with <Esc>). If you discover this
+        problem you can try ":set ttimeoutlen=9999", then Nvim will wait for
+        the next character to arrive after an <Esc>.
+
+        If 'ttimeout' is disabled, Nvim does not wait (same as 'ttimeoutlen'=0).
       ]=],
       full_name = 'ttimeout',
       redraw = { 'ui_option' },
@@ -10390,7 +10444,8 @@ local options = {
     },
     {
       abbreviation = 'vsts',
-      cb = 'did_set_varsofttabstop',
+      cb = 'did_set_vartabstop',
+      validation_cb = 'validate_vartabstop',
       defaults = '',
       desc = [=[
         Defines variable-width soft tab stops.  The value is a comma-separated
@@ -10418,6 +10473,7 @@ local options = {
     {
       abbreviation = 'vts',
       cb = 'did_set_vartabstop',
+      validation_cb = 'validate_vartabstop',
       defaults = '',
       desc = [=[
         Defines variable-width tab stops.  The value is a comma-separated list
@@ -10456,8 +10512,7 @@ local options = {
         If greater than or equal to a given level, Nvim produces the following
         messages:
 
-        Level   Messages ~
-        ----------------------------------------------------------------------
+        Level	Messages ~
         1	Enables Lua tracing (see above). Does not produce messages.
         2	When a file is ":source"'ed, or |shada| file is read or written.
         3	UI info, terminal capabilities.
@@ -10527,6 +10582,7 @@ local options = {
       desc = [=[
         Changes the effect of the |:mkview| command.  It is a comma-separated
         list of words.  Each word enables saving and restoring something:
+
            word		save and restore ~
            cursor	cursor position in file and in window
            curdir	local current directory, if set with |:lcd|
@@ -10535,7 +10591,7 @@ local options = {
            options	options and mappings local to a window or buffer (not
                         global values for local options), except Lua functions
         		|option-value-function|.
-           localoptions same as "options"
+           localoptions	same as "options"
            slash	|deprecated| Always enabled. Uses "/" in filenames.
            unix		|deprecated| Always enabled. Uses "\n" line endings.
       ]=],
@@ -10633,6 +10689,7 @@ local options = {
         Allow specified keys that move the cursor left/right to move to the
         previous/next line when the cursor is on the first/last character in
         the line.  Concatenate characters to allow this for these keys:
+
         	char   key	  mode	~
         	 b    <BS>	 Normal and Visual
         	 s    <Space>	 Normal and Visual
@@ -10643,6 +10700,7 @@ local options = {
         	 ~    "~"	 Normal
         	 [    <Left>	 Insert and Replace
         	 ]    <Right>	 Insert and Replace
+
         For example: >vim
         	set ww=<,>,[,]
         <	allows wrap only when cursor keys are used.
@@ -10810,6 +10868,7 @@ local options = {
     {
       abbreviation = 'wim',
       cb = 'did_set_wildmode',
+      validation_cb = 'validate_wildmode',
       defaults = 'full',
       -- Keep this in sync with check_opt_wim().
       schema = {
@@ -10844,12 +10903,15 @@ local options = {
         		line.  If both "noinsert" and "noselect" are present,
         		"noselect" takes precedence.
         If only one match exists, it is completed fully, unless "noselect" or
-        "noinsert" is specified.
+        "noinsert" is specified without "longest".
 
         Some useful combinations of colon-separated values:
+
+        Value			Meaning ~
         "longest:full"		Start with the longest common string and show
         			'wildmenu' (if enabled).  Does not cycle
-        			through full matches.
+        			through full matches, "longest:noselect"
+        			and "longest:noinsert" work the same.
         "list:full"		List all matches and complete first match.
         "list:longest"		List all matches and complete till the longest
         			common prefix.

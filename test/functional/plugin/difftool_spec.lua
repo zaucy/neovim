@@ -6,21 +6,21 @@ local describe, it, before_each, setup, teardown, finally =
 local clear = n.clear
 local command = n.command
 local eq = t.eq
+local eq_partial = t.eq_partial
 local fn = n.fn
 
-local pathsep = n.get_pathsep()
 local testdir_left = 'Xtest-difftool-left'
 local testdir_right = 'Xtest-difftool-right'
 
 setup(function()
   n.mkdir_p(testdir_left)
   n.mkdir_p(testdir_right)
-  t.write_file(testdir_left .. pathsep .. 'file1.txt', 'hello')
-  t.write_file(testdir_left .. pathsep .. 'file2.txt', 'foo')
-  t.write_file(testdir_left .. pathsep .. 'file4 with space.txt', 'hello')
-  t.write_file(testdir_right .. pathsep .. 'file1.txt', 'hello world') -- modified
-  t.write_file(testdir_right .. pathsep .. 'file3.txt', 'bar') -- added
-  t.write_file(testdir_right .. pathsep .. 'file4 with space.txt', 'hello world') -- modified
+  t.write_file(vim.fs.joinpath(testdir_left, 'file1.txt'), 'hello')
+  t.write_file(vim.fs.joinpath(testdir_left, 'file2.txt'), 'foo')
+  t.write_file(vim.fs.joinpath(testdir_left, 'file4 with space.txt'), 'hello')
+  t.write_file(vim.fs.joinpath(testdir_right, 'file1.txt'), 'hello world') -- modified
+  t.write_file(vim.fs.joinpath(testdir_right, 'file3.txt'), 'bar') -- added
+  t.write_file(vim.fs.joinpath(testdir_right, 'file4 with space.txt'), 'hello world') -- modified
 end)
 
 teardown(function()
@@ -36,23 +36,18 @@ describe('nvim.difftool', function()
 
   it('shows added, modified, and deleted files in quickfix', function()
     command(('DiffTool %s %s'):format(testdir_left, testdir_right))
-    local qflist = fn.getqflist()
-    local entries = {}
-    for _, item in ipairs(qflist) do
-      table.insert(entries, { text = item.text, rel = item.user_data and item.user_data.rel })
-    end
 
     -- Should show:
     -- file1.txt as modified (M)
     -- file2.txt as deleted (D)
     -- file3.txt as added (A)
     -- file4 with space.txt as modified (M)
-    eq({
-      { text = 'M', rel = 'file1.txt' },
-      { text = 'D', rel = 'file2.txt' },
-      { text = 'A', rel = 'file3.txt' },
-      { text = 'M', rel = 'file4 with space.txt' },
-    }, entries)
+    eq_partial({
+      { text = 'M', user_data = { rel = 'file1.txt' } },
+      { text = 'D', user_data = { rel = 'file2.txt' } },
+      { text = 'A', user_data = { rel = 'file3.txt' } },
+      { text = 'M', user_data = { rel = 'file4 with space.txt' } },
+    }, fn.getqflist())
   end)
 
   it('has consistent split layout', function()
@@ -79,18 +74,13 @@ describe('nvim.difftool', function()
 
     -- Run difftool
     command(('DiffTool %s %s'):format(testdir_left, testdir_right))
-    local qflist = fn.getqflist()
-    local entries = {}
-    for _, item in ipairs(qflist) do
-      table.insert(entries, { text = item.text, rel = item.user_data and item.user_data.rel })
-    end
 
     -- file2.txt should not be reported as added or deleted anymore
-    eq({
-      { text = 'M', rel = 'file1.txt' },
-      { text = 'A', rel = 'file3.txt' },
-      { text = 'M', rel = 'file4 with space.txt' },
-    }, entries)
+    eq_partial({
+      { text = 'M', user_data = { rel = 'file1.txt' } },
+      { text = 'A', user_data = { rel = 'file3.txt' } },
+      { text = 'M', user_data = { rel = 'file4 with space.txt' } },
+    }, fn.getqflist())
   end)
 
   it('has autocmds when diff window is opened', function()
@@ -142,16 +132,11 @@ describe('nvim.difftool', function()
     eq(3, #fn.getwininfo())
 
     -- Verify quickfix list has the expected entries
-    local qflist = fn.getqflist()
-    local entries = {}
-    for _, item in ipairs(qflist) do
-      table.insert(entries, { text = item.text, rel = item.user_data and item.user_data.rel })
-    end
-    eq({
-      { text = 'M', rel = 'file1.txt' },
-      { text = 'D', rel = 'file2.txt' },
-      { text = 'A', rel = 'file3.txt' },
-      { text = 'M', rel = 'file4 with space.txt' },
-    }, entries)
+    eq_partial({
+      { text = 'M', user_data = { rel = 'file1.txt' } },
+      { text = 'D', user_data = { rel = 'file2.txt' } },
+      { text = 'A', user_data = { rel = 'file3.txt' } },
+      { text = 'M', user_data = { rel = 'file4 with space.txt' } },
+    }, fn.getqflist())
   end)
 end)

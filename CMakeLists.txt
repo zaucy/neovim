@@ -55,7 +55,8 @@ set(FUNCS_DATA ${PROJECT_BINARY_DIR}/funcs_data.mpack)
 set(TOUCHES_DIR ${PROJECT_BINARY_DIR}/touches)
 set(VTERM_TEST_FILE ${PROJECT_BINARY_DIR}/test/vterm_test_output)
 
-file(GLOB DOCFILES CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/runtime/doc/*.txt)
+# "[!.]*" skips dotfiles: Emacs lock files (".#foo.txt") are dangling symlinks, which break DEPENDS.
+file(GLOB DOCFILES CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/runtime/doc/[!.]*.txt)
 
 if(NOT CI_BUILD)
   set(CMAKE_INSTALL_MESSAGE NEVER)
@@ -148,14 +149,14 @@ endif()
 # If not in a git repo (e.g., a tarball) these tokens define the complete
 # version string, else they are combined with the result of `git describe`.
 set(NVIM_VERSION_MAJOR 0)
-set(NVIM_VERSION_MINOR 13)
+set(NVIM_VERSION_MINOR 14)
 set(NVIM_VERSION_PATCH 0)
 set(NVIM_VERSION_PRERELEASE "-dev") # for package maintainers
 
 # API level
 set(NVIM_API_LEVEL 15)        # Bump this after any API/stdlib change.
 set(NVIM_API_LEVEL_COMPAT 0)  # Adjust this after a _breaking_ API change.
-set(NVIM_API_PRERELEASE true)
+set(NVIM_API_PRERELEASE false)
 
 # We _want_ assertions in RelWithDebInfo build-type.
 if(CMAKE_C_FLAGS_RELWITHDEBINFO MATCHES DNDEBUG)
@@ -220,6 +221,7 @@ find_program(STYLUA_PRG stylua ${LINT_REQUIRED})
 mark_as_advanced(STYLUA_PRG)
 find_program(TS_QUERY_LS_PRG ts_query_ls ${LINT_REQUIRED})
 mark_as_advanced(TS_QUERY_LS_PRG)
+set(UNCRUSTIFY_PRG ${DEPS_BIN_DIR}/uncrustify${CMAKE_EXECUTABLE_SUFFIX})
 
 set(STYLUA_DIRS runtime scripts src test contrib)
 
@@ -227,8 +229,9 @@ add_glob_target(
   TARGET lintlua-stylua
   COMMAND ${STYLUA_PRG}
   FLAGS --color=always --check --respect-ignores
+  DEPENDS ${STYLUA_PRG} ${PROJECT_SOURCE_DIR}/.stylua.toml ${PROJECT_SOURCE_DIR}/.styluaignore
   GLOB_DIRS ${STYLUA_DIRS}
-  GLOB_PAT *.lua
+  GLOB_PAT [!.]*.lua
   TOUCH_STRATEGY PER_DIR)
 # Special handling of some files (which are ignored in .styluaignore).
 # Workaround because stylua doesn't(?) support file-specific settings.
@@ -248,8 +251,9 @@ add_glob_target(
   TARGET lintsh
   COMMAND ${SHELLCHECK_PRG}
   FLAGS -x -a
-  GLOB_DIRS scripts
-  GLOB_PAT *.sh
+  DEPENDS ${SHELLCHECK_PRG}
+  GLOB_DIRS scripts runtime/scripts
+  GLOB_PAT [!.]*.sh
   TOUCH_STRATEGY PER_DIR)
 
 add_custom_target(lintquery-compilation
@@ -281,8 +285,9 @@ add_glob_target(
   TARGET formatlua
   COMMAND ${STYLUA_PRG}
   FLAGS --respect-ignores
+  DEPENDS ${STYLUA_PRG} ${PROJECT_SOURCE_DIR}/.stylua.toml ${PROJECT_SOURCE_DIR}/.styluaignore
   GLOB_DIRS ${STYLUA_DIRS}
-  GLOB_PAT *.lua
+  GLOB_PAT [!.]*.lua
   TOUCH_STRATEGY PER_DIR)
 # Special handling of some files (which are ignored in .styluaignore).
 # Workaround because stylua doesn't(?) support file-specific settings.
@@ -328,6 +333,7 @@ ExternalProject_Add(uncrustify
   CMAKE_ARGS ${DEPS_CMAKE_ARGS}
     -D CMAKE_RUNTIME_OUTPUT_DIRECTORY=${DEPS_BIN_DIR}
     -D CMAKE_SKIP_RPATH=true
+  BUILD_BYPRODUCTS ${UNCRUSTIFY_PRG}
   EXCLUDE_FROM_ALL TRUE
   ${EXTERNALPROJECT_OPTIONS})
 

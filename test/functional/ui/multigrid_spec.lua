@@ -1429,7 +1429,7 @@ describe('ext_multigrid', function()
       [3:-----------------------------------------------------]|
     ## grid 2
       some text             |
-      to be {20:clicke}^d         |
+      to be {20:clicke^d}         |
       {1:~                     }|*5
     ## grid 3
       {7:-- VISUAL --}                                         |
@@ -1454,7 +1454,7 @@ describe('ext_multigrid', function()
       [3:-----------------------------------------------------]|
     ## grid 2
       some text             |
-      to be {20:clicke}^d         |
+      to be {20:clicke^d}         |
       {1:~                     }|*5
     ## grid 3
       {7:-- VISUAL --}                                         |
@@ -1515,7 +1515,7 @@ describe('ext_multigrid', function()
     ## grid 3
       {7:-- VISUAL --}                                         |
     ## grid 4
-      Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do {20:eiusm}^o          |
+      Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do {20:eiusm^o}          |
       {1:~                                                                               }|
     ## grid 5
       some text                     |
@@ -1540,7 +1540,7 @@ describe('ext_multigrid', function()
     ## grid 3
       {7:-- VISUAL --}                                         |
     ## grid 4
-      Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do {20:eiusm}^o          |
+      Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do {20:eiusm^o}          |
       {1:~                                                                               }|
     ## grid 5
       some text                     |
@@ -1639,7 +1639,7 @@ describe('ext_multigrid', function()
       ipiscin|
       g elit,|
        sed do|
-       {20:eiusm}^o|
+       {20:eiusm^o}|
     ## grid 5
       some text                     |
       to be clicked                 |
@@ -1672,7 +1672,7 @@ describe('ext_multigrid', function()
       ipiscin|
       g elit,|
        sed do|
-       {20:eiusm}^o|
+       {20:eiusm^o}|
     ## grid 5
       some text                     |
       to be clicked                 |
@@ -1778,7 +1778,7 @@ describe('ext_multigrid', function()
       ipiscin|
       g elit,|
        sed do|
-       {20:eiusm}^o|
+       {20:eiusm^o}|
       {1:~      }|
     ## grid 5
       some text                     |
@@ -1812,7 +1812,7 @@ describe('ext_multigrid', function()
       ipiscin|
       g elit,|
        sed do|
-       {20:eiusm}^o|
+       {20:eiusm^o}|
       {1:~      }|
     ## grid 5
       some text                     |
@@ -1891,7 +1891,7 @@ describe('ext_multigrid', function()
       {1:~                         }|*11
     ## grid 5
       {20:foo}                       |
-      {20:ba}^r                       |
+      {20:ba^r}                       |
       {1:~                         }|*4
     ]],
     }
@@ -2675,7 +2675,7 @@ describe('ext_multigrid', function()
       dolore eu fugiat nulla pariatur. Excepteur sint |
       occaecat cupidatat non proident, sunt in culpa  |
       qui officia deserunt mollit anim id est         |
-      l^aborum.                                        |
+      l{20:^a}borum.                                        |
       {1:~                                               }|
     ## grid 3
       {7:-- VISUAL --}                                    |
@@ -3266,6 +3266,38 @@ describe('ext_multigrid', function()
     screen:attach()
     feed(':test')
     screen:expect(expected)
+  end)
+
+  it('resends window grid contents to a new UI #30583', function()
+    insert('hello\nworld')
+    screen:expect([[
+    ## grid 1
+      [2:-----------------------------------------------------]|*12
+      {11:[No Name] [+]                                        }|
+      [3:-----------------------------------------------------]|
+    ## grid 2
+      hello                                                |
+      worl^d                                                |
+      {1:~                                                    }|*10
+    ## grid 3
+                                                           |
+    ]])
+    screen:detach()
+
+    -- win_pos is not resent at the same size (#19559), hence "hidden".
+    local screen2 = Screen.new(53, 14, { ext_multigrid = true })
+    screen2:expect([[
+    ## grid 1
+                                                           |*12
+      {3:[No Name] [+]                                        }|
+      [3:-----------------------------------------------------]|
+    ## grid 2 (hidden)
+      hello                                                |
+      worl^d                                                |
+      {1:~                                                    }|*10
+    ## grid 3
+                                                           |
+    ]])
   end)
 end)
 

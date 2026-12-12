@@ -847,7 +847,7 @@ function vim.fn.changenr() end
 ---
 --- chansend() writes raw data, not RPC messages.  If the channel
 --- was created with `"rpc":v:true` then the channel expects RPC
---- messages, use |rpcnotify()| and |rpcrequest()| instead.
+--- messages, use |vim.rpcnotify()| and |vim.rpcrequest()| instead.
 ---
 --- @param id number
 --- @param data string|string[]
@@ -2105,6 +2105,8 @@ function vim.fn.extendnew(expr1, expr2, expr3) end
 --- wait-for-character without doing anything.
 ---
 --- {mode} is a String, which can contain these character flags:
+---
+--- Flag  Meaning ~
 --- 'm'  Remap keys.  This is default.  If {mode} is absent,
 ---   keys are remapped.
 --- 'n'  Do not remap keys.
@@ -2223,6 +2225,7 @@ function vim.fn.filewritable(file) end
 --- If {expr2} is a |Funcref| it must take two arguments:
 ---   1. the key or the index of the current item.
 ---   2. the value of the current item.
+---
 --- The function must return |TRUE| if the item should be kept.
 --- Example that keeps the odd items of a list: >vim
 ---   func Odd(idx, val)
@@ -2533,6 +2536,7 @@ function vim.fn.foldtextresult(lnum) end
 --- If {expr2} is a |Funcref| it must take two arguments:
 ---   1. the key or the index of the current item.
 ---   2. the value of the current item.
+---
 --- With a lambda you don't get an error if it only accepts one
 --- argument.
 --- If the function returns a value, it is ignored.
@@ -2751,6 +2755,8 @@ function vim.fn.get(list, idx, default) end
 --- When the argument is a |Dictionary| only the buffers matching
 --- the specified criteria are returned.  The following keys can
 --- be specified in {dict}:
+---
+---   Key    Description ~
 ---   buflisted  include only listed buffers.
 ---   bufloaded  include only loaded buffers.
 ---   bufmodified  include only modified buffers.
@@ -3051,6 +3057,7 @@ function vim.fn.getcharpos(expr) end
 --- Return the current character search information as a {dict}
 --- with the following entries:
 ---
+---     Key    Description ~
 ---     char  character previously used for a character
 ---     search (|t|, |f|, |T|, or |F|); empty string
 ---     if no character search has been performed
@@ -3263,9 +3270,9 @@ function vim.fn.getcompletiontype(pat) end
 --- Lua: Prefer |nvim_win_get_cursor()|; return shape, 0-based column, and `curswant`/invalid-window semantics differ.
 ---
 --- Get the position of the cursor.  This is like getpos('.'), but
---- includes an extra "curswant" item in the list:
----     [0, lnum, col, off, curswant] ~
---- The "curswant" number is the preferred column when moving the
+--- includes an extra "curswant" item in the list: >
+---     [0, lnum, col, off, curswant]
+--- <The "curswant" number is the preferred column when moving the
 --- cursor vertically.  After |$| command it will be a very large
 --- number equal to |v:maxcol|.  Also see |getcursorcharpos()| and
 --- |getpos()|.
@@ -3530,10 +3537,10 @@ function vim.fn.getline(lnum) end
 ---   echo getloclist(5, {'filewinid': 0})
 --- <
 ---
+--- @overload fun(nr: integer, what: vim.fn.getloclist.what): (vim.fn.getloclist.ret)
 --- @param nr integer
---- @param what? table
---- @return any
-function vim.fn.getloclist(nr, what) end
+--- @return vim.fn.getqflist.ret.item[]
+function vim.fn.getloclist(nr) end
 
 --- Without the {buf} argument returns a |List| with information
 --- about all the global marks. |mark|
@@ -3848,9 +3855,11 @@ function vim.fn.getreg(regname, expr, list) end
 
 --- Returns detailed information about register {regname} as a
 --- Dictionary with the following entries:
+---
+---   Key    Description ~
 ---   regcontents  List of lines contained in register
 ---       {regname}, like
----       getreg({regname}, 1, 1).
+---       getreg({regname}, 1, 1), see |getreg()|.
 ---   regtype    the type of register {regname}, as in
 ---       |getregtype()|.
 ---   isunnamed  Boolean flag, v:true if this register
@@ -3937,7 +3946,7 @@ function vim.fn.getregion(pos1, pos2, opts) end
 --- describing the buffer text segments bound by {pos1} and
 --- {pos2}.
 --- The segments are a pair of positions for every line: >
----   [[{start_pos}, {end_pos}], ...]
+---   [[{startpos}, {endpos}], ...]
 --- <
 --- The position is a |List| with four numbers:
 ---     [bufnum, lnum, col, off]
@@ -3973,13 +3982,13 @@ function vim.fn.getregion(pos1, pos2, opts) end
 ---   bounds    If |TRUE|, return only the outer
 ---       bounds of the region as a single
 ---       pair: >
----         [[{start_pos}, {end_pos}]]
---- <      {start_pos} is the start position on
+---         [[{startpos}, {endpos}]]
+--- <      {startpos} is the start position on
 ---       the first line of the region and
----       {end_pos} the end position on its
----       last line.  The lines in between are
----       not visited, which is much faster for
----       a large region.
+---       {endpos} the end position on its last
+---       line.  The lines in between are not
+---       visited, which is much faster for a
+---       large region.
 ---       (default: |FALSE|)
 ---
 --- Using "bounds" with the same {opts} is equivalent to taking
@@ -3993,7 +4002,7 @@ function vim.fn.getregion(pos1, pos2, opts) end
 --- a blockwise region they are the start of the first line and
 --- the end of the last line, not the corners of the block.
 --- Likewise, when the first line is empty and "eol" is |FALSE|,
---- {start_pos} has a "col" of 0 while {end_pos} may not.
+--- {startpos} has a "col" of 0 while {endpos} may not.
 ---
 --- @param pos1 [integer, integer, integer, integer]
 --- @param pos2 [integer, integer, integer, integer]
@@ -4021,6 +4030,8 @@ function vim.fn.getregtype(regname) end
 ---
 --- The optional Dict argument {opts} supports the following
 --- optional items:
+---
+---     Key    Description ~
 ---     name  Script name match pattern.  If specified,
 ---     and "sid" is not specified, information about
 ---     scripts with a name that match the pattern
@@ -4060,6 +4071,8 @@ function vim.fn.getscriptinfo(opts) end
 --- Returns the current stack trace of Vim scripts.
 --- Stack trace is a |List|, of which each item is a |Dictionary|
 --- with the following items:
+---
+---     Key    Description ~
 ---     funcref  The funcref if the stack is at a function,
 ---     otherwise this item is omitted.
 ---     event  The string of the event description if the
@@ -4078,6 +4091,8 @@ function vim.fn.getstacktrace() end
 --- page does not exist an empty List is returned.
 ---
 --- Each List item is a |Dictionary| with the following entries:
+---
+---   Key    Description ~
 ---   tabnr    |tabpage-number|
 ---   variables  a reference to the dictionary with
 ---       tabpage-local variables
@@ -4150,6 +4165,8 @@ function vim.fn.gettabwinvar(tabnr, winnr, varname, def) end
 --- When window {winnr} doesn't exist, an empty Dict is returned.
 ---
 --- The returned dictionary contains the following entries:
+---
+---   Key    Description ~
 ---   curidx    Current index in the stack.  When at
 ---       top of the stack, set to (length + 1).
 ---       Index of bottom of the stack is 1.
@@ -4160,6 +4177,8 @@ function vim.fn.gettabwinvar(tabnr, winnr, varname, def) end
 ---
 --- Each item in the stack is a dictionary with the following
 --- entries:
+---
+---   Key    Description ~
 ---   bufnr    buffer number of the current jump
 ---   from    cursor position before the tag jump.
 ---       See |getpos()| for the format of the
@@ -4199,6 +4218,8 @@ function vim.fn.gettext(text) end
 --- tabpages is returned.
 ---
 --- Each List item is a |Dictionary| with the following entries:
+---
+---   Key    Description ~
 ---   botline    last complete displayed buffer line
 ---   bufnr    number of buffer in the window
 ---   height    window height (excluding winbar)
@@ -4710,9 +4731,9 @@ function vim.fn.iconv(string, from, to) end
 --- `v:_null_blob` have the same `id()` with different types
 --- because they are internally represented as NULL pointers.
 --- `id()` returns a hexadecimal representation of the pointers to
---- the containers (i.e. like `0x994a40`), same as `printf("%p",
---- {expr})`, but it is advised against counting on the exact
---- format of the return value.
+--- the containers (i.e. like `0x994a40`), same as
+--- `printf("%p", {expr})`, but it is advised against counting on
+--- the exact format of the return value.
 ---
 --- It is not guaranteed that `id(no_longer_existing_container)`
 --- will not be equal to some other `id()`: new containers may
@@ -4794,6 +4815,7 @@ function vim.fn.index(object, expr, start, ic) end
 --- If {expr} is a |Funcref| it must take two arguments:
 ---   1. the key or the index of the current item.
 ---   2. the value of the current item.
+---
 --- The function must return |TRUE| if the item is found and the
 --- search should stop.
 ---
@@ -5200,8 +5222,8 @@ function vim.fn.jobsend(...) end
 --- Returns |job-id| on success, 0 on invalid arguments (or job
 --- table is full), -1 if {cmd}[0] or 'shell' is not executable.
 --- The returned job-id is a valid |channel-id| representing the
---- job's stdio streams. Use |chansend()| (or |rpcnotify()| and
---- |rpcrequest()| if "rpc" was enabled) to send data to stdin and
+--- job's stdio streams. Use |chansend()| (or |vim.rpcnotify()| and
+--- |vim.rpcrequest()| if "rpc" was enabled) to send data to stdin and
 --- |chanclose()| to close the streams without stopping the job.
 ---
 --- See |job-control| and |RPC|.
@@ -5645,6 +5667,7 @@ function vim.fn.log10(expr) end
 --- If {expr2} is a |Funcref| it is called with two arguments:
 ---   1. The key or the index of the current item.
 ---   2. the value of the current item.
+---
 --- The function must return the new value of the item.  Example
 --- that changes each value by "key-value": >vim
 ---   func KeyValue(key, val)
@@ -5762,7 +5785,7 @@ function vim.fn.maparg(name, mode, abbr, dict) end
 --- A match happens with a mapping that starts with {name} and
 --- with a mapping which is equal to the start of {name}.
 ---
----   matches mapping "a"  "ab"  "abc" ~
+---    matches mapping  "a"  "ab"  "abc" ~
 ---    mapcheck("a")  yes  yes   yes
 ---    mapcheck("abc")  yes  yes   yes
 ---    mapcheck("ax")  yes  no   no
@@ -6124,7 +6147,7 @@ function vim.fn.matcharg(nr) end
 --- @param lnum string|integer
 --- @param end_ string|integer
 --- @param dict? table
---- @return string[]
+--- @return table
 function vim.fn.matchbufline(buf, pat, lnum, end_, dict) end
 
 --- Deletes a match with ID {id} previously defined by |matchadd()|
@@ -6169,6 +6192,8 @@ function vim.fn.matchend(expr, pat, start, count) end
 ---
 --- The optional {dict} argument always supports the following
 --- items:
+---
+---     Key    Description ~
 ---     matchseq  When this item is present return only matches
 ---     that contain the characters in {str} in the
 ---     given sequence.
@@ -6177,6 +6202,8 @@ function vim.fn.matchend(expr, pat, start, count) end
 ---
 --- If {list} is a list of dictionaries, then the optional {dict}
 --- argument supports the following additional items:
+---
+---     Key    Description ~
 ---     key    Key of the item which is fuzzy matched against
 ---     {str}.  The value of this item should be a
 ---     string.
@@ -6303,6 +6330,8 @@ function vim.fn.matchstr(expr, pat, start, count) end
 ---     submatches  include submatch information (|/\(|)
 ---
 --- For each match, a |Dict| with the following items is returned:
+---
+---     Key    Description ~
 ---     byteidx  starting byte index of the match.
 ---     idx    index in {list} of the match.
 ---     text  matched string
@@ -6520,6 +6549,8 @@ function vim.fn.min(expr) end
 --- has no effect.
 ---
 --- {flags} can contain these character flags:
+---
+---  Flag  Meaning ~
 ---  "p"  intermediate directories will be created as necessary
 ---  "D"  {name} will be deleted at the end of the current
 ---   function, but not recursively |:defer|
@@ -6770,11 +6801,11 @@ vim.fn['or'] = function(expr, expr1) end
 --- If {len} is omitted or smaller than 1 then 1 is used (single
 --- letters).  Leading '~' and '.' characters are kept.  Examples: >vim
 ---   echo pathshorten('~/.config/nvim/autoload/file1.vim')
---- <  ~/.c/n/a/file1.vim ~
+---   ~/.c/n/a/file1.vim
 --- >vim
 ---   echo pathshorten('~/.config/nvim/autoload/file2.vim', 2)
---- <  ~/.co/nv/au/file2.vim ~
---- It doesn't matter if the path exists or not.
+---   ~/.co/nv/au/file2.vim
+--- <It doesn't matter if the path exists or not.
 --- Returns an empty string on error.
 ---
 --- @param path string
@@ -6843,9 +6874,9 @@ function vim.fn.prevnonblank(lnum) end
 --- Return a String with {fmt}, where "%" items are replaced by
 --- the formatted form of their respective arguments.  Example: >vim
 ---   echo printf("%4d: E%d %.30s", lnum, errno, msg)
---- <May result in:
----   "  99: E42 asdfasdfasdfasdfasdfasdfasdfas" ~
----
+--- <May result in: >
+---   "  99: E42 asdfasdfasdfasdfasdfasdfasdfas"
+--- <
 --- When used as a |method| the base is passed as the second
 --- argument: >vim
 ---   Compute()->printf("result: %d")
@@ -6853,6 +6884,8 @@ function vim.fn.prevnonblank(lnum) end
 --- You can use `call()` to pass the items as a list.
 ---
 --- Often used items are:
+---
+---   Item  Meaning ~
 ---   %s  string
 ---   %6S  string right-aligned in 6 display cells
 ---   %6s  string right-aligned in 6 bytes
@@ -6909,7 +6942,7 @@ function vim.fn.prevnonblank(lnum) end
 ---         numeric conversion (d, o, x, and X), the 0 flag
 ---         is ignored.
 ---
----     -        A negative field width flag; the converted value
+---     `-`        A negative field width flag; the converted value
 ---         is to be left adjusted on the field boundary.
 ---         The converted value is padded on the right with
 ---         blanks, rather than on the left with blanks or
@@ -6988,6 +7021,7 @@ function vim.fn.prevnonblank(lnum) end
 ---   Generally, these modifiers are not useful.  They are
 ---   ignored when type is known from the argument.
 ---
+--- Type  Meaning ~
 --- i  alias for d
 --- D  alias for ld
 --- U  alias for lu
@@ -7359,6 +7393,8 @@ function vim.fn.rand(expr) end
 --- When the maximum is one before the start the result is an
 --- empty list.  When the maximum is more than one before the
 --- start this is an error.
+--- The list can have at most 2147483647 items and {stride} must
+--- fit in a 32 bit number, otherwise |E1510| is given.
 --- Examples: >vim
 ---   echo range(4)    " [0, 1, 2, 3]
 ---   echo range(2, 4)  " [2, 3, 4]
@@ -7456,6 +7492,7 @@ function vim.fn.readdir(directory, expr) end
 --- - CR characters that appear before a NL are removed.
 --- - Whether the last line ends in a NL or not does not matter.
 --- - Any UTF-8 byte order mark is removed from the text.
+---
 --- When {max} is given this specifies the maximum number of lines
 --- to be read.  Useful if you only want to check the first ten
 --- lines of a file: >vim
@@ -7713,13 +7750,8 @@ function vim.fn.reverse(object) end
 --- @return number
 function vim.fn.round(expr) end
 
---- Lua: Prefer |vim.rpcnotify()|.
----
---- Sends {event} to {channel} via |RPC| and returns immediately.
---- If {channel} is 0, the event is broadcast to all channels.
---- Example: >vim
----   au VimLeave call rpcnotify(0, "leaving")
---- <
+--- @deprecated
+--- Use |vim.rpcnotify()| instead.
 ---
 --- @param channel integer
 --- @param event string
@@ -7727,13 +7759,8 @@ function vim.fn.round(expr) end
 --- @return integer
 function vim.fn.rpcnotify(channel, event, ...) end
 
---- Lua: Prefer |vim.rpcrequest()|.
----
---- Sends a request to {channel} to invoke {method} via
---- |RPC| and blocks until a response is received.
---- Example: >vim
----   let result = rpcrequest(rpc_chan, "func", 1, 2, 3)
---- <
+--- @deprecated
+--- Use |vim.rpcrequest()| instead.
 ---
 --- @param channel integer
 --- @param method string
@@ -7976,9 +8003,9 @@ function vim.fn.screenstring(row, col) end
 --- under or after the cursor.  Because of the 'p' flag, it
 --- returns 1, 2, or 3 depending on which keyword is found, or 0
 --- if the search fails.  With the cursor on the first word of the
---- line:
----     if (foo == 0) | let foo = foo + 1 | endif ~
---- the function returns 1.  Without the 'c' flag, the function
+--- line: >
+---     if (foo == 0) | let foo = foo + 1 | endif
+--- <the function returns 1.  Without the 'c' flag, the function
 --- finds the "endif" and returns 3.  The same thing happens
 --- without the 'e' flag if the cursor is on the "f" of "if".
 --- The 'n' flag tells the function not to move the cursor.
@@ -8079,6 +8106,7 @@ function vim.fn.search(pattern, flags, stopline, timeout, skip) end
 ---   call searchcount()
 --- <
 --- {options} must be a |Dictionary|.  It can contain:
+---
 ---   key    type    meaning ~
 ---   recompute  |Boolean|  if |TRUE|, recompute the count
 ---         like |n| or |N| was executed.
@@ -8323,6 +8351,7 @@ function vim.fn.serverlist(opts) end
 --- < >
 ---   => /tmp/nvim.bram/oknANW/nvim.15430.5
 --- <
+---
 --- Example bash command to list all Nvim servers: >bash
 ---   ls ${XDG_RUNTIME_DIR:-${TMPDIR}nvim.${USER}}/*/nvim.*.0
 ---
@@ -8438,6 +8467,8 @@ function vim.fn.setbufvar(buf, varname, val) end
 --- match with what Vim knows about each emoji.  If it doesn't
 --- look right you need to adjust the {list} argument.
 ---
+--- |getcellwidths()| can be used to get the overrides later.
+---
 --- @param list any[]
 --- @return any
 function vim.fn.setcellwidths(list) end
@@ -8462,6 +8493,7 @@ function vim.fn.setcharpos(expr, list) end
 --- Set the current character search information to {dict},
 --- which contains one or more of the following entries:
 ---
+---     Key    Description ~
 ---     char  character which will be used for a subsequent
 ---     |,| or |;| command; an empty string clears the
 ---     character search
@@ -8640,6 +8672,8 @@ function vim.fn.setmatches(list, win) end
 --- Lua: Prefer |nvim_win_set_cursor()| for "." or |nvim_buf_set_mark()| for marks; special positions, `off`, and `curswant` differ.
 ---
 --- Set the position for String {expr}.  Possible values:
+---
+---   Value  Position ~
 ---   .  the cursor
 ---   'x  mark x
 ---
@@ -8755,6 +8789,8 @@ function vim.fn.setpos(expr, list) end
 ---   clear the list: >vim
 ---     call setqflist([], 'r')
 --- <
+---
+--- Action  Meaning ~
 --- 'u'  Like 'r', but tries to preserve the current selection
 ---   in the quickfix list.  The entry nearest to the
 ---   previously selected one becomes the current entry.
@@ -9056,6 +9092,8 @@ function vim.fn.shiftwidth(col) end
 --- The {name} can be a String or a Number.  The optional {dict}
 --- argument specifies the sign attributes.  The following values
 --- are supported:
+---
+---    Key    Description ~
 ---    icon    full path to the bitmap file for the sign.
 ---    linehl  highlight group used for the whole line the
 ---     sign is placed in.
@@ -9108,6 +9146,8 @@ function vim.fn.sign_define(name, dict) end
 ---
 --- Each list item in the returned value is a dictionary with the
 --- following entries:
+---
+---    Key    Description ~
 ---    icon    full path to the bitmap file of the sign
 ---    linehl  highlight group used for the whole line the
 ---     sign is placed in; not present if not set.
@@ -9159,6 +9199,8 @@ function vim.fn.sign_getdefined(name) end
 ---
 --- Each list item in the returned value is a dictionary with the
 --- following entries:
+---
+---   Key  Description ~
 ---   bufnr  number of the buffer with the sign
 ---   signs  list of signs placed in {bufnr}.  Each list
 ---     item is a dictionary with the below listed
@@ -9241,6 +9283,8 @@ function vim.fn.sign_jump(id, group, buf) end
 --- values, see |bufname()|.
 ---
 --- The optional {dict} argument supports the following entries:
+---
+---   Key    Description ~
 ---   lnum    line number in the file or buffer
 ---       {buf} where the sign is to be placed.
 ---       For the accepted values, see |line()|.
@@ -9423,6 +9467,8 @@ function vim.fn.sign_unplace(group, dict) end
 ---
 --- The {list} argument specifies the List of signs to remove.
 --- Each list item is a dict with the following sign attributes:
+---
+---     Key    Description ~
 ---     buffer  buffer name or number.  For the accepted
 ---     values, see |bufname()|.  If not specified,
 ---     then the specified sign is removed from all
@@ -9529,15 +9575,18 @@ function vim.fn.slice(expr, start, end_) end
 --- |luv-tcp-handle|.
 ---
 --- Returns a |channel| ID. Close the socket with |chanclose()|.
+--- The channel is closed when the peer closes the connection (EOF).
 --- Use |chansend()| to send data over a bytes socket, and
---- |rpcrequest()| and |rpcnotify()| to communicate with a RPC
+--- |vim.rpcrequest()| and |vim.rpcnotify()| to communicate with a RPC
 --- socket.
 ---
 --- {opts} is an optional dictionary with these keys:
----   |on_data| : callback invoked when data was read from socket
----   data_buffered : read socket data in |channel-buffered| mode.
----   rpc     : If set, |msgpack-rpc| will be used to communicate
----       over the socket.
+---   - |on_data|: Callback invoked when data is read from socket.
+---   - data_buffered: Read socket data in |channel-buffered| mode.
+---   - rpc: Use |msgpack-rpc| to communicate over the socket.
+---   - trust: Trust the peer: allow its incoming |RPC| |API|
+---     calls. |nvim_chan_set()|
+---
 --- Returns:
 ---   - The channel ID on success (greater than zero)
 ---   - 0 on invalid arguments or connection failure.
@@ -9573,13 +9622,13 @@ function vim.fn.sockconnect(mode, address, opts) end
 ---   " ö is sorted similarly to o with English locale.
 ---   language collate en_US.UTF8
 ---   echo sort(['n', 'o', 'O', 'ö', 'p', 'z'], 'l')
---- <  ['n', 'o', 'O', 'ö', 'p', 'z'] ~
+---   ['n', 'o', 'O', 'ö', 'p', 'z']
 --- >vim
 ---   " ö is sorted after z with Swedish locale.
 ---   language collate sv_SE.UTF8
 ---   echo sort(['n', 'o', 'O', 'ö', 'p', 'z'], 'l')
---- <  ['n', 'o', 'O', 'p', 'z', 'ö'] ~
---- This does not work properly on Mac.
+---   ['n', 'o', 'O', 'p', 'z', 'ö']
+--- <This does not work properly on Mac.
 ---
 --- When {how} is given and it is 'n' then all items will be
 --- sorted numerical (Implementation detail: this uses the
@@ -9660,7 +9709,8 @@ function vim.fn.soundfold(word) end
 ---   "caps"    word should start with Capital
 --- Example: >vim
 ---   echo spellbadword("the quik brown fox")
---- <  ['quik', 'bad'] ~
+---   " ['quik', 'bad']
+--- <
 ---
 --- The spelling information for the current window and the value
 --- of 'spelllang' are used.
@@ -9784,6 +9834,8 @@ function vim.fn.srand(expr) end
 --- <
 --- These characters indicate the state, generally indicating that
 --- something is busy:
+---
+---     Char  Meaning ~
 ---     m  halfway a mapping, :normal command, |feedkeys()| or
 ---   stuffed command
 ---     o  operator pending, e.g. after |d|
@@ -9803,7 +9855,7 @@ function vim.fn.state(what) end
 --- handled by this function, see |v:stderr|.
 ---
 --- Close the stdio handles with |chanclose()|. Use |chansend()|
---- to send data to stdout, and |rpcrequest()| and |rpcnotify()|
+--- to send data to stdout, and |vim.rpcrequest()| and |vim.rpcnotify()|
 --- to communicate over RPC.
 ---
 --- {opts} is a dictionary with these keys:
@@ -10653,13 +10705,14 @@ function vim.fn.tabpagenr(arg) end
 ---   the window which will be used when going to this tabpage.
 --- - When "$" the number of windows is returned.
 --- - When "#" the previous window nr is returned.
+---
 --- Useful examples: >vim
 ---     tabpagewinnr(1)      " current window of tabpage 1
 ---     tabpagewinnr(4, '$')    " number of windows in tabpage 4
 --- <When {tabarg} is invalid zero is returned.
 ---
 --- @param tabarg integer
---- @param arg? '$'|'#'
+--- @param arg? string
 --- @return integer
 function vim.fn.tabpagewinnr(tabarg, arg) end
 
@@ -11016,6 +11069,8 @@ function vim.fn.undofile(name) end
 ---
 --- The first item in the "entries" list is the oldest undo item.
 --- Each List item is a |Dictionary| with these items:
+---
+---   Key    Description ~
 ---   "seq"    Undo sequence number.  Same as what appears in
 ---     |:undolist|.
 ---   "time"  Timestamp when the change happened.  Use
@@ -11415,6 +11470,8 @@ function vim.fn.win_screenpos(nr) end
 --- Returns zero for success, non-zero for failure.
 ---
 --- {options} is a |Dictionary| with the following optional entries:
+---
+---   Key    Description ~
 ---   "vertical"  When TRUE, the split is created vertically,
 ---     like with |:vsplit|.
 ---   "rightbelow"  When TRUE, the split is made below or to the
@@ -11583,6 +11640,8 @@ function vim.fn.winrestcmd() end
 --- (yes, that is 5), while all other settings will remain the
 --- same.  This is useful, if you set the cursor position
 --- manually.
+--- A different "topline" resets "skipcol" and "topfill", unless
+--- {dict} contains them.
 ---
 --- If you have changed the values the result is unpredictable.
 --- If the window size changed the result won't be the same.

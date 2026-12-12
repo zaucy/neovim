@@ -1947,29 +1947,72 @@ describe('completion', function()
     poke_eventloop()
     feed('(')
     eq('foobar(', n.api.nvim_get_current_line())
+
+    exec_lua(function()
+      -- complete() discards the previous completion, even with commit_chars=<space>.
+      vim.keymap.set('i', '<F5>', function()
+        vim.fn.complete(1, { { word = 'foo', commit_chars = ' ' } })
+      end)
+      vim.api.nvim_create_autocmd('CompleteDone', {
+        callback = function()
+          _G.reason = vim.v.event.reason
+        end,
+      })
+    end)
+    feed('<Esc>cc<F5><F5>')
+    eq('discard', exec_lua('return _G.reason'))
   end)
 
-  it('complete_info() reports equal, preselect and commit_chars', function()
-    command('set completeopt=menuone,noinsert')
+  it('complete_info() reports completion item fields', function()
+    command('set hidden complete=FTestComplete,b completeopt=menuone,noinsert')
+    command('file Xcompletion-source')
+    api.nvim_buf_set_lines(0, 0, -1, false, { 'foobar' })
+    command('enew')
     source([[
-      function! TestComplete() abort
-        call complete(1, [
+      function! TestComplete(findstart, base) abort
+        if a:findstart
+          return 0
+        endif
+        return [
               \ {'word': 'foo', 'equal': 1},
               \ {'word': 'bar', 'preselect': v:true},
               \ {'word': 'baz', 'commit_chars': '('},
               \ {'word': 'qux'},
-              \ ])
-        return ''
+              \ ]
       endfunction
     ]])
-    feed('i<C-r>=TestComplete()<CR>')
+    feed('i<C-n>')
     poke_eventloop()
 
     local items = fn.complete_info({ 'items' }).items
-    eq(4, #items)
+    eq(5, #items)
     eq({ 1, nil }, { items[1].equal, items[1].preselect })
     eq(1, items[2].preselect)
     eq('(', items[3].commit_chars)
     eq({ nil, nil, nil }, { items[4].equal, items[4].preselect, items[4].commit_chars })
+    eq('Xcompletion-source', items[5].menu)
+  end)
+
+  it('no crash when complete_check() navigates after interrupt #40199', function()
+    exec_lua(function()
+      function _G.Omni(findstart)
+        if findstart == 1 then
+          return 0
+        end
+        vim.fn.complete_add('foo')
+        vim.fn.complete_add('foobar')
+        vim.fn.complete_check()
+        return {}
+      end
+    end)
+    command('set completeopt=menu,longest omnifunc=v:lua.Omni')
+    feed('ccf<C-X><C-O><Esc>')
+    feed('ccf<C-X><C-O><C-N>')
+    assert_alive()
+    eq('f', api.nvim_get_current_line())
+
+    feed('<Esc>ccf<C-X><C-O>o<C-N>')
+    assert_alive()
+    eq('fooo', api.nvim_get_current_line())
   end)
 end)

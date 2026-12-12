@@ -416,6 +416,8 @@ static void cmdline_pum_create(const CmdlineInfo *ccline, expand_T *xp, char **m
 
 void cmdline_pum_display(bool changed_array)
 {
+  // Show a pending ext_cmdline first (e.g. after typeahead): the pum is anchored to it.
+  cmdline_ui_flush();
   pum_display(compl_match_array, compl_match_arraysize, compl_selected,
               changed_array, compl_startcol);
 }
@@ -1080,7 +1082,7 @@ static void showmatches_oneline(expand_T *xp, char **matches, int numMatches, in
       msg_advance(maxlen + 1);
       msg_puts(p);
       msg_advance(maxlen + 3);
-      msg_outtrans_long(p + 2, HLF_D);
+      msg_outtrans_long(p + strlen(p) + 1, HLF_D);
       break;
     }
     for (int i = maxlen - lastlen; --i >= 0;) {
@@ -1202,9 +1204,9 @@ int showmatches(expand_T *xp, bool display_wildmenu, bool display_list, int wim_
                         || xp->xp_context == EXPAND_SHELLCMD
                         || xp->xp_context == EXPAND_BUFFERS)) {
         home_replace(NULL, matches[i], NameBuff, MAXPATHL, true);
-        len = vim_strsize(NameBuff);
+        len = mb_string2cells(NameBuff);
       } else {
-        len = vim_strsize(SHOW_MATCH(i));
+        len = mb_string2cells(SHOW_MATCH(i));
       }
       maxlen = MAX(maxlen, len);
     }
@@ -1357,6 +1359,7 @@ char *addstar(char *fname, size_t len, int context)
         || context == EXPAND_PACKDEL
         || context == EXPAND_PACKUPDATE
         || context == EXPAND_MARKS
+        || context == EXPAND_CONNECT
         || context == EXPAND_LUA) {
       retval = xstrnsave(fname, len);
     } else {
@@ -1678,11 +1681,8 @@ static void set_context_for_wildcard_arg(exarg_T *eap, const char *arg, bool use
 
   // Check for environment variable.
   if (*xp->xp_pattern == '$') {
-    for (p = xp->xp_pattern + 1; *p != NUL; p++) {
-      if (!vim_isIDc((uint8_t)(*p))) {
-        break;
-      }
-    }
+    p = xp->xp_pattern + 1;
+    p += env_name_len(p);
     if (*p == NUL) {
       xp->xp_context = EXPAND_ENV_VARS;
       xp->xp_pattern++;
@@ -2396,6 +2396,10 @@ static const char *set_context_by_cmdname(const char *cmd, cmdidx_T cmdidx, expa
     xp->xp_context = EXPAND_PACKUPDATE;
     break;
 
+  case CMD_connect:
+    xp->xp_context = EXPAND_CONNECT;
+    break;
+
   case CMD_retab:
     xp->xp_context = EXPAND_RETAB;
     xp->xp_pattern = (char *)arg;
@@ -2652,6 +2656,9 @@ void set_cmd_context(expand_T *xp, char *str, int len, int col, int use_ccline)
     str[col] = NUL;
   }
   const char *nextcomm = str;
+
+  filetype_expand_what = EXP_FILETYPECMD_ALL;
+  breakpt_expand_what = EXP_BREAKPT_ADD;
 
   if (use_ccline && ccline->cmdfirstc == '=') {
     // pass CMD_SIZE because there is no real command
@@ -2978,7 +2985,15 @@ static char *get_arg1_from_lua(char *lua, expand_T *xp, int idx)
 /// @param[in] idx  Index of the item.
 static char *get_marks_arg(expand_T *xp, int idx)
 {
-  return get_arg1_from_lua("return require'vim._core.marks'.complete(...)", xp, idx);
+  return get_arg1_from_lua("return require'vim._core.marks'.complete_marks(...)", xp, idx);
+}
+
+/// Completion for the |:connect| command. Given to ExpandGeneric().
+/// @param[in] xp  Expandy thing.
+/// @param[in] idx  Index of the item.
+static char *get_connect_arg(expand_T *xp, int idx)
+{
+  return get_arg1_from_lua("return require'vim._core.server'.complete_connect(...)", xp, idx);
 }
 
 /// Completion for |:log| command. Given to ExpandGeneric().
@@ -2986,7 +3001,7 @@ static char *get_marks_arg(expand_T *xp, int idx)
 /// @param[in] idx  Index of the item.
 static char *get_log_arg(expand_T *xp, int idx)
 {
-  return get_arg1_from_lua("return require'vim._core.ex_cmd'.log_complete(...)", xp, idx);
+  return get_arg1_from_lua("return require'vim._core.ex_cmd'.complete_log(...)", xp, idx);
 }
 
 /// Completion for |:lsp| command. Given to ExpandGeneric().
@@ -2994,7 +3009,7 @@ static char *get_log_arg(expand_T *xp, int idx)
 /// @param[in] idx  Index of the item.
 static char *get_lsp_arg(expand_T *xp, int idx)
 {
-  return get_arg1_from_lua("return require'vim._core.ex_cmd'.lsp_complete(...)", xp, idx);
+  return get_arg1_from_lua("return require'vim._core.ex_cmd'.complete_lsp(...)", xp, idx);
 }
 
 /// Completion for |:packdel| command. Given to ExpandGeneric().
@@ -3002,7 +3017,7 @@ static char *get_lsp_arg(expand_T *xp, int idx)
 /// @param[in] idx  Index of the item.
 static char *get_packdel_arg(expand_T *xp, int idx)
 {
-  return get_arg1_from_lua("return require'vim._core.ex_cmd'.packdel_complete(...)", xp, idx);
+  return get_arg1_from_lua("return require'vim._core.ex_cmd'.complete_packdel(...)", xp, idx);
 }
 
 /// Completion for |:packupdate| command. Given to ExpandGeneric().
@@ -3010,7 +3025,7 @@ static char *get_packdel_arg(expand_T *xp, int idx)
 /// @param[in] idx  Index of the item.
 static char *get_packupdate_arg(expand_T *xp, int idx)
 {
-  return get_arg1_from_lua("return require'vim._core.ex_cmd'.packupdate_complete(...)", xp, idx);
+  return get_arg1_from_lua("return require'vim._core.ex_cmd'.complete_packupdate(...)", xp, idx);
 }
 
 /// Do the expansion based on xp->xp_context and "rmp".
@@ -3056,6 +3071,7 @@ static int ExpandOther(char *pat, expand_T *xp, regmatch_T *rmp, char ***matches
     { EXPAND_RETAB, get_retab_arg, true, true },
     { EXPAND_CHECKHEALTH, get_healthcheck_names, true, false },
     { EXPAND_MARKS, get_marks_arg, true, false },
+    { EXPAND_CONNECT, get_connect_arg, true, false },
     { EXPAND_LOG, get_log_arg, true, false },
     { EXPAND_LSP, get_lsp_arg, true, false },
     { EXPAND_PACKDEL, get_packdel_arg, true, false },
@@ -4126,6 +4142,10 @@ void f_getcompletion(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
     filetype_expand_what = EXP_FILETYPECMD_ALL;
     break;
 
+  case EXPAND_BREAKPOINT:
+    breakpt_expand_what = EXP_BREAKPT_ADD;
+    break;
+
   default:
     break;
   }
@@ -4410,10 +4430,7 @@ static int expand_pattern_in_buf(char *pat, Direction dir, char ***matches, int 
 
     // Abort if user typed a character or interrupted
     if (char_avail() || got_int) {
-      if (got_int) {
-        (void)vpeekc();  // Remove <C-C> from input stream
-        got_int = false;  // Don't abandon the command line
-      }
+      got_int = false;  // Don't abandon the command line
       goto cleanup;
     }
 

@@ -1,17 +1,28 @@
+*lua-async.txt*   Nvim
+
+
+                            NVIM REFERENCE MANUAL
+
 
 ==============================================================================
 Lua module: vim.async                                    *lua-async* *vim.async*
 
-Structured async API for Lua code that waits on event-loop work.
+`vim.async` lets you arrange, wait upon, and control async work (timers, I/O,
+callbacks) without blocking. Work is structured as "tasks", which can pause
+(checkpoint), manage child tasks, and surface errors/cancellations.
 
-`vim.async` lets Lua code wait for timers, callbacks, and other tasks without
-blocking Nvim's event loop. Async work runs inside tasks, which can pause at
-checkpoints and manage child tasks created while they are running.
+Use |vim.async.run()| to create a task (an "async context"). Inside a task,
+use |vim.async.await()| or |vim.async.pawait()| to wait for callback-style
+APIs or other tasks without blocking the |event-loop|.
 
-Start async work with |vim.async.run()|. Inside a task, use
-|vim.async.await()| to wait for callback-style APIs or other tasks without
-blocking the event loop. Use |vim.async.pawait()| when an awaited operation
-can fail and the current task should continue.
+Key idea: Calling an async function from a task suspends the task until it
+returns, so async code is implicitly sequential: there is no `await` at the
+call site. |vim.async.await()| is instead the adapter that turns a
+callback-style API, or another task, into such a suspension point.
+
+Concurrency is opt-in. Unlike JavaScript where a call runs concurrently and
+`await` opts-in to sequencing, with vim.async a call is sequential and
+|vim.async.run()| opts-in to concurrency.
 
 Examples in this help use `local async = vim.async` for brevity.
 
@@ -56,6 +67,10 @@ Awaiting a task observes that task's result; it does not attach the task to
 the awaiter or change which task owns it. Ownership is decided when the task
 is created.
 
+A task stays alive until it and its attached children finish cleanup. Dropping
+its handle does not stop the work. Keep the handle and call |Task:close()|
+when work is no longer needed, then observe completion to wait for cleanup.
+
 Scheduling is cooperative. When a task awaits a timer, I/O operation,
 callback, or another task, `vim.async` saves the Lua stack and returns control
 to the event loop. Other callbacks can run while the task is paused. Nothing
@@ -98,13 +113,13 @@ task with a deadline, and `vim.async.semaphore(permits)` creates a
 section at once.
 
 
-*vim.async.Closable*
+vim.async.Closable                                        *vim.async.Closable*
 
     Fields: ~
       • {close}        (`fun(self, callback?: fun())`)
       • {is_closing}?  (`fun(self): boolean`)
 
-*vim.async.Semaphore*
+vim.async.Semaphore                                      *vim.async.Semaphore*
     A semaphore manages an internal permit counter. |Semaphore:acquire()|
     consumes one permit and |Semaphore:release()| returns one permit. If no
     permits are available, `acquire()` suspends the current task until another
@@ -147,7 +162,7 @@ section at once.
       • {with}     (`fun(self: vim.async.Semaphore, fn: async fun(): R...): R...`)
                    See |Semaphore:with()|.
 
-*vim.async.Task*
+vim.async.Task                                                *vim.async.Task*
     Extends: |vim.async.Closable|
 
     A coroutine-backed async operation and concurrency scope.
@@ -209,6 +224,17 @@ await({...})                                               *vim.async.await()*
           render(lines)
         end)
 <
+
+    If Lua collects the callback (because it is unreachable) before it is
+    called, the task fails with "await callback was discarded". The failure is
+    queued for a later event-loop turn. Normal await cleanup runs before the
+    error is delivered. If cleanup fails, its error is reported instead.
+    |vim.async.pawait()| can handle this error and continue the task instead.
+
+    A callback held in the task's own data or returned handle remains
+    reachable, so the wait can stay pending. GC timing is unpredictable; use
+    |Task:close()| or |vim.async.timeout()| to request cancellation without
+    relying on GC.
 
     Parameters: ~
       • {...}  (`any`) see overloads
@@ -380,6 +406,20 @@ run({func}, {...})                                           *vim.async.run()*
     Return: ~
         (`vim.async.Task<R...>`)
 
+semaphore({permits})                                   *vim.async.semaphore()*
+    Create an async semaphore that allows up to a given number of
+    acquisitions.
+
+    Prefer |Semaphore:with()| for most uses so permits are released reliably.
+    Use |Semaphore:acquire()| and |Semaphore:release()| directly only when the
+    acquire and release points cannot be expressed as one function call.
+
+    Parameters: ~
+      • {permits}  (`integer?`) (default: 1)
+
+    Return: ~
+        (`vim.async.Semaphore`)
+
 Semaphore:acquire()                                      *Semaphore:acquire()*
     Acquire a semaphore permit.
 
@@ -471,6 +511,11 @@ Task:on_complete({callback})                              *Task:on_complete()*
     If the Task is already done when this method is called, the callback is
     called immediately with the results.
 
+    Callback errors are reported through the runtime scheduler with their
+    traceback. They do not change the task result, interrupt other callbacks,
+    or propagate to the caller that completes the task or registers a
+    callback. Catch errors inside the callback to handle them locally.
+
     This only observes completion. It does not start a pending task.
 
     Parameters: ~
@@ -501,7 +546,8 @@ Task:raise_on_error()                                  *Task:raise_on_error()*
 
     Use this for detached or top-level fire-and-forget tasks whose completion
     will not otherwise be observed. Attached task errors already propagate to
-    their parent.
+    their parent. The error is reported through the runtime scheduler, as for
+    errors in |Task:on_complete()| callbacks.
 
     Detached tasks do not raise errors automatically. Detaching changes
     ownership only; their completion can still be handled with
@@ -536,13 +582,23 @@ Task:wait({timeout})                                             *Task:wait()*
     Synchronously wait for the Task to complete.
 
     If a timeout is provided, waits for the given time in milliseconds before
-    failing with `"timeout"`. With no timeout, waits indefinitely.
+    failing with `"timeout"`. The task keeps running: use |Task:close()| to
+    cancel it. With no timeout, waits indefinitely.
 
     This is for synchronous code. Inside a task, prefer |vim.async.await()| so
     the current task suspends instead of pumping the event loop itself. >lua
         local result = task:wait(10) -- wait for 10ms or raise "timeout"
 
         local result = task:wait() -- wait indefinitely
+<
+
+    Note: ~
+      • CTRL-C interrupts the wait like a timeout, but fails with
+        `"interrupted"`. >lua
+            local ok, result_or_err = task:pwait(1000)
+            if not ok then
+              task:close() -- Timed out, or CTRL-C.
+            end
 <
 
     Parameters: ~

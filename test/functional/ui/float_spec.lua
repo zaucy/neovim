@@ -9,6 +9,7 @@ local assert_alive = n.assert_alive
 local command, feed_command = n.command, n.feed_command
 local eval = n.eval
 local eq = t.eq
+local eq_partial = t.eq_partial
 local neq = t.neq
 local matches = t.matches
 local expect = n.expect
@@ -705,6 +706,25 @@ describe('float window', function()
     assert_alive()
   end)
 
+  it('keeps double-width char when redraw below starts at its right half', function()
+    local screen = Screen.new(20, 5)
+    api.nvim_buf_set_lines(0, 0, -1, true, { 'abcdefghijklmnop' })
+    local buf = api.nvim_create_buf(false, true)
+    api.nvim_buf_set_lines(buf, 0, -1, true, { '日本語' })
+    api.nvim_open_win(buf, false, { relative = 'editor', row = 0, col = 0, width = 8, height = 1 })
+    screen:expect([[
+      {4:^日本語  }ijklmnop    |
+      {1:~                   }|*3
+                          |
+    ]])
+    -- column 3 is the right half of "本"
+    api.nvim_buf_set_text(0, 0, 3, 0, 4, { 'X' })
+    screen:expect_unchanged()
+    -- column 4 is the left half of "語"
+    api.nvim_buf_set_text(0, 0, 4, 0, 5, { 'X' })
+    screen:expect_unchanged()
+  end)
+
   describe('with only one tabpage,', function()
     local float_opts = { relative = 'editor', row = 1, col = 1, width = 1, height = 1 }
     local old_buf, old_win
@@ -1242,6 +1262,19 @@ describe('float window', function()
     eq(1, fn.tabpagewinnr(2))
   end)
 
+  it('tabpagewinnr([hjkl]) from float in another tabpage', function()
+    command('split | wincmd j')
+    api.nvim_open_win(0, true, { relative = 'editor', width = 2, height = 2, row = 2, col = 2 })
+    eq(2, fn.winnr('j'))
+    command('tabnew | split')
+    eq({ 2, 2, 2, 2 }, {
+      fn.tabpagewinnr(1, 'j'),
+      fn.tabpagewinnr(1, 'k'),
+      fn.tabpagewinnr(1, 'h'),
+      fn.tabpagewinnr(1, 'l'),
+    })
+  end)
+
   it('non-visible/focusable is not a valid previous window', function()
     local win = api.nvim_open_win(0, true, { relative = 'editor', width = 2, height = 2, row = 2, col = 2, focusable = false })
     command('wincmd p')
@@ -1674,22 +1707,7 @@ describe('float window', function()
         hide = false,
       }
       eq(expected, api.nvim_win_get_config(win))
-      eq(
-        true,
-        exec_lua(
-          [[
-        local expected, win = ...
-        local actual = vim.api.nvim_win_get_config(win)
-        for k,v in pairs(expected) do
-          if v ~= actual[k] then
-            error(k)
-          end
-        end
-        return true]],
-          expected,
-          win
-        )
-      )
+      eq_partial(expected, exec_lua('return vim.api.nvim_win_get_config(...)', win))
 
       eq({
         external = false,
@@ -8415,7 +8433,7 @@ describe('float window', function()
           {3:-- VISUAL --}                            |
         ## grid 4
           {27:foo}{1:                 }|
-          {27:ba}{1:^r                 }|
+          {27:ba^r}{1:                 }|
           {1:baz                 }|
         ]],
           float_pos = { [4] = { 1001, 'NW', 1, 2, 5, true, 50, 1, 2, 5 } },
@@ -8456,7 +8474,7 @@ describe('float window', function()
                                                   |
           {0:~                                       }|
           {0:~    }{27:foo}{1:                 }{0:               }|
-          {0:~    }{27:ba}{1:^r                 }{0:               }|
+          {0:~    }{27:ba^r}{1:                 }{0:               }|
           {0:~    }{1:baz                 }{0:               }|
           {0:~                                       }|
           {3:-- VISUAL --}                            |
@@ -8541,7 +8559,7 @@ describe('float window', function()
         ## grid 4
           {33:┌────────────────────┐}|
           {33:│}{27:foo}{1:                 }{33:│}|
-          {33:│}{27:ba}{1:^r                 }{33:│}|
+          {33:│}{27:ba^r}{1:                 }{33:│}|
           {33:│}{1:baz                 }{33:│}|
           {33:└────────────────────┘}|
         ]],
@@ -8582,7 +8600,7 @@ describe('float window', function()
           grid = [[
                {33:┌────────────────────┐}             |
           {0:~    }{33:│}{27:foo}{1:                 }{33:│}{0:             }|
-          {0:~    }{33:│}{27:ba}{1:^r                 }{33:│}{0:             }|
+          {0:~    }{33:│}{27:ba^r}{1:                 }{33:│}{0:             }|
           {0:~    }{33:│}{1:baz                 }{33:│}{0:             }|
           {0:~    }{33:└────────────────────┘}{0:             }|
           {0:~                                       }|
@@ -8667,7 +8685,7 @@ describe('float window', function()
         ## grid 4
           {3:floaty bar          }|
           {27:foo}{1:                 }|
-          {27:ba}{1:^r                 }|
+          {27:ba^r}{1:                 }|
           {1:baz                 }|
         ]],
           float_pos = { [4] = { 1001, 'NW', 1, 1, 5, true, 50, 1, 1, 5 } },
@@ -8708,7 +8726,7 @@ describe('float window', function()
                                                   |
           {0:~    }{3:floaty bar          }{0:               }|
           {0:~    }{27:foo}{1:                 }{0:               }|
-          {0:~    }{27:ba}{1:^r                 }{0:               }|
+          {0:~    }{27:ba^r}{1:                 }{0:               }|
           {0:~    }{1:baz                 }{0:               }|
           {0:~                                       }|
           {3:-- VISUAL --}                            |
@@ -8779,7 +8797,7 @@ describe('float window', function()
           {3:-- VISUAL --}                            |
         ## grid 4
           foo                 |
-          b^a{27:r}                 |
+          b{27:^ar}                 |
           {27:baz}                 |
           {0:~                   }|*2
         ]])
@@ -8806,7 +8824,7 @@ describe('float window', function()
         api.nvim_input_mouse('left', 'drag', '', 0, 1, 21)
         screen:expect([[
                              {5:│}foo                 |
-          {0:~                  }{5:│}b^a{27:r}                 |
+          {0:~                  }{5:│}b{27:^ar}                 |
           {0:~                  }{5:│}{27:baz}                 |
           {0:~                  }{5:│}{0:~                   }|*2
           {5:[No Name]           }{4:[No Name] [+]       }|
@@ -10029,6 +10047,50 @@ describe('float window', function()
         ]],
         }
       end
+
+      -- changing only zindex restacks the float #42556
+      api.nvim_win_set_config(win1, { zindex = 60 })
+      if multigrid then
+        screen:expect {
+          grid = [[
+        ## grid 1
+          [2:----------------------------------------]|*6
+          [3:----------------------------------------]|
+        ## grid 2
+          ^                                        |
+          {0:~                                       }|*5
+        ## grid 3
+                                                  |
+        ## grid 4
+          {7:                    }|
+          {7:~                   }|*2
+        ## grid 5
+          {17:                    }|
+          {17:~                   }|*2
+        ## grid 6
+          {8:                    }|
+          {8:~                   }|*2
+        ]],
+          float_pos = {
+            [4] = { 1001, 'NW', 1, 1, 5, true, 60, 3, 1, 5 },
+            [5] = { 1002, 'NW', 1, 2, 6, true, 50, 2, 2, 6 },
+            [6] = { 1003, 'NW', 1, 3, 7, true, 40, 1, 3, 7 },
+          },
+        }
+      else
+        screen:expect {
+          grid = [[
+          ^                                        |
+          {0:~    }{7:                    }{0:               }|
+          {0:~    }{7:~                   }{17: }{0:              }|
+          {0:~    }{7:~                   }{17: }{8: }{0:             }|
+          {0:~     }{17:~                   }{8: }{0:             }|
+          {0:~      }{8:~                   }{0:             }|
+                                                  |
+        ]],
+        }
+      end
+      api.nvim_win_set_config(win1, { zindex = 30 })
 
       --
       -- Check that floats are positioned correctly after changing the zindexes.

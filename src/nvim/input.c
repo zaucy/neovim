@@ -64,8 +64,6 @@
 #include "nvim/eval/typval.h"
 #include "nvim/eval/typval_defs.h"
 #include "nvim/eval/vars.h"
-#include "nvim/event/loop.h"
-#include "nvim/event/multiqueue.h"
 #include "nvim/ex_cmds.h"
 #include "nvim/ex_docmd.h"
 #include "nvim/ex_getln.h"
@@ -81,7 +79,6 @@
 #include "nvim/keycodes.h"
 #include "nvim/lua/executor.h"
 #include "nvim/macros_defs.h"
-#include "nvim/main.h"
 #include "nvim/mapping.h"
 #include "nvim/mapping_defs.h"
 #include "nvim/mbyte.h"
@@ -142,8 +139,8 @@ static kvec_withinit_t(char, MAXMAPLEN + 1) on_key_buf = KVI_INITIAL_VALUE(on_ke
 
 /// Number of following bytes that should not be stored for vim.on_key().
 static size_t on_key_ignore_len = 0;
-/// Nesting depth of getchar()/getcharstr(). Will skip vim.on_key() callbacks. #40010
-static int getchar_depth = 0;
+/// Nesting depth of block_on_key(). Will skip vim.on_key() callbacks. #40010
+static int on_key_blocked = 0;
 
 static int typeahead_char = 0;  ///< typeahead char that's not flushed
 
@@ -493,6 +490,11 @@ void flush_buffers(flush_buffers_T flush_typeahead)
     atom_composite_abort();
   }
 
+  if (readbuf2.keys.size > 0 && Visual.active) {
+    // This flush discards the dot-repeat keys, including the operator that would end the selection.
+    // End Visual mode at cmd end, not here (else its autocmds would run inside emsg/vgetorpeek).
+    Visual.need_end = true;
+  }
   free_buff(&readbuf1);
   free_buff(&readbuf2);
 
@@ -532,18 +534,28 @@ void flush_buffers(flush_buffers_T flush_typeahead)
   }
 }
 
+/// Hides keys from vim.on_key() callbacks: keys that are not editor input, e.g. read by getchar()
+/// #40010 or executed internally (multicursor dry-run). Can be nested.
+void block_on_key(void)
+{
+  on_key_blocked++;
+}
+
+void unblock_on_key(void)
+{
+  on_key_blocked--;
+}
+
 /// flush map and typeahead buffers and give a warning for an error
 void beep_flush(void)
 {
-  if (emsg_silent == 0) {
-    // Don't flush during mc-replay. A failed motion ("vt;" where there is no ";") should not eat
-    // the keys typed after it ("c"). This matches Helix multiselection: each action during a Visual
-    // selection proceeds or fails, without canceling the next action.
-    if (!mc_replaying()) {
-      flush_buffers(FLUSH_MINIMAL);
-    }
-    vim_beep(kOptBoFlagError);
+  // Don't flush during mc-replay. A failed motion ("vt;" where there is no ";") should not eat
+  // the keys typed after it ("c"). This matches Helix multiselection: each action during a Visual
+  // selection proceeds or fails, without canceling the next action.
+  if (emsg_silent == 0 && !mc_replaying()) {
+    flush_buffers(FLUSH_MINIMAL);
   }
+  vim_beep(kOptBoFlagError);
 }
 
 /// Starts capturing a new change: stores `spec`, caller appends the body (redo_append_x). The
@@ -1317,7 +1329,7 @@ void may_sync_undo(void)
 {
   if ((!(State & (MODE_INSERT | MODE_CMDLINE)) || Ins.moved != kInsNone)
       && curscript < 0) {
-    u_sync(false);
+    u_sync(curbuf, false);
   }
 }
 
@@ -1827,7 +1839,7 @@ int vgetc(void)
 
   // Execute Lua on_key callbacks.
   kvi_push(on_key_buf, NUL);
-  if (getchar_depth == 0 && nlua_exec_on_key(c, on_key_buf.items)) {
+  if (on_key_blocked == 0 && nlua_exec_on_key(c, on_key_buf.items)) {
     // Keys following K_COMMAND/K_LUA/K_PASTE_START aren't normally received by
     // vim.on_key() callbacks, so discard them along with the current key.
     if (c == K_COMMAND) {
@@ -1916,7 +1928,7 @@ bool char_avail(void)
 
 static int no_reduce_keys = 0;  ///< Do not apply modifiers to the key.
 
-/// "getchar()" and "getcharstr()" functions
+/// Implements getchar() and getcharstr(). Processes events while blocking (state_wait_key()).
 static void getchar_common(typval_T *argvars, typval_T *rettv, bool allow_number)
   FUNC_ATTR_NONNULL_ALL
 {
@@ -1964,7 +1976,7 @@ static void getchar_common(typval_T *argvars, typval_T *rettv, bool allow_number
 
   no_mapping++;
   allow_keys++;
-  getchar_depth++;
+  block_on_key();
   if (!simplify) {
     no_reduce_keys++;
   }
@@ -1977,15 +1989,8 @@ static void getchar_common(typval_T *argvars, typval_T *rettv, bool allow_number
     if (argvars[0].v_type == VAR_UNKNOWN
         || (argvars[0].v_type == VAR_NUMBER && argvars[0].vval.v_number == -1)) {
       // getchar(): blocking wait.
-      // TODO(bfredl): deduplicate shared logic with state_enter ?
-      if (!char_avail()) {
-        // Flush screen updates before blocking.
-        ui_flush();
-        input_get(NULL, 0, -1, typebuf.tb_change_cnt, main_loop.events);
-        if (!input_available() && !multiqueue_empty(main_loop.events)) {
-          state_handle_k_event();
-          continue;
-        }
+      if (!state_wait_key()) {
+        continue;
       }
       n = safe_vgetc();
     } else if (tv_get_bool_chk(&argvars[0], &error)) {
@@ -2011,7 +2016,7 @@ static void getchar_common(typval_T *argvars, typval_T *rettv, bool allow_number
   atom_payload_end();
   no_mapping--;
   allow_keys--;
-  getchar_depth--;
+  unblock_on_key();
   if (!simplify) {
     no_reduce_keys--;
   }
@@ -2403,9 +2408,9 @@ static int handle_mapping(int *keylenp, const bool *timedout, int *mapdepth, boo
 
         // Check an entry whether it matches.
         // - Full match: mlen == keylen
-        // - Partly match: mlen == typebuf.tb_len
+        // - Partly match: tb_mlen == typebuf.tb_len
         keylen = mp->m_keylen;
-        if (mlen == keylen || (mlen == typebuf.tb_len && typebuf.tb_len < keylen)) {
+        if (mlen == keylen || (tb_mlen == typebuf.tb_len && mlen < keylen)) {
           int n;
 
           // If only script-local mappings are allowed, check if the
@@ -2419,7 +2424,7 @@ static int handle_mapping(int *keylenp, const bool *timedout, int *mapdepth, boo
           }
 
           // If one of the typed keys cannot be remapped, skip the entry.
-          for (n = mlen; --n >= 0;) {
+          for (n = tb_mlen; --n >= 0;) {
             if (*s++ & (RM_NONE|RM_ABBR)) {
               break;
             }
@@ -2428,7 +2433,7 @@ static int handle_mapping(int *keylenp, const bool *timedout, int *mapdepth, boo
             continue;
           }
 
-          if (keylen > typebuf.tb_len) {
+          if (mlen < keylen) {
             if (!*timedout && !(mp_match != NULL && mp_match->m_nowait)) {
               // break at a partly match
               keylen = KEYLEN_PART_MAP;
@@ -2757,18 +2762,12 @@ static int vgetorpeek(bool advance)
       // try re-mapping.
       while (true) {
         check_end_reg_executing(advance);
-        // os_breakcheck() is slow, don't use it too often when
-        // inside a mapping.  But call it each time for typed
-        // characters.
+        // Executing a mapping or register is work: check for CTRL-C, but not too often.
+        // Else check for typed characters.
         if (typebuf.tb_maplen) {
           line_breakcheck();
         } else {
-          // os_breakcheck() can call input_enqueue()
-          if ((mapped_ctrl_c | curbuf->b_mapped_ctrl_c) & get_real_state()) {
-            ctrl_c_interrupts = false;
-          }
-          os_breakcheck();  // check for CTRL-C
-          ctrl_c_interrupts = true;
+          os_char_avail();
         }
         int keylen = 0;
         if (got_int) {
@@ -3280,10 +3279,8 @@ int get_keystroke(MultiQueue *events)
   int buflen = 150;
   int len = 0;
   int n;
-  int save_mapped_ctrl_c = mapped_ctrl_c;
 
   mod_mask = 0;
-  mapped_ctrl_c = 0;        // mappings are not used here
   while (true) {
     // flush output before waiting
     ui_flush();
@@ -3314,6 +3311,10 @@ int get_keystroke(MultiQueue *events)
       len = n;
     }
     if (len == 0) {  // nothing typed yet
+      if (got_int) {  // Interrupted while waiting.
+        n = Ctrl_C;
+        break;
+      }
       continue;
     }
 
@@ -3345,7 +3346,6 @@ int get_keystroke(MultiQueue *events)
   }
   xfree(buf);
 
-  mapped_ctrl_c = save_mapped_ctrl_c;
   return merge_modifiers(n, &mod_mask);
 }
 

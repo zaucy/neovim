@@ -4,7 +4,8 @@
                             NVIM REFERENCE MANUAL
 
 
-How to develop Nvim, explanation of modules and subsystems    *dev-arch*
+==============================================================================
+How to develop Nvim, explanation of modules and subsystems          *dev-arch*
 
 Module-specific details are documented at the top of each module
 (`terminal.c`, `undo.c`, …). The top of each major module has (or should have)
@@ -93,6 +94,44 @@ There are two ways to do that:
 - if they are public, choose a new filepath in `runtime/lua/vim/`
   and add it to VIM_MODULE_FILE in src/nvim/CMakeLists.txt.
 
+==============================================================================
+Internal practices and patterns                          *dev-internals-howto*
+
+------------------------------------------------------------------------------
+Add a new excmd or vimfn ("f_xx")  function    *dev-new-excmd* *dev-new-vimfn*
+
+To implement an Ex cmd or f_xx function, choose from one of three ways (in
+order of preference):
+
+1. Full Lua: the implementation lives in entirely in Lua. This has
+   a performance benefit: the Vimscript <=> Lua bridge is skipped when the
+   `vim.fn.xx()` function is called from Lua. Examples:
+    - `f_hostname`
+2. Partial Lua: the C implementation calls `nlua_call_typval` or
+   `nlua_call_excmd`. (Or in rare cases: `nlua_exec` / `NLUA_EXEC_STATIC`).
+   Examples:
+   - `ex_log`
+   - `ex_lsp`
+   - `f_serverlist`
+3. Legacy way: implement the function entirely in C.
+   Examples:
+   - `f_chansend`
+   - `f_flatten`
+   - `f_searchpos`
+
+------------------------------------------------------------------------------
+Add a new event (autocmd)                                      *dev-new-event*
+
+To add a new editor event (autocmd):
+
+1. Register the event name in `src/nvim/auevents.lua`. If the event is
+   Nvim-only (not in Vim), also update the `nvim_specific` table.
+2. Fire the event, by one of these approaches:
+   - From C, use `aucmd_defer()` to fire deferred (safe, predictable). See
+     `do_markset_autocmd` for example.
+   - From Lua, use `vim.api.nvim_exec_autocmds()`.
+3. Define the |event-data| type (if any) in `runtime/lua/vim/_meta/events.lua`.
+4. Document the event in `runtime/doc/autocmd.txt`.
 
 ==============================================================================
 Data structures
@@ -179,8 +218,8 @@ State                                                              *dev-state*
   cursor/options, CWD, …. Vimscript format: commands, not merged data.
   Overlaps shada for the buffer list and global variables.
 - context (`src/nvim/context.c`): |nvim_get_context()|. Interfaces shada and
-  other state; also in-memory per-cursor state (`kCtxCursor`, `kCtxMarks`) for
-  |multicursor|. Needs more thought.
+  other state; also in-memory per-cursor state (`kCtxVisual`, `kCtxMarks`, …)
+  for |multicursor|. Needs more thought.
 - scoped execution ("temporary state"): `ctx_switch()`, `vim._with()`,
   |nvim_win_call()|, |nvim_buf_call()|, `cmdmod_T`. Temporary switches, not
   snapshots. The C mechanisms overlap with each other; `vim._with()` is the
@@ -208,7 +247,7 @@ Filesystem                                                    *dev-filesystem*
 
 https://github.com/neovim/neovim/issues/36112 Path handling, especially
 separator chars ("/" vs "\"), is designed as follows: "/" separators are used
-every except at the "edges", i.e. the separator chars are coverted
+everywhere except at the "edges", i.e. the separator chars are converted
 just-in-time, and only when absolutely needed. This is similar to how UTF-8
 encoding is used internally for all text, but buffers can read/write various
 encodings.
@@ -221,60 +260,58 @@ API
 
                                                         *dev-api-fast*
 API functions and Vimscript "eval" functions may be marked as |api-fast| which
-means they are safe to call in Lua callbacks and other scenarios. A function
-CANNOT be marked as "fast" if it could trigger `os_breakcheck()`, which may
-"yield" the current execution and start a new execution of code not expecting
-this:
-- accidentally recursing into a function not expecting this.
-- changing (global) state without restoring it before returning to the
-  "yielded" callsite.
+means they are safe to call "preemptively" in the middle of other internal
+work, because they are self-contained and don't interfere with shared global
+state. Such functions are therefore safe to invoke from inside `uv_run()` (Luv
+callbacks, non-deferred RPC requests), and |vim.ui_attach()| "msg_show"
+(redraw) callbacks.
 
-In practice, this means any code that could trigger `os_breakcheck()` cannot
-be "fast". For example, commit 3940c435e405 fixed such a bug with
-`nvim__get_runtime` by explicitly disallowing `os_breakcheck()` via the
-`EW_NOBREAK` flag.
+A function CANNOT be marked as "fast" if it could:
+- wait for events (that would re-enter `uv_run()`).
+- recurse or "nest" a function not expecting recursion.
+- change (global) state without restoring it.
+- run user code (e.g. expression evaluation).
 
-Common examples of non-fast code: regexp matching, wildcard expansion,
-expression evaluation.
+Common examples of NON-fast code: expression evaluation (user code), wildcard
+expansion (shell code). (Exception: |nvim_eval_statusline()| is api-fast, and
+evaluates `%{}` items.)
+
+`os_breakcheck()` skips itself in a fast context, but normal (non-fast) code
+not expecting to be interrupted mid-operation must skip it manually, to avoid
+yielding. For example, commit 3940c435e405 fixed such a bug with
+`nvim__get_runtime` by explicitly disallowing `os_breakcheck()` via `EW_NOBREAK`.
 
 ==============================================================================
-Internal practices and patterns                          *dev-internals-howto*
+Extmarks                                                        *dev-extmarks*
+
+Extmarks (`extmark.c`, `marktree.c`) are buffer positions that move with
+edits. Decorations (`decoration.c`) attach highlights, virtual text, signs and
+conceal to them. Marktree nodes count some decoration kinds (`MetaIndex`), so
+callers can skip rows without them.
 
 ------------------------------------------------------------------------------
-Add a new excmd or vimfn ("f_xx")  function    *dev-new-excmd* *dev-new-vimfn*
+Conceal                                                          *dev-conceal*
 
-To implement an Ex cmd or f_xx function, choose from one of three ways (in
-order of preference):
+Two mechanisms:
+- extmark-conceal (stored marks, including treesitter's) reflows 'wrap'.
+  Wrap prefixes, 'linebreak' and line heights use the "displayed vcol"
+  (see `CharsizeArg.extconceal_off`); `getvcol()`, marks and 'virtualedit'
+  keep the raw vcol. `extconceal_vcol_map()` maps between them.
+- `:syntax`, |matchadd()| and ephemeral conceal exist only while drawing, so
+  measuring can't see them: `win_line()` hides their cells with `boguscols`
+  and keeps the raw layout.
 
-1. Full Lua: the implementation lives in entirely in Lua. This has
-   a performance benefit: the Vimscript <=> Lua bridge is skipped when the
-   `vim.fn.xx()` function is called from Lua. Examples:
-    - `f_hostname`
-2. Partial Lua: the C implementation calls `nlua_call_typval` or
-   `nlua_call_excmd`. (Or in rare cases: `nlua_exec` / `NLUA_EXEC_STATIC`).
-   Examples:
-   - `ex_log`
-   - `ex_lsp`
-   - `f_serverlist`
-3. Legacy way: implement the function entirely in C.
-   Examples:
-   - `f_chansend`
-   - `f_flatten`
-   - `f_searchpos`
+Measuring a line (heights, motions, mouse) copies the row's extmark-conceal
+into `ConcealSpans` (`init_charsize_arg_extconceal()`), after running the
+`_on_conceal` providers (`decor_providers_invoke_conceal()`), so rows not
+yet drawn are measured concealed. Rows without conceal marks
+(`kMTMetaConceal`) take the fast path.
 
-------------------------------------------------------------------------------
-Add a new event (autocmd)                                      *dev-new-event*
+'concealcursor' reveals the cursor line and the Visual area; revealing
+changes height, so `conceal_reveal_changed()` invalidates those lines.
 
-To add a new editor event (autocmd):
-
-1. Register the event name in `src/nvim/auevents.lua`. If the event is
-   Nvim-only (not in Vim), also update the `nvim_specific` table.
-2. Fire the event, by one of these approaches:
-   - From C, use `aucmd_defer()` to fire deferred (safe, predictable). See
-     `do_markset_autocmd` for example.
-   - From Lua, use `vim.api.nvim_exec_autocmds()`.
-3. Define the |event-data| type (if any) in `runtime/lua/vim/_meta/events.lua`.
-4. Document the event in `runtime/doc/autocmd.txt`.
+TODO: produce `ConcealSpans` for `:syntax` and match conceal too, so they
+reflow and `boguscols` goes away?
 
 ==============================================================================
 The event-loop                                                    *event-loop*
@@ -610,9 +647,9 @@ the boundaries (`redo_keys()`, `start_redo()`, `atom_from_redo()`).
 
 THE CASCADE
 
-Cursors are `Context` entries in `mc_cursors`, tracked as extmarks. The
+Cursors are extmarks with associated `Context` data (`mc_cursors`). The
 extmark is authoritative: it follows edits, and user code may delete cursors
-by deleting their extmarks. Cursor-local state is swapped in on replay, so
+by deleting their extmarks. Cursor-local state is swapped-in on replay, so
 each cursor reads/writes its own registers, Visual area and change marks.
 
 CmdAtoms queued for cascade (`g_atoms`) are replayed at every cursor on the
@@ -628,6 +665,51 @@ replayed) is documented at `mc_ins_span`.  Sessions that cannot insert-cascade
 (count `3iZ`, Replace mode, blockwise `CTRL-V c`) are captured at <Esc>.
 - See `CmdAtomType` and `atom_key_class()` to understand how input is
   classified to decide whether and how it can be replayed.
+
+RHS VS LHS
+
+Multicursor "cascade" is meaningful only for edits and motions. Example: while
+you have multicursors placed, you may want to scroll or switch to a window
+temporarily; it would be a chore if you had to exit multicursor before doing
+those actions.
+
+Thus, cascade prefers to replay, skip, or partially-apply RHS (the resolved
+`keys`) instead of naively replaying LHS (the unresolved, remap-enabled, user
+input). In general, RHS "degrades gracefully" by doing LESS (and a single "u"
+reverts it), whereas LHS worst-case is unbounded (it fails by doing MORE; "u"
+cannot revert its side-effects).
+
+LHS may resolve to arbitrary Excmds/Lua that make sense at the primary, but
+not at cascade. Whereas RHS classification allows multicursor to skip (or
+partially apply) a user action that involves unreplayable subatoms. Similar to
+how insert-completion does not show a menu at every cursor, but it does
+cascade.
+
+Examples where RHS replay behaves better than LHS:
+
+- Performance:
+  - LHS replays the entire callback per-cursor, which can be very slow if it
+    involves treesitter queries, LSP requests, etc.
+  - RHS replays only the resolved normal commands.
+- Viewport-relative commands (zt/<C-d>/H/L/… in mapping):
+  - LHS cascade is nonsense because cursors may be offscreen.
+- Jumps / global ops (absolute, not cursor-relative):
+  - `nnoremap X Gdd`: RHS replays only dd, per cursor.
+  - `nnoremap <Down> ]C`: LHS (follow-mode) moves each cursor to its neighbor.
+  - `nnoremap u u`: LHS would undo N times.
+  - `nnoremap X <Cmd>lua place_cursors()<CR>`: LHS would replay at the cursors it placed.
+- Editor state outside of current buffer:
+  - `nnoremap ]x <Cmd>cnext<CR>x`:
+    - LHS is nonsense.
+    - RHS: `:cnext` runs once at primary; only `x` cascades.
+  - `nnoremap X <Cmd>set wrap!<CR>x`:
+    - LHS toggles N times, the result depends on N.
+    - RHS does not cascade the `<Cmd>`.
+
+Examples where LHS replay behaves better (and RHS replay is wrong):
+
+- Conditional mappings, e.g. `nnoremap X <Cmd>if getline('.') =~ 'foo' \| normal! dd \| endif<CR>`.
+  - Unblocked by `setrepeat()` API: https://github.com/neovim/neovim/issues/42069
 
 RENDERING
 

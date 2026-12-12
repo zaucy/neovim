@@ -227,6 +227,8 @@ bool buf_ensure_loaded(buf_T *buf)
     return true;
   }
 
+  bufref_T bufref;
+  set_bufref(&bufref, buf);
   CtxSwitch aco = { 0 };
 
   // Make sure the buffer is in a window.
@@ -234,7 +236,8 @@ bool buf_ensure_loaded(buf_T *buf)
   // status can be OK or NOTDONE (which also means ok/done)
   int status = open_buffer(false, NULL, 0);
   ctx_restore(&aco);
-  return (status != FAIL);
+  // Autocommands may have wiped out or unloaded the buffer.
+  return status != FAIL && bufref_valid(&bufref) && buf->b_ml.ml_mfp != NULL;
 }
 
 /// Open current buffer, that is: open the memfile and read the file into
@@ -1040,6 +1043,7 @@ static void free_buffer_stuff(buf_T *buf, int free_flags)
   uc_clear(&buf->b_ucmds);               // clear local user commands
   extmark_free_all(buf);                 // delete any extmarks
   mc_buf_free(buf);                      // Multicursors died with their extmarks.
+  buf->b_conceal_providers = 0;
   map_clear_mode(buf, MAP_ALL_MODES, true, false);  // clear local mappings
   map_clear_mode(buf, MAP_ALL_MODES, true, true);   // clear local abbrevs
   XFREE_CLEAR(buf->b_start_fenc);
@@ -1767,7 +1771,7 @@ void set_curbuf(buf_T *buf, int action, bool update_jumplist)
       // another window, might be a timer doing something in another
       // window.
       if (prevbuf == curbuf && ((State & MODE_INSERT) == 0 || curbuf->b_nwindows <= 1)) {
-        u_sync(false);
+        u_sync(curbuf, false);
       }
       close_buffer(curwin,
                    prevbuf,
@@ -1915,16 +1919,43 @@ static void enter_buffer(buf_T *buf)
 
 /// Change to the directory of the current buffer.
 /// Don't do this while still starting up.
-void do_autochdir(void)
+///
+/// @return  True if 'autochdir' applies: CWD is now the directory of the current buffer.
+bool do_autochdir(void)
 {
-  if (p_acd) {
-    if (starting == 0
-        && curbuf->b_ffname != NULL
-        && vim_chdirfile(curbuf->b_ffname, kCdCauseAuto) == OK) {
-      last_chdir_reason = "autochdir";
-      shorten_fnames(true);
+  if (!is_autochdir()) {
+    return false;
+  }
+  char dir[MAXPATHL];
+  xstrlcpy(dir, curbuf->b_ffname, MAXPATHL);
+  *path_tail_with_sep(dir) = NUL;
+  char cwd[MAXPATHL];
+  bool changed = os_dirname(cwd, MAXPATHL) != OK || !path_equal(dir, cwd, kPathCmpLiteral);
+  if (changed) {
+    do_autocmd_dirchanged(dir, kCdScopeWindow, kCdCauseAuto, true);
+    if (os_chdir(dir) != 0) {
+      return false;
     }
   }
+  last_chdir_reason = "autochdir";
+  bool known = os_dirname(cwd, MAXPATHL) == OK;
+  if (known && !curbuf->b_localdir && !curwin->w_localdir && !curtab->tp_localdir) {
+    xfree(globaldir);  // No scope-local dir (e.g. unnamed buffer).
+    globaldir = xstrdup(cwd);
+  }
+  if (!known || !fnames_relative_to(cwd)) {
+    shorten_fnames(true);  // Buffer names are relative to CWD, must reformat.
+  }
+  if (changed) {  // After the above, else handlers mistake this for a raw chdir (see refresh_cwd()).
+    do_autocmd_dirchanged(dir, kCdScopeWindow, kCdCauseAuto, false);
+  }
+  return true;
+}
+
+/// true if 'autochdir' decides CWD.
+bool is_autochdir(void)
+{
+  return p_acd && starting == 0 && curbuf->b_ffname != NULL;
 }
 
 void no_write_message_buf(buf_T *buf)
@@ -3003,7 +3034,7 @@ void buflist_list(exarg_T *eap)
        buf != NULL && !got_int;
        buf = buflist_data != NULL
              ? (++p < buflist_data + buflist.ga_len ? *p : NULL) : buf->b_next) {
-    const bool is_terminal = buf->terminal;
+    const bool is_terminal = buf->terminal != NULL;
     const bool job_running = buf->terminal && terminal_running(buf->terminal);
 
     // skip unspecified buffers
@@ -3063,7 +3094,7 @@ void buflist_list(exarg_T *eap)
     len = MIN(len, IOSIZE - 20);
 
     // put "line 999" in column 40 or after the file name
-    int i = 40 - vim_strsize(IObuff);
+    int i = 40 - mb_string2cells(IObuff);
     do {
       IObuff[len++] = ' ';
     } while (--i > 0 && len < IOSIZE - 18);
@@ -3156,7 +3187,9 @@ int setfname(buf_T *buf, char *ffname_arg, char *sfname_arg, bool message)
         return FAIL;
       }
       // delete from the list
+      buf->b_locked++;
       close_buffer(NULL, obuf, DOBUF_WIPE, false, false, false);
+      buf->b_locked--;
     }
     sfname = xstrdup(sfname);
 #ifdef CASE_INSENSITIVE_FILENAME
@@ -3856,7 +3889,6 @@ void ex_buffer_all(exarg_T *eap)
 
     os_breakcheck();
     if (got_int) {
-      vgetc();            // only break the file loading, not the rest
       break;
     }
     // Autocommands deleted the buffer or aborted script processing!!!

@@ -1,5 +1,6 @@
 local api = vim.api
 local fn = vim.fn
+local is_url = vim._core.path_is_url
 
 local M = {}
 
@@ -259,6 +260,7 @@ local extension = {
   ino = 'arduino',
   pde = 'arduino',
   art = 'art',
+  asc = 'ascendc',
   asciidoc = 'asciidoc',
   adoc = 'asciidoc',
   asa = function(_path, _bufnr)
@@ -293,6 +295,7 @@ local extension = {
   bass = 'bass',
   bi = detect.bas,
   bm = detect.bas,
+  bats = 'bats',
   bazelrc = 'bazelrc',
   bc = 'bc',
   bdf = 'bdf',
@@ -683,6 +686,8 @@ local extension = {
   int = detect.int,
   ms = detect_seq(detect.nroff, 'xmath'),
   ipkg = 'ipkg',
+  ispc = 'ispc',
+  isph = 'ispc',
   iss = 'iss',
   mst = 'ist',
   ist = 'ist',
@@ -731,6 +736,7 @@ local extension = {
   cps = 'json',
   json5 = 'json5',
   jsonc = 'jsonc',
+  hujson = 'jsonc',
   jsonl = 'jsonl',
   jsonld = 'jsonld',
   jsonnet = 'jsonnet',
@@ -871,7 +877,6 @@ local extension = {
   ig = 'modula3',
   lm3 = 'modula3',
   mojo = 'mojo',
-  ['🔥'] = 'mojo', -- 🙄
   ssc = 'monk',
   monk = 'monk',
   tsc = 'monk',
@@ -914,6 +919,7 @@ local extension = {
   nimble = 'nim',
   ninja = 'ninja',
   nix = 'nix',
+  nlp = 'nlp',
   norg = 'norg',
   nq = 'nq',
   nqc = 'nqc',
@@ -1215,7 +1221,6 @@ local extension = {
   sexp = 'sexplib',
   sgf = 'sgf',
   bash = detect.bash,
-  bats = detect.bash,
   cygport = detect.bash,
   ebuild = detect.bash,
   eclass = detect.bash,
@@ -2888,7 +2893,7 @@ local pattern = {
     ['/app%-defaults/'] = starsetf('xdefaults'),
     ['^Xresources'] = starsetf('xdefaults'),
     -- Increase priority to run before the pattern below
-    ['^XF86Config%-4'] = starsetf(detect.xfree86_v4, -math.huge + 1),
+    ['^XF86Config%-4'] = starsetf(detect.xfree86_v4, (-math.huge + 1) --[[@as integer]]),
     ['^XF86Config'] = starsetf(detect.xfree86_v3),
     ['Xmodmap$'] = 'xmodmap',
     ['xmodmap'] = starsetf('xmodmap'),
@@ -2970,7 +2975,7 @@ local function normalize_path(path, as_pattern)
     if as_pattern then
       -- Escape Lua's metacharacters when $HOME is used in a pattern.
       -- The rest of path should already be properly escaped.
-      normal = vim.pesc(vim.env.HOME) .. normal:sub(2)
+      normal = vim.pesc(assert(vim.env.HOME)) .. normal:sub(2)
     else
       normal = vim.env.HOME .. normal:sub(2) --- @type string
     end
@@ -3283,7 +3288,7 @@ function M.match(args)
   end
 
   if name then
-    if name:sub(-1) == '/' and not name:find('^%a[%w+.-]*://') then
+    if name:sub(-1) == '/' and not is_url(name) then
       return 'directory'
     end
     name = normalize_path(name)
@@ -3358,6 +3363,7 @@ function M.match(args)
       local ok, ft, on_detect = pcall(
         require('vim.filetype.detect').match_contents,
         contents,
+        --- @diagnostic disable-next-line: param-type-mismatch
         name,
         function(ext)
           return dispatch(extension[ext], name, bufnr)

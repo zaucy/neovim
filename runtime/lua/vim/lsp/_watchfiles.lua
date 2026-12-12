@@ -57,7 +57,9 @@ local function watcher_rules(watchers, workspace_folders)
       events = {}
       for change_type, lsp_change_type in pairs(to_lsp_change_type) do
         -- WatchKind is a bitmask, whereas FileChangeType is an enum.
-        if bit.band(w.kind, bit.lshift(1, lsp_change_type - 1)) ~= 0 then
+        if
+          bit.band(w.kind, bit.lshift(1, (lsp_change_type - 1) --[[@as integer]])) ~= 0
+        then
           table.insert(events, change_type)
         end
       end
@@ -67,11 +69,11 @@ local function watcher_rules(watchers, workspace_folders)
     if type(pattern) == 'string' then
       for _, folder in ipairs(workspace_folders) do
         rules[#rules + 1] =
-          { path = vim.uri_to_fname(folder.uri), pattern = pattern, events = events }
+          { path = vim.uri.to_fname(folder.uri), pattern = pattern, events = events }
       end
     else
       local uri = type(pattern.baseUri) == 'string' and pattern.baseUri or pattern.baseUri.uri
-      local base = vim.uri_to_fname(uri)
+      local base = vim.uri.to_fname(uri)
       local prefix = vim.fs.normalize(base):gsub('/$', '')
 
       rules[#rules + 1] = {
@@ -115,11 +117,8 @@ local function queue_change(client, fullpath, change_type)
   local client_id = client.id
   --- @type lsp.FileEvent
   local change = {
-    uri = vim.uri_from_fname(fullpath),
-    type = assert(
-      to_lsp_change_type[change_type],
-      'Must receive change type Created, Changed or Deleted'
-    ),
+    uri = vim.uri.from_fname(fullpath),
+    type = to_lsp_change_type[change_type],
   }
 
   local last_type = change_cache[client_id][change.uri]

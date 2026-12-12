@@ -209,6 +209,23 @@ func Test_special_char()
   call CheckLegacyAndVim9Failure(['echo "\<C-">'], ['E15:', 'E1004:', 'E1004:'])
 endfunc
 
+" When something else than ")" follows a nested expression, E110 shows where
+" the expression ended; when nothing follows, the ")" is really missing.
+func Test_missing_closing_paren()
+  call CheckLegacyAndVim9Failure(['echo (0!)'], "E110: Missing ')': !)")
+  call CheckLegacyAndVim9Failure(['echo (1 2)'], "E110: Missing ')': 2)")
+  call CheckLegacyAndVim9Failure(['echo (1 + 2 ]'], "E110: Missing ')': ]")
+  call CheckLegacyAndVim9Failure(['echo ("a" "b")'], "E110: Missing ')': \"b\")")
+  " in a :def function the expression may continue on the next line
+  call CheckLegacyAndVim9Failure(['VAR x = ((1)'], ["E110: Missing ')'", 'E1097:', "E110: Missing ')'"])
+  try
+    echo ((1)
+    call assert_report('should not get here')
+  catch
+    call assert_equal("Vim(echo):E110: Missing ')'", v:exception)
+  endtry
+endfunc
+
 func Test_method_with_prefix()
   let lines =<< trim END
       call assert_equal(TRUE, !range(5)->empty())
@@ -635,11 +652,10 @@ func Test_function_with_funcref()
       let s:F = function('type')
       let s:Fref = function(s:F)
       call assert_equal(v:t_string, s:Fref('x'))
-      call assert_fails("call function('s:F')", 'E700:')
+      call assert_fails("call function('s:F')", 'E700: Unknown function: s:F')
 
-      call assert_fails("call function('foo()')", 'E475:')
-      call assert_fails("call function('foo()')", 'foo()')
-      call assert_fails("function('')", 'E129:')
+      call assert_fails("call function('foo()')", 'E475: Invalid argument: foo()')
+      call assert_fails("call function('')", 'E129: Function name required')
 
       let s:Len = {s -> strlen(s)}
       call assert_equal(6, s:Len('foobar'))
@@ -655,11 +671,10 @@ func Test_function_with_funcref()
       var F = function('type')
       var Fref = function(F)
       call assert_equal(v:t_string, Fref('x'))
-      call assert_fails("call function('F')", 'E700:')
+      call assert_fails("call function('F')", 'E700: Unknown function: F')
 
-      call assert_fails("call function('foo()')", 'E475:')
-      call assert_fails("call function('foo()')", 'foo()')
-      call assert_fails("function('')", 'E129:')
+      call assert_fails("call function('foo()')", 'E475: Invalid argument: foo()')
+      call assert_fails("call function('')", 'E129: Function name required')
 
       var Len = (s) => strlen(s)
       call assert_equal(6, Len('foobar'))
@@ -684,10 +699,13 @@ func Test_funcref()
   call assert_equal(1, OneByRef())
   let OneByRef = 'One'->funcref()
   call assert_equal(2, OneByRef())
-  call assert_fails('echo funcref("{")', 'E475:')
+  call assert_fails('echo funcref("{")', 'E475: Invalid argument: {')
   let OneByRef = funcref("One", repeat(["foo"], 20))
-  call assert_fails('let OneByRef = funcref("One", repeat(["foo"], 21))', 'E118:')
-  call assert_fails('echo function("min") =~ function("min")', 'E694:')
+  call assert_fails('let OneByRef = funcref("One", repeat(["foo"], 21))',
+        \ 'E118: Too many arguments for function: One')
+  call assert_fails('echo function("min") =~ function("min")',
+        \ 'E694: Invalid operation for Funcrefs')
+  "call assert_fails('echo test_null_function()->funcref()', 'E475: Invalid argument: NULL')
 endfunc
 
 " Test for calling function() and funcref() outside of a Vim script context.

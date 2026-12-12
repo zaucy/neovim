@@ -128,12 +128,11 @@ describe('lua stdlib', function()
       eq(NIL, exec_lua([[return vim.g.Unknown_script_func]]))
 
       -- Check if autoload works properly
-      local pathsep = n.get_pathsep()
       local xhome = 'Xhome_lua'
-      local xconfig = xhome .. pathsep .. 'Xconfig'
-      local xdata = xhome .. pathsep .. 'Xdata'
-      local autoload_folder = table.concat({ xconfig, 'nvim', 'autoload' }, pathsep)
-      local autoload_file = table.concat({ autoload_folder, 'testload.vim' }, pathsep)
+      local xconfig = vim.fs.joinpath(xhome, 'Xconfig')
+      local xdata = vim.fs.joinpath(xhome, 'Xdata')
+      local autoload_folder = vim.fs.joinpath(xconfig, 'nvim', 'autoload')
+      local autoload_file = vim.fs.joinpath(autoload_folder, 'testload.vim')
       mkdir_p(autoload_folder)
       write_file(autoload_file, [[let testload#value = 2]])
 
@@ -848,6 +847,42 @@ describe('lua stdlib', function()
           end)
         end)
 
+        it('reads options in a non-modifiable buffer #42393', function()
+          command('setglobal fileencoding=utf-8 fileformat=unix')
+          command('setlocal fileencoding=latin1 fileformat=dos nomodifiable')
+          eq_exec_lua({ { 'latin1', 'dos' }, { 'latin1', 'dos' }, { 'utf-8', 'unix' } }, function()
+            local values = {}
+            for _, opts in ipairs({ vim.opt, vim.opt_local, vim.opt_global }) do
+              values[#values + 1] = { opts.fileencoding:get(), opts.fileformat:get() }
+            end
+            return values
+          end)
+          eq(false, api.nvim_get_option_value('modifiable', {}))
+        end)
+
+        it('reads saved listchars after character widths change', function()
+          eq_exec_lua({ eol = '·' }, function()
+            vim.o.ambiwidth = 'single'
+            vim.opt.listchars = { eol = '·' }
+            local saved = vim.opt.listchars
+            vim.opt.listchars = { eol = '$' }
+            vim.o.ambiwidth = 'double'
+            return saved:get()
+          end)
+          eq('eol:$', api.nvim_get_option_value('listchars', {}))
+        end)
+
+        it('returns independent tables for computed option values', function()
+          eq_exec_lua({ { eol = '~', space = '.' }, { eol = '!' } }, function()
+            vim.opt.listchars = { eol = '~' }
+            local saved = vim.opt.listchars + { space = '.' }
+            local value = saved:get()
+            value.eol = '$'
+            vim.opt.listchars = { eol = '!' }
+            return { saved:get(), vim.opt.listchars:get() }
+          end)
+        end)
+
         it('works for set type flaglists', function()
           local formatoptions = exec_lua(function()
             vim.opt.formatoptions = 'tcro'
@@ -995,6 +1030,12 @@ describe('lua stdlib', function()
             vim.opt.listchars = vim.opt.listchars - 'space'
             return vim.o.listchars
           end)
+
+          eq_exec_lua('tab:>-', function()
+            vim.opt.listchars = { tab = '>-', eol = '~', space = '.' }
+            vim.opt.listchars:remove { 'eol', 'space' } -- Removes by key.
+            return vim.o.listchars
+          end)
         end)
 
         it('does not allow subtracting dict style multiple times', function()
@@ -1050,18 +1091,24 @@ describe('lua stdlib', function()
       end)
 
       it('automatically sets when calling remove with a table', function()
-        eq_exec_lua('foo', function()
+        eq_exec_lua('bar', function()
           vim.opt.wildignore = 'foo,bar,baz'
-          vim.opt.wildignore:remove { 'bar', 'baz' }
+          vim.opt.wildignore:remove { 'foo', 'baz' } -- *Non-adjacent* items too.
           return vim.o.wildignore
         end)
       end)
 
       it('removes flags from a set when calling remove with a table: #41953', function()
         eq_exec_lua({ j = true, q = true, l = true }, function()
-          vim.opt.formatoptions = 'jcroql'
-          vim.opt.formatoptions:remove { 'c', 'r', 'o' }
+          vim.opt.formatoptions = 'jcqrol'
+          vim.opt.formatoptions:remove { 'c', 'r', 'o' } -- *Non-adjacent* flags too.
           return vim.opt.formatoptions:get()
+        end)
+
+        eq_exec_lua('jql', function()
+          vim.opt.formatoptions = 'jcqrol'
+          vim.opt.formatoptions:remove { c = true, r = true, o = true } -- Set style.
+          return vim.o.formatoptions
         end)
       end)
 
@@ -1391,8 +1438,8 @@ describe('lua stdlib', function()
 
       it('removes a table of flags from a flag-list option: #41953', function()
         eq_exec_lua('jql', function()
-          vim.opt_local.formatoptions = 'jcroql'
-          vim.opt_local.formatoptions:remove { 'c', 'r', 'o' }
+          vim.opt_local.formatoptions = 'jcqrol'
+          vim.opt_local.formatoptions:remove { 'c', 'r', 'o' } -- *Non-adjacent* flags too.
           return vim.bo.formatoptions
         end)
       end)

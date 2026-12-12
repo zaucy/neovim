@@ -18,6 +18,7 @@
 #include "nvim/ascii_defs.h"
 #include "nvim/autocmd.h"
 #include "nvim/buffer.h"
+#include "nvim/context.h"
 #include "nvim/eval/typval_defs.h"
 #include "nvim/eval/vars.h"
 #include "nvim/ex_docmd.h"
@@ -207,22 +208,22 @@ CmdSpec atom_cmd_spec(const cmdarg_T *cap)
     .count = cap->count0,
     .cmd = cap->cmdchar,
     .cmd2 = operand ? NUL : cap->nchar,
-    .cmdarg = operand ? cap->nchar : NUL,
+    .cmdarg = operand ? cap->nchar : cap->extra_char,  // "g`a" => 'a'.
   };
 }
 
 /// Gets the current buffer/window/cursor state.
-static CmdOrigin atom_origin(void)
+CmdOrigin atom_origin(void)
 {
   CmdOrigin origin = { .win = curwin, .pos = curwin->w_cursor,
                        .tick = buf_get_changedtick(curbuf), .maptick = maptick,
-                       .mcursor = mc_mark_at(curbuf, curwin->w_cursor) };
+                       .mcursor = mc_mark_at(curbuf, curwin->w_cursor, 0) };
   set_bufref(&origin.buf, curbuf);
   return origin;
 }
 
 /// True if the buffer was edited. False if the buf disappeared.
-static bool atom_origin_changed(CmdOrigin origin)
+bool atom_origin_changed(CmdOrigin origin)
 {
   return bufref_valid(&origin.buf) && buf_get_changedtick(origin.buf.br_buf) != origin.tick;
 }
@@ -241,13 +242,17 @@ static int atom_origin_undoseq(CmdOrigin origin)
   return bufref_valid(&origin.buf) ? origin.buf.br_buf->b_u_seq_cur : 0;
 }
 
-/// Cursor position from the pending atom's start, or else `w_cursor`.
+/// Cursor position from the pending atom's start, or else `w_cursor` (if `buf` is the current
+/// buffer), or else an empty position.
 pos_T atom_origin_pos(buf_T *buf)
 {
   CmdOrigin o = composite.origin;
   if (composite.open && o.buf.br_buf == buf && bufref_valid(&o.buf)
       && buf_get_changedtick(buf) == o.tick) {
     return o.pos;
+  }
+  if (buf != curwin->w_buffer || is_ctx_win(curwin)) {
+    return (pos_T){ 0 };  // No meaningful cursor.
   }
   return curwin->w_cursor;
 }
@@ -305,19 +310,22 @@ static CmdAtom atom_from_cmdline(CmdAtomType type, cmdarg_T *ca, const char *cmd
   };
 }
 
-/// Gets an Ex/Lua frame as a CmdAtom: "<Cmd>…", ":…", or Lua mapping-id (K_LUA + id).
-static CmdAtom atom_from_frame(cmdarg_T *ca, const CmdFrame *root, bool vis)
+/// Gets an Ex/Lua frame as a CmdAtom: "<Cmd>…", ":…", or Lua mapping-id (K_LUA + id), plus the
+/// payload it read ("ds]" getchar() => "]").
+static CmdAtom atom_from_frame(cmdarg_T *ca, CmdFrame *frame)
 {
+  const CmdFrame *root = root_frame();
+  CmdAtom atom = { 0 };  // Not a Ex/Lua cmd => keys=NULL.
   if (root->cmdline != NULL && (ca->cmdchar == ':' || ca->cmdchar == K_COMMAND)) {
-    return atom_from_cmdline(kAExcmd, ca, root->cmdline, vis);
-  }
-  if (ca->cmdchar == K_LUA) {
+    atom = atom_from_cmdline(kAExcmd, ca, root->cmdline, frame->visual.active);
+  } else if (ca->cmdchar == K_LUA) {
     char lua_id[NUMBUFLEN];
     // XXX: grabs LAST luamap; latent bug if "nested" (Lua mapping calls another via ":norm")...
     snprintf(lua_id, sizeof(lua_id), "%d", repeat_luamap);
-    return atom_from_cmdline(kANormal, ca, lua_id, vis);
+    atom = atom_from_cmdline(kANormal, ca, lua_id, frame->visual.active);
   }
-  return (CmdAtom){ 0 };  // Frame is not a Ex/Lua cmd: keys=NULL.
+  atom_payload_append(&atom, frame);
+  return atom;
 }
 
 /// Joins the `keys` of a list of (composite) subatoms, starting at index `from`. Plain concat
@@ -546,8 +554,10 @@ static void atom_stage_flush(CmdFrame *frame)
   if (frame->staged.keys == NULL) {
     return;
   }
-  // Staged cmds are edits: cascade. Except if no keys (void Visual), or already-cascaded as spans.
-  bool cascade = *frame->staged.keys != NUL && !frame->staged.cascaded;
+  // Staged cmds are edits: cascade. Except if no keys (void Visual), already-cascaded as spans, or
+  // a global op ("zq").
+  bool cascade = *frame->staged.keys != NUL && !frame->staged.cascaded
+                 && global_ops == frame->global_ops;
   atom_push(cascade, &frame->staged);
   frame->staged = (CmdAtom){ 0 };
 }
@@ -706,10 +716,10 @@ static bool atom_buf_has_consumers(void)
   return mc_buf_has_cursors(curbuf) || has_event(EVENT_CMDATOM);
 }
 
-/// Classifies key/command `cmd` (`arg` is its argument char, for two-char commands like "g;").
+/// Classifies key/command `cmd`. arg/arg2 are its argument chars, for commands like g; or g`a.
 ///
 /// @return  kKeyXx flags, or 0 for an ordinary key.
-unsigned atom_key_class(int cmd, int arg)
+unsigned atom_key_class(int cmd, int arg, int arg2)
 {
   switch (cmd) {
   case K_EVENT:
@@ -736,6 +746,9 @@ unsigned atom_key_class(int cmd, int arg)
     return kKeyInsFlush;
   // Multiplexed: one nv_cmds entry => many commands. Classified by char 2, not NV_MOTION/….
   case 'g':
+    if (arg == '\'' || arg == '`') {
+      return atom_key_class(arg, arg2, NUL);  // "g'x", "g`x": like "'x", "`x".
+    }
     if (strchr(";,go", arg) != NULL) {
       return kKeyJump;
     }
@@ -748,6 +761,10 @@ unsigned atom_key_class(int cmd, int arg)
     return strchr("[](){}mMcsz#*/", arg) != NULL ? kKeyMotion : 0;
   case 'z':
     return (arg == 'j' || arg == 'k') ? kKeyMotion : 0;
+  case '\'':
+  case '`':
+    // kCtxVisual|kCtxMarks and '( '{ etc. are cursor-relative; others are absolute.
+    return arg != NUL && strchr("<>[].^(){}", arg) != NULL ? kKeyMotion : kKeyJump;
   case K_DOWN:
   case K_END:
   case K_HOME:
@@ -844,7 +861,7 @@ void atom_typed_add(const uint8_t *chars, size_t len)
     return;
   }
   if (len == 3 && chars[0] == K_SPECIAL
-      && (atom_key_class(TERMCAP2KEY(chars[1], chars[2]), NUL) & kKeySynthetic)) {
+      && (atom_key_class(TERMCAP2KEY(chars[1], chars[2]), NUL, NUL) & kKeySynthetic)) {
     return;  // Not user input: K_IGNORE from a mapping resolved during peek/K_EVENT/…
   }
   for (size_t i = 0; i < len; i++) {
@@ -862,7 +879,7 @@ void atom_typed_del(size_t len)
   kv_size(typed.keys) -= MIN(len, kv_size(typed.keys));
 }
 
-/// Flags the running command as already applying to every cursor. E.g.: undo, "g CTRL-A"
+/// Indicates the running cmd already "applied" to all cursors. E.g.: undo, "g CTRL-A", "Q" itself.
 void atom_did_global_op(void)
 {
   if (!mc_replaying()) {
@@ -1011,26 +1028,28 @@ bool atom_visual_redoable(void)
   return true;
 }
 
-/// The pending visual atom's uncascaded "tail" keys (allocated; NULL data if inactive/void).
+/// The pending visual atom's uncascaded "tail" (allocates `keys`, NULL if inactive/void).
 /// Replaying produces the per-cursor selection. Prefixed with "gv" if a span cascaded.
-String atom_visual_span(void)
+CmdAtom atom_visual_span(void)
 {
+  CmdAtom span = { .type = kAVisualSpan, .origin = vatom.origin };
   if (!atom_visual_replayable()) {
-    return (String)STRING_INIT;
+    return span;
   }
   String tail = atoms_concat_keys(vatom.atoms, vatom.done);
   if (vatom.done == 0) {
-    return tail;
+    span.keys = tail.data;
+    return span;
   }
 
   // Prefix with "gv".
   StringBuilder keys = KV_INITIAL_VALUE;
   kv_concat(keys, "gv");
   kv_concat_len(keys, tail.data, tail.size);
-  size_t len = kv_size(keys);
   kv_push(keys, NUL);
   api_free_string(tail);
-  return (String){ .data = keys.items, .size = len };
+  span.keys = keys.items;
+  return span;
 }
 
 /// Cascades the Visual session's uncascaded subatoms as a span, if one of them edited the buffer.
@@ -1051,9 +1070,9 @@ static void atom_visual_span_flush(void)
   if (!edited) {
     return;
   }
-  String span = atom_visual_span();
+  CmdAtom span = atom_visual_span();
   vatom.done = kv_size(vatom.atoms);
-  kv_push(g_atoms, ((CmdAtom){ .type = kAVisualSpan, .keys = span.data, .origin = vatom.origin }));
+  kv_push(g_atoms, span);
 }
 
 /// Ends the pending visual atom, appends `suffix`, and stages it. Or discards if unreplayable.
@@ -1140,8 +1159,7 @@ static bool atom_visual_end_suffix(char *suffix, const CmdSpec *spec, bool redoa
   atom.cascaded = vatom.done > 0;
   if (atom.cascaded && vatom.done < kv_size(vatom.atoms)) {
     // Spans cascaded the selection's edits. This last one completes it (the operator).
-    String span = atom_visual_span();
-    kv_push(g_atoms, ((CmdAtom){ .type = kAVisualSpan, .keys = span.data, .origin = origin }));
+    kv_push(g_atoms, atom_visual_span());
   }
   atom.atoms = vatom.atoms;
   vatom.atoms = (CmdAtomVec)KV_INITIAL_VALUE;
@@ -1264,12 +1282,12 @@ void atom_capture_op(oparg_T *oap, cmdarg_T *cap, bool redo_yank)
       // Visual-entered Insert: redo body opens with the selection's captured keys; appends the
       // op+text+<Esc>. Unreplayable (void, "gv") selection falls back to "1v" (fixed-size reselect).
       // (Ex/Lua-motion selections were already prepped above, as the motion's keys.)
-      String v = atom_visual_redoable() ? atom_visual_span() : (String)STRING_INIT;
-      prep_redo_visual(v.data != NULL ? v.data : "1v", v.data != NULL ? v.size : 2, (CmdSpec){
+      char *v = atom_visual_redoable() ? atom_visual_span().keys : NULL;
+      prep_redo_visual(v != NULL ? v : "1v", v != NULL ? strlen(v) : 2, (CmdSpec){
         .regname = oap->regname,
         .op = get_op_char(oap->op_type), .op_extra = get_extra_op_char(oap->op_type),
       });
-      xfree(v.data);
+      xfree(v);
     }
   }
 }
@@ -1296,54 +1314,73 @@ InsSession atom_ins_start(int cmd, long count, VisualIns vis, bool vblock)
     // Else the CmdFrame origin, from before the entry moved the cursor (a/A/…).
     .origin = vis == kVInsKeys ? vatom.origin : cur_frame->origin,
   };
+
   if (vis != kVInsNone && !mc_replaying() && !is_child_frame()) {
-    if (vis == kVInsKeys) {
-      // Internal (non-user) keys (":norm", scheduled feedkeys) are not user-input.
+    if (vis == kVInsOther && atom_visual_replayable() && !atom_visual_redoable()) {
+      session.vsel = atom_visual_span().keys;
+      session.origin = vatom.origin;
+    }
+    if (vis == kVInsKeys || session.vsel != NULL) {
+      // Internal keys (":norm", scheduled feedkeys) are not user-input.
       // But a Visual-mode operator mapping ("xnoremap c c") is user-input. #41605
       session.typed = atom_visual_replayable() && atom_visual_typed();
     }
     // The selection is consumed: already in the redo body. Also clears selection display.
     atom_visual_reset();
   }
+
   bool repl = cmd == 'R' || cmd == 'V' || cmd == 'r' || cmd == 'v';
-  bool reexec = vis == kVInsNone || vis == kVInsKeys
+  bool reexec = vis == kVInsNone || vis == kVInsKeys || session.vsel != NULL
                 || (vis == kVInsMotion && cur_frame->payload_start == SIZE_MAX);
   mc_ins_cascade_start(session.typed && count <= 1 && !repl && !vblock && reexec,
-                       session.origin, root_frame()->id);
+                       session.origin, root_frame()->id, session.vsel);
+
   return session;
+}
+
+/// Detects an opaque change, i.e. an edit/cursor-move since `before` by an opaque action
+/// (kKeyOpaque: <Cmd>/Lua/RPC, or autocmd) during an insert-session, which capture (redo) misses.
+/// Multicursor copies it to its previews, as residual text (not replayed).
+void atom_ins_opaque_end(CmdOrigin before)
+{
+  if (curbuf == before.buf.br_buf && (atom_origin_changed(before) || atom_origin_moved(before))) {
+    mc_ins_opaque_change();
+  }
 }
 
 /// Ends the insert-session delimited by atom_ins_start(), capturing it as one atom. Replaying the
 /// whole session (not spans), applies the entry cursor placement ("A", "o", "cw") and autocommands.
 ///
 /// @param busy  True when edit() returned early (i_CTRL-O): session incomplete.
-void atom_ins_end(const InsSession *session, bool busy)
+void atom_ins_end(InsSession *session, bool busy)
 {
-  if (mc_replaying()) {
-    return;
-  }
-
   bool visual = session->vis != kVInsNone;
   bool user_input = session->typed
                     // A session is user input, if user input occurred during it. #41516
                     || maptick != session->origin.maptick;
 
+  if (mc_replaying()) {
+    goto theend;
+  }
   if (mc_ins_commit()) {
     // Not during a mapping: there the spans are subatoms of its composite.
     if (has_event(EVENT_CMDATOM) && !atom_composite_active()) {
       atom_ins_push(session, false);
     }
-    return;
+    goto theend;
   }
   if (!user_input || busy || restart_edit != 0 || !atom_buf_has_consumers()
-      || (visual && session->vis != kVInsKeys)) {
+      || (visual && session->vis != kVInsKeys && session->vsel == NULL)) {
     if (user_input && (busy || restart_edit != 0) && atom_composite_active()) {
       // Incomplete session (i_CTRL-O): its resolution is never captured.
       composite.lossy = true;
     }
-    return;
+    goto theend;
   }
   atom_ins_push(session, mc_buf_has_cursors(curbuf));
+
+theend:
+  XFREE_CLEAR(session->vsel);
 }
 
 /// Pushes the ended insert-session as one atom. Skips a session not ending in <Esc>, except
@@ -1351,6 +1388,12 @@ void atom_ins_end(const InsSession *session, bool busy)
 static void atom_ins_push(const InsSession *session, bool cascade)
 {
   CmdAtom atom = atom_from_redo(session->vis != kVInsNone ? kAVisual : kAInsert);
+  if (session->vsel != NULL && atom.keys != NULL) {
+    assert(strncmp(atom.keys, "1v", 2) == 0);  // Supplant redo's "1v" fallback.
+    char *keys = concat_str(session->vsel, atom.keys + 2);
+    xfree(atom.keys);
+    atom.keys = keys;
+  }
   size_t size = atom.keys != NULL ? strlen(atom.keys) : 0;
   bool replace = atom.spec.cmd == 'r' || (atom.spec.cmd == 'g' && atom.spec.cmd2 == 'r');
   if (size == 0 || (!replace && (uint8_t)atom.keys[size - 1] != ESC)) {
@@ -1370,7 +1413,7 @@ void atom_cmd_start(CmdFrame *old, int cmdchar)
     .origin = atom_origin(),
     .visual = Visual,
     .keytyped = KeyTyped,
-    .keyclass = atom_key_class(cmdchar, NUL),
+    .keyclass = atom_key_class(cmdchar, NUL, NUL),
     .ex_normal = ex_normal_busy,
     .captures = atom_captures,
     .global_ops = global_ops,
@@ -1426,7 +1469,7 @@ static bool atom_capture_cmd(cmdarg_T *ca, CmdFrame *old)
   //
   const bool user = atom_is_user_cmd();
   const CmdFrame *root = root_frame();
-  const unsigned keycls = atom_key_class(ca->cmdchar, ca->nchar);
+  const unsigned keycls = atom_key_class(ca->cmdchar, ca->nchar, ca->extra_char);
   // Opaque cmd that changed nothing is invisible; one that changed the buffer/selection voids the
   // pending visual atom (see `kKeyOpaque`).
   //
@@ -1485,8 +1528,7 @@ static bool atom_capture_cmd(cmdarg_T *ca, CmdFrame *old)
       vatom.state |= kVatomVoid;
     }
   } else if (old->visual.active && !child) {
-    CmdAtom own
-      = atom_visual_pending() ? atom_from_frame(ca, root, old->visual.active) : (CmdAtom){ 0 };
+    CmdAtom own = atom_visual_pending() ? atom_from_frame(ca, old) : (CmdAtom){ 0 };
     if (own.keys != NULL) {
       // This frame's children ended the session (":norm!" op in Lua mapping). #41956
       char *suffix = own.keys;
@@ -1548,10 +1590,11 @@ static bool atom_capture_cmd(cmdarg_T *ca, CmdFrame *old)
       // The payload ('operatorfunc' getchar()) is not in the captured redo, append it.
       atom_payload_append(&atom, old);
 
-      // Cascade only an observable "effect": edit, register-write, or cursor-move (only during
-      // follow-mode).
-      bool effect = changed || reg_max_ts(true) > old->reg_ts
-                    || (mc_following() && atom_origin_moved(old->origin));
+      // Cascade only an observable, non-global-op "effect": edit, register-write, or cursor-move
+      // (only during follow-mode).
+      bool effect = (changed || reg_max_ts(true) > old->reg_ts
+                     || (mc_following() && atom_origin_moved(old->origin)))
+                    && global_ops == old->global_ops;
       if (atom.keys != NULL && *atom.keys != NUL) {
         atom.origin = old->origin;
         atom_push(effect, &atom);
@@ -1566,14 +1609,12 @@ static bool atom_capture_cmd(cmdarg_T *ca, CmdFrame *old)
       atom_push(false, &atom);
     } else if (root->cmdline != NULL && (ca->cmdchar == ':' || ca->cmdchar == K_COMMAND)) {
       // Same for ":cnext<CR>" or "<Cmd>cnext<CR>".
-      CmdAtom atom = atom_from_cmdline(kAExcmd, ca, root->cmdline, old->visual.active);
-      // Payload read during the cmdline execution (`ds)` getchar() => ")").
-      atom_payload_append(&atom, old);
+      CmdAtom atom = atom_from_frame(ca, old);
       atom.origin = old->origin;
       atom_push(false, &atom);
     } else if (vis && ca->cmdchar == K_LUA) {
-      // Lua mapping moved the selection. Ignore subatoms, use use atom_from_frame() instead. #41956
-      CmdAtom atom = atom_from_frame(ca, root, old->visual.active);
+      // Lua mapping moved the selection. Ignore subatoms, use atom_from_frame() instead. #41956
+      CmdAtom atom = atom_from_frame(ca, old);
       atom.origin = old->origin;
       atom_push(false, &atom);
     } else if (replayable && (!vis || ((keycls & kKeyPayload) == 0 && !failed))) {
@@ -1650,7 +1691,9 @@ void atom_cmd_end(cmdarg_T *ca, CmdFrame *old)
     }
   }
   if (refresh_visual) {
-    mc_vsel_refresh();
+    CmdAtom span = atom_visual_span();
+    mc_vsel_refresh(&span);
+    xfree(span.keys);
   }
   XFREE_CLEAR(old->cmdline);
   cur_frame = old->parent;

@@ -243,6 +243,14 @@ describe('incremental synchronization', function()
       }
       test_edit({ 'hello', 'world' }, { 'ggdG' }, expected_text_changes, 'utf-16', '\n')
     end)
+    it('deleting the last line when the first line is empty #36653', function()
+      local range = { start = { line = 1, character = 0 }, ['end'] = { line = 2, character = 0 } }
+      test_edit({ '', 'foo' }, { 'Gdd' }, { { range = range, rangeLength = 4, text = '' } })
+    end)
+    it('deleting the first line when the last line is empty #36653', function()
+      local range = { start = { line = 0, character = 0 }, ['end'] = { line = 1, character = 0 } }
+      test_edit({ 'foo', '' }, { 'ggdd' }, { { range = range, rangeLength = 4, text = '' } })
+    end)
     it('deleting an empty line', function()
       local expected_text_changes = {
         {
@@ -318,6 +326,23 @@ describe('incremental synchronization', function()
         },
       }
       test_edit({ '' }, { 'o' }, expected_text_changes, 'utf-16', '\n')
+    end)
+    it('no-op edit in an empty buffer', function()
+      api.nvim_buf_set_lines(0, 0, -1, true, { '' })
+      exec_lua(function()
+        _G.test_register(0, 'test1', 'utf-16', '\n')
+        vim.api.nvim_buf_set_lines(0, 0, 0, false, {})
+      end)
+      eq({
+        {
+          range = {
+            ['start'] = { character = 0, line = 0 },
+            ['end'] = { character = 0, line = 0 },
+          },
+          rangeLength = 0,
+          text = '',
+        },
+      }, exec_lua('return _G.get_events()'))
     end)
     it('insert a line above the current line', function()
       local expected_text_changes = {
@@ -737,14 +762,3 @@ describe('incremental synchronization', function()
     end)
   end)
 end)
-
--- TODO(mjlbach): Add additional tests
--- deleting single lone line
--- 2 lines -> 2 line delete -> undo -> redo
--- describe('future tests', function()
---   -- This test is currently wrong, ask bjorn why dd on an empty line triggers on_lines
---   it('deleting an empty line', function()
---     local expected_text_changes = {{ }}
---     test_edit({""}, {"ggdd"}, expected_text_changes, 'utf-16', '\n')
---   end)
--- end)

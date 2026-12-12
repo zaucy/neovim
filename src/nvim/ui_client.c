@@ -1,8 +1,11 @@
 /// Nvim's own UI client, which attaches to a child or remote Nvim server.
 
 #include <assert.h>
+#include <limits.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #include "nvim/api/keysets_defs.h"
@@ -24,6 +27,7 @@
 #include "nvim/msgpack_rpc/channel_defs.h"
 #include "nvim/os/os.h"
 #include "nvim/profile.h"
+#include "nvim/strings.h"
 #include "nvim/tui/tui.h"
 #include "nvim/tui/tui_defs.h"
 #include "nvim/ui.h"
@@ -39,6 +43,7 @@ static int tui_width = 0;
 static int tui_height = 0;
 static char *tui_term = "";
 static bool tui_rgb = false;
+static char exit_msg[IOSIZE];  /// Message printed after TUI stops (e.g. detach or fatal error).
 
 // uncrustify:off
 #include "ui_client.c.generated.h"
@@ -68,6 +73,7 @@ uint64_t ui_client_start_server(const char *exepath, size_t argc, char **argv)
   if (!channel) {
     return 0;
   }
+  channel->trust = false;  // Security.
 
   // If stdin is not a pty, it is forwarded to the client.
   // Replace stdin in the TUI process with the tty fd.
@@ -152,9 +158,25 @@ void ui_client_detach(void)
   ui_client_attached = false;
 }
 
-void ui_client_run(void)
+/// Sets `addr` (nvim_chan_set) on the server: the address this client connected to, e.g. a tunnel
+/// to the server. :restart sends it back, so the UI reconnects through it.
+static void set_chan_addr(const char *addr)
+{
+  MAXSIZE_TEMP_DICT(config, 1);
+  PUT_C(config, "addr", CSTR_AS_OBJ(addr));
+  MAXSIZE_TEMP_ARRAY(args, 2);
+  ADD_C(args, INTEGER_OBJ(0));
+  ADD_C(args, DICT_OBJ(config));
+  rpc_send_event(ui_client_channel_id, "nvim_chan_set", args);
+}
+
+/// @param server_addr Address of the server (`--server`), or NULL if the client started it (stdio).
+void ui_client_run(const char *server_addr)
   FUNC_ATTR_NORETURN
 {
+  if (server_addr) {
+    set_chan_addr(server_addr);
+  }
   tui_start(&tui, &tui_width, &tui_height, &tui_term, &tui_rgb);
   ui_client_attach(tui_width, tui_height, tui_term, tui_rgb);
 
@@ -173,12 +195,23 @@ void ui_client_run(void)
   }
 }
 
-void ui_client_stop(void)
+/// Stops the TUI and prints `exit_msg` (if any).
+///
+/// @param status  Server exit code, or 0.
+/// @return Exit code: `status` if nonzero, else the "error_exit" status.
+int ui_client_stop(int status)
 {
   ui_client_attached = false;
   if (!tui_is_stopped(tui)) {
-    tui_stop(tui);
+    // Nonzero `status` not announced by "error_exit" (`:1cquit`) is likely a server crash.
+    // Stay on the alternate screen, so its stderr remains visible. #21608
+    tui_stop(tui, status != 0 && status != MAX(ui_client_error_exit, 0));
   }
+  if (*exit_msg) {
+    fprintf(stderr, "%s\n", exit_msg);
+    exit_msg[0] = NUL;
+  }
+  return status ? status : MAX(ui_client_error_exit, 0);
 }
 
 void ui_client_set_size(int width, int height)
@@ -238,13 +271,17 @@ void ui_client_event_grid_resize(Array args)
       || args.items[0].type != kObjectTypeInteger
       || args.items[1].type != kObjectTypeInteger
       || args.items[2].type != kObjectTypeInteger) {
-    ELOG("Error handling ui event 'grid_resize'");
+    ELOG("Invalid UI event: 'grid_resize' wrong type");
     return;
   }
 
   Integer grid = args.items[0].data.integer;
   Integer width = args.items[1].data.integer;
   Integer height = args.items[2].data.integer;
+  if (width < 0 || width > INT_MAX || height < 0 || height > INT_MAX) {
+    ELOG("Invalid UI event: 'grid_resize' out of range");
+    return;
+  }
   tui_grid_resize(tui, grid, width, height);
 
   if (grid_line_buf_size < (size_t)width) {
@@ -267,7 +304,7 @@ void ui_client_event_raw_line(GridLineEvent *g)
   int grid = g->args[0];
   int row = g->args[1];
   int startcol = g->args[2];
-  Integer endcol = startcol + g->coloff;
+  Integer endcol = (Integer)startcol + g->coloff;
   Integer clearcol = endcol + g->clear_width;
   LineFlags lineflags = g->wrap ? kLineFlagWrap : 0;
 
@@ -297,16 +334,19 @@ static void channel_connect_event(void **argv)
   const char *err = "";
   bool is_tcp = socket_address_tcp_host_end(server_addr) != NULL;
   CallbackReader on_data = CALLBACK_READER_INIT;
-  uint64_t chan = channel_connect(is_tcp, server_addr, true, on_data, 50, &err);
+  uint64_t chan = channel_connect(is_tcp, server_addr, true, false, on_data, 500, &err);
 
   if (!strequal(err, "")) {
     ELOG("Cannot connect to server %s: %s", server_addr, err);
+    ui_client_stop(0);  // Leave the alternate screen, and print the "Detached from" hint.
+    fprintf(stderr, "Cannot connect to server %s: %s\n", server_addr, err);
     xfree(server_addr);
-    ui_client_exit_status = 1;
     os_exit(1);
   }
 
+  exit_msg[0] = NUL;  // Attached to the new server instead.
   ui_client_channel_id = chan;
+  set_chan_addr(server_addr);
   ui_client_attach(tui_width, tui_height, tui_term, tui_rgb);
 
   ILOG("Connected to server %s on channel %" PRId64, server_addr, chan);
@@ -345,10 +385,10 @@ void ui_client_event__set_restart_on_crash_exit(Array args)
 void ui_client_attach_to_restarted_server(bool error_restart)
 {
   Array args = restart_args;
-  bool restart = false;
+  bool start_server = false;  // Server crashed; start one ourselves (`_set_restart_on_crash_exit`).
   if (!restart_pending) {
     if (error_restart && ui_client_error_exit == -1 && restart_args_after_crash_exit.size > 0) {
-      restart = true;
+      start_server = true;
       args = restart_args_after_crash_exit;
     } else {
       return;
@@ -364,7 +404,7 @@ void ui_client_attach_to_restarted_server(bool error_restart)
 
   uint64_t chan_id;
   const char *first_arg = args.items[0].data.string.data;
-  if (restart) {
+  if (start_server) {  // Restart after server crash.
     if (args.size < 2 || args.items[1].type != kObjectTypeArray) {
       ELOG("Error handling ui event 'restart'");
       goto cleanup;
@@ -381,19 +421,27 @@ void ui_client_attach_to_restarted_server(bool error_restart)
     }
     chan_id = ui_client_start_server(first_arg, cmdargs.size, argv);
     xfree(argv);
-    ui_client_error_exit = -1;
-  } else {
+  } else {  // "restart" UI event: connect to the new server.
     bool is_tcp = socket_address_tcp_host_end(first_arg) != NULL;
     const char *err = NULL;
-    chan_id = channel_connect(is_tcp, first_arg, true, CALLBACK_READER_INIT, 50, &err);
+    chan_id = channel_connect(is_tcp, first_arg, true, false, CALLBACK_READER_INIT, 500, &err);
     if (err != NULL) {
       ELOG("cannot connect to server %s: %s", first_arg, err);
       goto cleanup;
+    }
+    if (args.size > 1 && args.items[1].type == kObjectTypeDict) {
+      // Restore channel properties after restart. Before attach, so `:detach!` in user config wins.
+      MAXSIZE_TEMP_ARRAY(chan_args, 2);
+      ADD_C(chan_args, INTEGER_OBJ(0));
+      ADD_C(chan_args, args.items[1]);
+      rpc_send_event(chan_id, "nvim_chan_set", chan_args);
     }
   }
 
   // Client-side server re-attach.
   ui_client_channel_id = chan_id;
+  ui_client_error_exit = -1;  // Attached to the new server instead.
+  exit_msg[0] = NUL;
   ui_client_attach(tui_width, tui_height, tui_term, tui_rgb);
 
   ILOG("restarted server address=%s id=%" PRId64, first_arg, chan_id);
@@ -402,6 +450,17 @@ cleanup:
   restart_args = (Array)ARRAY_DICT_INIT;
   api_free_array(restart_args_after_crash_exit);
   restart_args_after_crash_exit = (Array)ARRAY_DICT_INIT;
+}
+
+/// The UI client will exit with `status` and print `msg`.
+void ui_client_set_error_exit(int status, const char *msg, ...)
+  FUNC_ATTR_PRINTF(2, 3)
+{
+  ui_client_error_exit = status;
+  va_list ap;
+  va_start(ap, msg);
+  vim_vsnprintf(exit_msg, sizeof(exit_msg), msg, ap);
+  va_end(ap);
 }
 
 /// Handles the "error_exit" ui-event.
@@ -413,6 +472,14 @@ void ui_client_event_error_exit(Array args)
     return;
   }
   ui_client_error_exit = (int)args.items[0].data.integer;
+  exit_msg[0] = NUL;
+  if (args.size > 1 && args.items[1].type == kObjectTypeString
+      && args.items[1].data.string.size > 0) {
+    String addr = args.items[1].data.string;
+    vim_snprintf(exit_msg, sizeof(exit_msg),
+                 "Detached from: %.*s\nTo reattach run :connect or nvim +\"connect <address>\"",
+                 (int)addr.size, addr.data);
+  }
 }
 
 #ifdef EXITFREE

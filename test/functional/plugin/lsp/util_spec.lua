@@ -43,8 +43,6 @@ describe('vim.lsp.util', function()
   end)
 
   describe('lsp.util.rename', function()
-    local pathsep = n.get_pathsep()
-
     it('can rename an existing file', function()
       local old = tmpname()
       write_file(old, 'Test content')
@@ -74,21 +72,21 @@ describe('vim.lsp.util', function()
       n.mkdir_p(old_dir)
 
       local file = 'file.txt'
-      write_file(old_dir .. pathsep .. file, 'Test content')
+      write_file(vim.fs.joinpath(old_dir, file), 'Test content')
 
       local lines = exec_lua(function()
-        local old_bufnr = vim.fn.bufadd(old_dir .. pathsep .. file)
+        local old_bufnr = vim.fn.bufadd(vim.fs.joinpath(old_dir, file))
         vim.fn.bufload(old_bufnr)
         vim.lsp.util.rename(old_dir, new_dir)
         -- the existing buffer is renamed in-place and its contents is kept
-        local new_bufnr = vim.fn.bufadd(new_dir .. pathsep .. file)
+        local new_bufnr = vim.fn.bufadd(vim.fs.joinpath(new_dir, file))
         vim.fn.bufload(new_bufnr)
         return (old_bufnr == new_bufnr) and vim.api.nvim_buf_get_lines(new_bufnr, 0, -1, true)
       end)
       eq({ 'Test content' }, lines)
       eq(false, vim.uv.fs_stat(old_dir) ~= nil)
       eq(true, vim.uv.fs_stat(new_dir) ~= nil)
-      eq(true, vim.uv.fs_stat(new_dir .. pathsep .. file) ~= nil)
+      eq(true, vim.uv.fs_stat(vim.fs.joinpath(new_dir, file)) ~= nil)
 
       os.remove(new_dir)
     end)
@@ -266,7 +264,7 @@ describe('vim.lsp.util', function()
       }
       for _, params in ipairs(test_params) do
         local actual = exec_lua(function(params0)
-          local bufnr = vim.uri_to_bufnr('file:///fake/uri')
+          local bufnr = vim.uri.to_buf('file:///fake/uri')
           local lines = { 'testing', '123' }
           vim.api.nvim_buf_set_lines(bufnr, 0, 1, false, lines)
           return vim.lsp.util.locations_to_items(params0, 'utf-16')
@@ -300,12 +298,12 @@ describe('vim.lsp.util', function()
         },
       }
       local actual = exec_lua(function()
-        local bufnr = vim.uri_to_bufnr('file:///fake/uri')
+        local bufnr = vim.uri.to_buf('file:///fake/uri')
         local lines = { 'testing', '123' }
         vim.api.nvim_buf_set_lines(bufnr, 0, 1, false, lines)
         local locations = {
           {
-            targetUri = vim.uri_from_bufnr(bufnr),
+            targetUri = vim.uri.from_buf(bufnr),
             targetRange = {
               start = { line = 0, character = 2 },
               ['end'] = { line = 0, character = 3 },
@@ -688,14 +686,14 @@ describe('vim.lsp.util', function()
 
     before_each(function()
       target_bufnr = exec_lua(function()
-        local bufnr = vim.uri_to_bufnr('file:///fake/uri')
+        local bufnr = vim.uri.to_buf('file:///fake/uri')
         local lines = { '1st line of text', 'å å ɧ 汉语 ↥ 🤦 🦄' }
         vim.api.nvim_buf_set_lines(bufnr, 0, 1, false, lines)
         return bufnr
       end)
 
       target_bufnr2 = exec_lua(function()
-        local bufnr = vim.uri_to_bufnr('file:///fake/uri2')
+        local bufnr = vim.uri.to_buf('file:///fake/uri2')
         local lines = { '1st line of text', 'å å ɧ 汉语 ↥ 🤦 🦄' }
         vim.api.nvim_buf_set_lines(bufnr, 0, 1, false, lines)
         return bufnr
@@ -872,7 +870,8 @@ describe('vim.lsp.util', function()
       eq({ 1, 9 }, api.nvim_win_get_cursor(wins[2]))
     end)
 
-    it('does not change cursor of the split if not range and not focus', function()
+    it('preserves cursor positions when the handler omits selection', function()
+      exec_lua(create_server_definition)
       api.nvim_win_set_buf(0, target_bufnr)
       api.nvim_win_set_cursor(0, { 2, 3 })
 
@@ -882,7 +881,20 @@ describe('vim.lsp.util', function()
       api.nvim_win_set_buf(0, target_bufnr2)
       api.nvim_win_set_cursor(0, { 2, 3 })
 
-      show_document({ uri = 'file:///fake/uri2' }, false, true)
+      local result = exec_lua(function()
+        local server = _G._create_server()
+        local client_id = assert(vim.lsp.start({ name = 'dummy', cmd = server.cmd }))
+        local result = vim.lsp.handlers['window/showDocument'](nil, {
+          uri = 'file:///fake/uri2',
+          takeFocus = false,
+        }, {
+          client_id = client_id,
+          method = 'window/showDocument',
+        })
+        vim.lsp.get_client_by_id(client_id):stop()
+        return result
+      end)
+      eq({ success = true }, result)
 
       local wins = api.nvim_list_wins()
       eq(2, #wins)
@@ -1085,7 +1097,7 @@ describe('vim.lsp.util', function()
     describe('stylize_markdown', function()
       local stylize_markdown = function(content, opts)
         return exec_lua(function()
-          local bufnr = vim.uri_to_bufnr('file:///fake/uri')
+          local bufnr = vim.uri.to_buf('file:///fake/uri')
           vim.fn.bufload(bufnr)
           return vim.lsp.util.stylize_markdown(bufnr, content, opts)
         end)
@@ -1522,6 +1534,21 @@ describe('vim.lsp.util', function()
       {1:~                                                    }|*8
                                                            |
     ]])
+
+      -- A link counts its concealed width, not its raw width.
+      command('close')
+      feed('<Ignore>')
+      eq(
+        1,
+        exec_lua(function()
+          local _, win = vim.lsp.util.open_floating_preview(
+            { ('[x](https://example.com/%s) tail'):format(('a'):rep(50)) },
+            'markdown',
+            { width = 10, focus = false }
+          )
+          return vim.api.nvim_win_get_height(win)
+        end)
+      )
     end)
 
     it('open_floating_preview height does not exceed max_height', function()

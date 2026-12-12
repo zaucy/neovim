@@ -73,6 +73,7 @@
 #include "nvim/main.h"
 #include "nvim/mapping.h"
 #include "nvim/mark.h"
+#include "nvim/mcursor.h"
 #include "nvim/memline.h"
 #include "nvim/memory.h"
 #include "nvim/message.h"
@@ -200,6 +201,7 @@ static void early_init(mparm_T *paramp)
   init_normal_cmds();   // Init the table of Normal mode commands.
   runtime_init();
   highlight_init();
+  mc_init();
 
 #ifdef MSWIN
   OSVERSIONINFO ovi;
@@ -232,6 +234,12 @@ static void early_init(mparm_T *paramp)
 
   alist_init(&global_alist);    // Init the argument list to empty.
   global_alist.id = 0;
+
+  // Initialize `globaldir` to the startup CWD.
+  if (os_dirname(NameBuff, MAXPATHL) == OK) {
+    globaldir = xstrdup(NameBuff);
+  }
+  shorten_fnames(false);
 
   // Set the default values for the options.
   // First find out the home directory, needed to expand "~" in options.
@@ -307,7 +315,11 @@ int main(int argc, char **argv)
   }
 #endif
 
-  if (embedded_mode) {
+  // "--embed --listen …": use stdio as RPC chan only if stdin is a pipe/socket.
+  // Otherwise (tty, /dev/null, EOF) wait for a UI.
+  uv_handle_type stdin_type = uv_guess_handle(STDIN_FILENO);
+  bool stdio_rpc = !params.listen_addr || stdin_type == UV_NAMED_PIPE || stdin_type == UV_TCP;
+  if (embedded_mode && stdio_rpc) {
     const char *err;
     if (!channel_from_stdio(true, CALLBACK_READER_INIT, &err)) {
       abort();
@@ -352,7 +364,7 @@ int main(int argc, char **argv)
 
   // NORETURN: Start builtin UI client.
   if (ui_client_channel_id) {
-    ui_client_run();  // NORETURN
+    ui_client_run(remote_ui ? params.server_addr : NULL);  // NORETURN
   }
   assert(!ui_client_channel_id && !use_builtin_ui);
   // Nvim server...
@@ -389,8 +401,6 @@ int main(int argc, char **argv)
 
   setbuf(stdout, NULL);  // NOLINT(bugprone-unsafe-functions)
 
-  full_screen = !silent_mode;
-
   // Set the default values for the options that use Rows and Columns.
   win_init_size();
   // Set the 'diff' option now, so that it can be checked for in a vimrc
@@ -416,10 +426,13 @@ int main(int argc, char **argv)
   // Set the break level after the terminal is initialized.
   debug_break_level = params.use_debug_break_level;
 
-  // Wait for UIs to set up Nvim or show early messages
-  // and prompts (--cmd, swapfile dialog, …).
+  // Wait for UIs to set up Nvim or show early messages and prompts (--cmd, swapfile dialog, …).
   bool use_remote_ui = (embedded_mode && !headless_mode);
   if (use_remote_ui) {
+    if (!stdio_rpc) {
+      fprintf(stderr, "Nvim server (pid: %" PRId64 ") waiting for UI, listening on: \"%s\"\n",
+              os_get_pid(), get_vim_var_str(VV_SEND_SERVER));
+    }
     TIME_MSG("waiting for UI");
     remote_ui_wait_for_attach();
     TIME_MSG("done waiting for UI");
@@ -437,7 +450,7 @@ int main(int argc, char **argv)
     params.edit_type = EDIT_STDIN;
   }
 
-  if (params.scriptin) {
+  if (params.scriptin && (has_stdin() || !strequal(params.scriptin, "-"))) {
     if (!open_scriptin(params.scriptin)) {
       os_exit(2);
     }
@@ -459,8 +472,10 @@ int main(int argc, char **argv)
 
   // Reset 'loadplugins' for "-u NONE" before "--cmd" arguments.
   // Allows for setting 'loadplugins' there.
-  // For --clean we still want to load plugins.
-  p_lpl = vimrc_none ? params.clean : p_lpl;
+  // For --clean we still want to load plugins (unless --noplugin was given).
+  if (vimrc_none && !params.clean) {
+    p_lpl = false;
+  }
 
   // Execute --cmd arguments.
   exe_pre_commands(&params);
@@ -542,14 +557,7 @@ int main(int argc, char **argv)
   no_wait_return = false;
   msg_scroll = false;
 
-  // Read file (text, not commands) from stdin if:
-  //    - stdin is not a tty
-  //    - and -e/-es was not given
-  //
-  // Do this before starting Raw mode, because it may change things that the
-  // writing end of the pipe doesn't like, e.g., in case stdin and stderr
-  // are the same terminal: "cat | vim -".
-  // Using autocommands here may cause trouble...
+  // Read stdin as text (not commands).
   if (params.edit_type == EDIT_STDIN && !recoverymode) {
     read_stdin();
   }
@@ -597,6 +605,7 @@ int main(int argc, char **argv)
   }
 
   // Shorten any of the filenames, but only when absolute.
+  refresh_cwd(NameBuff);
   shorten_fnames(false);
 
   // Need to jump to the tag before executing the '-c command'.
@@ -711,13 +720,9 @@ void os_exit(int r)
   signal_reject_deadly();
 
   if (ui_client_channel_id) {
-    ui_client_stop();
-    if (r == 0) {
-      r = ui_client_exit_status;
-    }
+    r = ui_client_stop(r);
   } else {
     ui_flush();
-    ui_call_stop();
   }
 
   if (!event_teardown() && r == 0) {
@@ -746,6 +751,14 @@ void os_exit(int r)
 #endif
 
   exit(r);
+}
+
+/// Prompts/dialogs should not wait for a key (no chance of meaningful input).
+bool input_unanswerable(void)
+{
+  return v_dying  // Got deadly signal.
+         // Exiting without a UI.
+         || (exiting && !ui_active());
 }
 
 /// Exit properly
@@ -858,6 +871,9 @@ void getout(int exitval)
   profile_dump();
 
   if (did_emsg) {
+    if (!headless_mode && input_unanswerable()) {
+      WLOG("Exiting with error: \"%s\"", get_vim_var_str(VV_ERRMSG));
+    }
     // give the user a chance to read the (error) message
     no_wait_return = false;
     // TODO(justinmk): this may call getout(0), clobbering exitval...
@@ -905,7 +921,7 @@ void preserve_exit(const char *errmsg)
 
   if (ui_client_channel_id) {
     // For TUI: exit alternate screen so that the error messages can be seen.
-    ui_client_stop();
+    ui_client_stop(0);
   }
   if (errmsg != NULL && errmsg[0] != NUL) {
     bool has_eol = '\n' == errmsg[strlen(errmsg) - 1];
@@ -969,8 +985,9 @@ static uint64_t server_connect(char *server_addr, const char **errmsg)
   CallbackReader on_data = CALLBACK_READER_INIT;
   const char *error = NULL;
   bool is_tcp = socket_address_tcp_host_end(server_addr) != NULL;
-  // connected to channel
-  uint64_t chan = channel_connect(is_tcp, server_addr, true, on_data, 500, &error);
+  uint64_t chan = channel_connect(is_tcp, server_addr, true,
+                                  false,  // Disallow server-to-client API calls.
+                                  on_data, 500, &error);
   if (error) {
     *errmsg = error;
     return 0;
@@ -1084,12 +1101,18 @@ static void remote_request(mparm_T *params, int remote_args, char *server_addr, 
   }
 }
 
+/// Is stdin readable? Only if stdio is not RPC, or if the UI forwarded stdin. |ui-startup-stdin|
+static bool has_stdin(void)
+{
+  return stdin_fd > 0 || !find_channel(CHAN_STDIO);
+}
+
 /// Decides whether text (as opposed to commands) will be read from stdin.
 /// @see EDIT_STDIN
 static bool edit_stdin(mparm_T *parmp)
 {
   bool implicit = !headless_mode
-                  && !(embedded_mode && stdin_fd <= 0)
+                  && (!embedded_mode || stdin_fd > 0)  // Like --headless, --embed needs "-".
                   && (!parmp->exmode || parmp->input_istext)
                   && !stdin_isatty
                   && parmp->edit_type <= EDIT_STDIN
@@ -1687,7 +1710,7 @@ static void handle_tag(char *tagname)
 
     // If the user doesn't want to edit the file then we quit here.
     if (swap_exists_did_quit) {
-      ui_call_error_exit(1);
+      ui_call_error_exit(1, NULL_STRING);
       getout(1);
     }
   }
@@ -1714,7 +1737,9 @@ static void read_stdin(void)
 
     // set the buffer we just created as curbuf so we can read stdin into it
     set_curbuf(stdin_buf, 0, false);
-    readfile(NULL, NULL, 0, 0, (linenr_T)MAXLNUM, NULL, READ_NEW + READ_STDIN, true);
+    if (has_stdin()) {
+      readfile(NULL, NULL, 0, 0, (linenr_T)MAXLNUM, NULL, READ_NEW + READ_STDIN, true);
+    }
 
     // remember stdin_buf_handle so we can close it if stdin_buf ends up empty
     handle_T stdin_buf_handle = stdin_buf->handle;
@@ -1735,7 +1760,7 @@ static void read_stdin(void)
     // stdin buffer is first so we can just use curbuf
     set_buflisted(true);
     // Create memfile and read from stdin.
-    open_buffer(true, NULL, 0);
+    open_buffer(has_stdin(), NULL, 0);
     // stdin was empty so we should wipe it (e.g. "echo file1 | xargs nvim"). #8561
     if (buf_is_empty(curbuf) && curbuf->b_next != NULL) {
       do_cmdline_cmd("silent! bnext");
@@ -1834,7 +1859,7 @@ static void create_windows(mparm_T *parmp)
           if (got_int || only_one_window()) {
             // abort selected or quit and only one window
             did_emsg = false;               // avoid hit-enter prompt
-            ui_call_error_exit(1);
+            ui_call_error_exit(1, NULL_STRING);
             getout(1);
           }
           // We can't close the window, it would disturb what
@@ -1850,7 +1875,6 @@ static void create_windows(mparm_T *parmp)
       }
       os_breakcheck();
       if (got_int) {
-        vgetc();          // only break the file loading, not the rest
         break;
       }
     }
@@ -1937,7 +1961,7 @@ static void edit_buffers(mparm_T *parmp)
         if (got_int || only_one_window()) {
           // abort selected and only one window
           did_emsg = false;             // avoid hit-enter prompt
-          ui_call_error_exit(1);
+          ui_call_error_exit(1, NULL_STRING);
           getout(1);
         }
         win_close(curwin, true, false);
@@ -1950,7 +1974,6 @@ static void edit_buffers(mparm_T *parmp)
     }
     os_breakcheck();
     if (got_int) {
-      vgetc();            // only break the file loading, not the rest
       break;
     }
   }
@@ -2365,7 +2388,7 @@ static void usage(void)
 static void check_swap_exists_action(void)
 {
   if (swap_exists_action == SEA_QUIT) {
-    ui_call_error_exit(1);
+    ui_call_error_exit(1, NULL_STRING);
     getout(1);
   }
   handle_swap_exists(NULL);

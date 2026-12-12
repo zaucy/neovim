@@ -9,9 +9,6 @@ local M = {}
 ---This provides a functional API for displaying images in Nvim.
 ---Currently supports PNG images via the Kitty graphics protocol.
 ---
----To override the image backend, replace `vim.ui.img` with your own
----implementation providing set/get/del.
----
 ---Examples:
 ---
 ---```lua
@@ -43,7 +40,7 @@ local M = {}
 ---@field zindex? integer stacking order (higher = on top)
 
 --- Maps user-facing ID to internal tracking info.
----@type table<integer, { img_id: integer, opts: vim.ui.img.Opts }>
+---@type table<integer, { img_id: integer, opts: vim.ui.img.Opts }?>
 local state = {}
 
 ---Display an image or update an existing one.
@@ -115,7 +112,7 @@ function M.del(id)
 
     if has_ids then
       local kitty = require('vim.ui.img._kitty')
-      kitty.delete(math.huge)
+      kitty.delete(math.huge --[[@as integer]])
     end
 
     return has_ids
@@ -145,7 +142,7 @@ function M._supported(opts)
 end
 
 nvim_on('VimLeavePre', nil, function()
-  M.del(math.huge)
+  M.del(math.huge --[[@as integer]])
 end)
 
 return M

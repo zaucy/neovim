@@ -52,6 +52,7 @@
 #include "nvim/mark_defs.h"
 #include "nvim/mbyte.h"
 #include "nvim/mbyte_defs.h"
+#include "nvim/mcursor.h"
 #include "nvim/memline.h"
 #include "nvim/memory.h"
 #include "nvim/message.h"
@@ -174,6 +175,7 @@ struct compl_S {
   char *cp_commit_chars;         ///< commit characters, allocated. May be NULL.
   int cp_flags;                  ///< CP_ values
   int cp_number;                 ///< sequence number
+  int cp_order;                  ///< list position when first scored
   bool cp_preselect;             ///< preselect item
   int cp_score;                  ///< fuzzy match score or proximity score
   bool cp_in_match_array;        ///< collected by compl_match_array
@@ -1069,6 +1071,7 @@ static int ins_compl_add(char *const str, int len, char *const fname, char *cons
   // Copy the values to the new match structure.
   match = xcalloc(1, sizeof(compl_T));
   match->cp_number = flags & CP_ORIGINAL_TEXT ? 0 : -1;
+  match->cp_order = -1;
   new_str = new_str == NULL ? xstrnsave(str, (size_t)len) : new_str;
   match->cp_str = cbuf_as_string(new_str, (size_t)len);
   match->cp_commit_chars = commit_chars;
@@ -1174,6 +1177,21 @@ static int ins_compl_add(char *const str, int len, char *const fname, char *cons
   }
 
   return OK;
+}
+
+/// Returns how many bytes of "match" are already in front of compl_col.
+static size_t ins_compl_skip(compl_T *match)
+  FUNC_ATTR_PURE FUNC_ATTR_NONNULL_ALL
+{
+  if (cpt_sources_array == NULL || match->cp_cpt_source_idx < 0) {
+    return 0;
+  }
+  int startcol = cpt_sources_array[match->cp_cpt_source_idx].cs_startcol;
+  if (startcol < 0 || startcol >= compl_col) {
+    return 0;
+  }
+  size_t skip = (size_t)(compl_col - startcol);
+  return skip <= match->cp_str.size ? skip : 0;
 }
 
 /// Check that "str[len]" matches with "match->cp_str", considering
@@ -1508,7 +1526,12 @@ static int cp_compare_fuzzy(const void *a, const void *b)
 {
   int score_a = ((compl_T *)a)->cp_score;
   int score_b = ((compl_T *)b)->cp_score;
-  return (score_b > score_a) ? 1 : (score_b < score_a) ? -1 : 0;
+
+  if (score_a != score_b) {
+    return (score_b > score_a) ? 1 : -1;
+  }
+
+  return ((compl_T *)a)->cp_order - ((compl_T *)b)->cp_order;
 }
 
 static int cp_compare_nearest(const void *a, const void *b)
@@ -1616,8 +1639,14 @@ static void set_fuzzy_score(void)
   }
 
   // Score all completion matches
+  int next = 0;
   compl_T *comp = compl_first_match;
   do {
+    if (comp->cp_order < 0) {
+      comp->cp_order = next;
+    }
+    next = MAX(next, comp->cp_order + 1);
+
     if (use_leader) {
       pattern = get_leader_for_startcol(comp, true)->data;
     }
@@ -2097,7 +2126,7 @@ static void ins_compl_files(int count, char **files, bool thesaurus, int flags,
     FILE *fp = os_fopen(files[i], "r");  // open dictionary file
     if (flags != DICT_EXACT && !shortmess(kShmCompletionscan) && !compl_autocomplete) {
       vim_snprintf(IObuff, IOSIZE, _("Scanning dictionary: %s"), files[i]);
-      msg_progress(IObuff, "nvim.completion", "running", HLF_R, false, true, false);
+      msg_progress(IObuff, "nvim.completion", "running", -1, HLF_R, false, true, false);
     }
 
     if (fp == NULL) {
@@ -2155,7 +2184,7 @@ static void ins_compl_files(int count, char **files, bool thesaurus, int flags,
           }
         }
       }
-      line_breakcheck();
+      fast_breakcheck();
       ins_compl_check_keys(50, false);
     }
     fclose(fp);
@@ -2781,7 +2810,7 @@ static bool ins_compl_stop(const int c, const int prev_mode, bool retval)
     // CTRL-E then don't use the current match.
     char *ptr = NULL;
     if (compl_curr_match != NULL && compl_used_match && c != Ctrl_E) {
-      ptr = compl_curr_match->cp_str.data;
+      ptr = compl_curr_match->cp_str.data + ins_compl_skip(compl_curr_match);
     }
     ins_compl_fixRedoBufForLeader(ptr);
   }
@@ -2906,13 +2935,14 @@ static bool ins_compl_stop(const int c, const int prev_mode, bool retval)
   do_autocmd_completedone(c, prev_mode, &word);
   xfree(word.data);
 
+  mc_ins_compl_done();
   return retval;
 }
 
 /// Cancel completion.
 bool ins_compl_cancel(void)
 {
-  return ins_compl_stop(' ', ctrl_x_mode, true);
+  return ins_compl_stop(NUL, ctrl_x_mode, true);
 }
 
 /// Prepare for Insert mode completion, or stop it.
@@ -2954,7 +2984,7 @@ bool ins_compl_prep(int c)
 
       // Other CTRL-X keys first stop completion, then start another
       // completion mode.
-      ins_compl_prep(' ');
+      ins_compl_prep(NUL);
       ctrl_x_mode = CTRL_X_NOT_DEFINED_YET;
     }
   }
@@ -3239,7 +3269,7 @@ int set_cpt_callbacks(optset_T *args)
 
 /// Mark "copyID" references in an array of F{func} callbacks so that they are
 /// not garbage collected.
-bool set_ref_in_cpt_callbacks(Callback *callbacks, int count, int copyID)
+bool set_ref_in_cpt_callbacks(Callback *callbacks, int count, int64_t copyID)
 {
   bool abort = false;
 
@@ -3255,7 +3285,7 @@ bool set_ref_in_cpt_callbacks(Callback *callbacks, int count, int copyID)
 
 /// Mark the global 'completefunc' 'omnifunc' and 'thesaurusfunc' callbacks with
 /// "copyID" so that they are not garbage collected.
-bool set_ref_in_insexpand_funcs(int copyID)
+bool set_ref_in_insexpand_funcs(int64_t copyID)
 {
   bool abort = set_ref_in_callback(&p_cfu, copyID, NULL, NULL);
   abort = abort || set_ref_in_callback(&p_ofu, copyID, NULL, NULL);
@@ -3513,7 +3543,7 @@ static void set_completion(colnr_T startcol, list_T *list)
 
   // If already doing completions stop it.
   if (compl_started || ctrl_x_mode_not_default()) {
-    ins_compl_prep(' ');
+    ins_compl_prep(NUL);
   }
   ins_compl_clear();
   ins_compl_free();
@@ -3678,7 +3708,9 @@ static void fill_complete_info_dict(dict_T *di, compl_T *match, bool add_match)
 {
   tv_dict_add_str_len(di, S_LEN("word"), match->cp_str.data, (int)match->cp_str.size);
   tv_dict_add_str(di, S_LEN("abbr"), match->cp_text[CPT_ABBR]);
-  tv_dict_add_str(di, S_LEN("menu"), match->cp_text[CPT_MENU]);
+  // Preserve the filename fallback displayed in the popup menu when items are reused.
+  tv_dict_add_str(di, S_LEN("menu"), match->cp_text[CPT_MENU] != NULL
+                  ? match->cp_text[CPT_MENU] : match->cp_fname);
   tv_dict_add_str(di, S_LEN("kind"), match->cp_text[CPT_KIND]);
   tv_dict_add_str(di, S_LEN("info"), match->cp_text[CPT_INFO]);
   tv_dict_add_str(di, S_LEN("abbr_hlgroup"), syn_id2name(match->cp_user_abbr_hl_id));
@@ -3946,7 +3978,7 @@ static int process_next_cpt_value(ins_compl_next_state_T *st, int *compl_type_ar
                    : st->ins_buf->b_sfname == NULL
                    ? st->ins_buf->b_fname
                    : st->ins_buf->b_sfname);
-      msg_progress(IObuff, "nvim.completion", "running", HLF_R, false, true, false);
+      msg_progress(IObuff, "nvim.completion", "running", -1, HLF_R, false, true, false);
     }
   } else if (*st->e_cpt == NUL) {
     status = INS_COMPL_CPT_END;
@@ -3980,7 +4012,7 @@ static int process_next_cpt_value(ins_compl_next_state_T *st, int *compl_type_ar
         compl_type = CTRL_X_TAGS;
         if (!shortmess(kShmCompletionscan) && !compl_autocomplete) {
           vim_snprintf(IObuff, IOSIZE, "%s", _("Scanning tags."));
-          msg_progress(IObuff, "nvim.completion", "running", HLF_R, false, true, false);
+          msg_progress(IObuff, "nvim.completion", "running", -1, HLF_R, false, true, false);
         }
       }
     }
@@ -4185,8 +4217,13 @@ static void get_next_filename_completion(void)
     }
   }
 
-  if (expand_wildcards(1, &compl_pattern.data, &num_matches, &matches,
-                       EW_FILE|EW_DIR|EW_ADDSLASH|EW_SILENT) != OK) {
+  int flags = EW_FILE|EW_DIR|EW_ADDSLASH|EW_SILENT;
+
+  if (get_cot_flags() & kOptCotFlagPathopt) {
+    flags |= EW_PATH;
+  }
+
+  if (expand_wildcards(1, &compl_pattern.data, &num_matches, &matches, flags) != OK) {
     return;
   }
 
@@ -5274,21 +5311,13 @@ void ins_compl_insert(bool move_cursor, bool insert_prefix)
         cp_str_len = compl_shown_match->cp_str.size;
       }
     }
-  } else if (cpt_sources_array != NULL) {
+  } else {
     // Since completion sources may provide matches with varying start
     // positions, insert only the portion of the match that corresponds to the
     // intended replacement range.
-    int cpt_idx = compl_shown_match->cp_cpt_source_idx;
-    if (cpt_idx >= 0 && compl_col >= 0) {
-      int startcol = cpt_sources_array[cpt_idx].cs_startcol;
-      if (startcol >= 0 && startcol < (int)compl_col) {
-        int skip = (int)compl_col - startcol;
-        if ((size_t)skip <= cp_str_len) {
-          cp_str_len -= (size_t)skip;
-          cp_str += skip;
-        }
-      }
-    }
+    size_t skip = ins_compl_skip(compl_shown_match);
+    cp_str_len -= skip;
+    cp_str += skip;
   }
 
   // Make sure we don't go over the end of the string, this can happen with
@@ -5323,7 +5352,7 @@ static void ins_compl_show_filename(void)
   // configuration `showmode cmdheight=1`, a multi-line message is shown partially, and a message
   // that fits into one line is not shown at all. It's better to be consistent: it should not depend
   // on the exact length of the message whether it is displayed at all.
-  int space = (ui_has(kUIMessages) ? Columns : sc_col) - vim_strsize(lead) - 2;
+  int space = (ui_has(kUIMessages) ? Columns : sc_col) - mb_string2cells(lead) - 2;
   if (space <= 0) {
     return;
   }
@@ -5553,8 +5582,9 @@ static int ins_compl_next(bool allow_get_expansion, int count, bool insert_match
                                && match_at_original_text(compl_shown_match);  // none selected
       ins_compl_insert(compl_preinsert || preinsert_longest, preinsert_longest);
     } else {
-      assert(compl_leader.data != NULL);
-      ins_compl_insert_bytes(compl_leader.data + get_compl_len(), -1);
+      // ins_compl_build_pum() may have cleared "compl_leader".
+      size_t len = MIN((size_t)get_compl_len(), ins_compl_leader_len());
+      ins_compl_insert_bytes(ins_compl_leader() + len, -1);
     }
     if (strequal(compl_shown_match->cp_str.data, compl_orig_text.data)) {
       restore_orig_extmarks();
@@ -6376,10 +6406,8 @@ int ins_complete(int c, bool enable_pum)
   compl_curr_match = compl_shown_match;
   compl_direction = compl_shows_dir;
 
-  // Eat the ESC that vgetc() returns after a CTRL-C to avoid leaving Insert
-  // mode.
-  if (got_int && !global_busy) {
-    vgetc();
+  // An interrupted completion stays in Insert mode.
+  if (!global_busy) {
     got_int = false;
   }
 
@@ -6411,7 +6439,7 @@ int ins_complete(int c, bool enable_pum)
 
   if (!shortmess(kShmCompletionscan) && !compl_autocomplete) {
     // End the "Scanning..." progress-msg. ins_compl_show_statusmsg() already reported the result.
-    msg_progress(NULL, "nvim.completion", "success", 0, false, false, false);
+    msg_progress(NULL, "nvim.completion", "success", -1, 0, false, false, false);
   }
 
   // Show the popup menu, unless we got interrupted.

@@ -4,7 +4,8 @@
 		     VIM USER MANUAL	by Bram Moolenaar
 
 
-			      Make new commands
+==============================================================================
+Make new commands
 
 
 Vim is an extensible editor.  You can take a sequence of commands you use
@@ -96,14 +97,13 @@ LISTING MAPPINGS
 
 To see the currently defined mappings, use ":map" without arguments.  Or one
 of the variants that include the mode in which they work.  The output could
-look like this:
-
-	   _g		 :call MyGrep(1)<CR> ~
-	v  <F2>		 :s/^/> /<CR>:noh<CR>`` ~
-	n  <F2>		 :.,$s/^/> /<CR>:noh<CR>`` ~
+look like this: >
+	   _g		 :call MyGrep(1)<CR>
+	v  <F2>		 :s/^/> /<CR>:noh<CR>``
+	n  <F2>		 :.,$s/^/> /<CR>:noh<CR>``
 	   <xHome>	 <Home>
 	   <xEnd>	 <End>
-
+<
 
 The first column of the list shows in which mode the mapping is effective.
 This is "n" for Normal mode, "i" for Insert mode, etc.  A blank is used for a
@@ -175,7 +175,7 @@ where the substitute command doesn't find a match for "5.1".  You can then
 make a change to insert "5.1" and continue by typing ",," again.  Or the
 ":wnext" fails, because you are in the last file in the list.
    When a mapping runs into an error halfway, the rest of the mapping is
-discarded.  CTRL-C interrupts the mapping (CTRL-Break on MS-Windows).
+discarded.  CTRL-C interrupts the mapping.
 
 
 DELETE A MAPPING

@@ -4,6 +4,7 @@
                             NVIM REFERENCE MANUAL
 
 
+==============================================================================
 Development of Nvim                                     *development* *dev*
 
 This reference describes design constraints and guidelines, for developing
@@ -248,6 +249,7 @@ Docstring format:
   0), it is marked as "experimental".
   - See scripts/util.lua for the mapping of api-level to Nvim version.
 - Use `@deprecated` to mark deprecated functions.
+- For callable module tables, document `__call` in `setmetatable(M, { ... })`.
 - Use `@nodoc` to prevent documentation generation.
 - Use `@private` for private functions.
   - Naming a function with an underscore prefix ("_foo", not "foo") implies
@@ -418,7 +420,7 @@ API PATTERNS                                                *dev-api-patterns*
     - |OptionSet| event
     - Scopes: global/buf/win/tab (can start as global, then "graduate" later)
     - UI: `:verbose set`, `:options`, etc.
-  - Alternatively if the editor |options| system absolutey doesn't fit: Expose
+  - Alternatively if the editor |options| system absolutely doesn't fit: Expose
     a `config(opts)` interface (example: |vim.diagnostic.config()|). If `opts`
     is omitted (or `nil`) it returns the current configuration.
 - "Enable" ("toggle") interface and behavior:
@@ -447,7 +449,7 @@ API PATTERNS                                                *dev-api-patterns*
 NAMING                                                            *dev-naming*
 
 Naming is exceedingly important: the name of a thing is the primary interface
-for uses it, discusses it, searches for it, shares it... Consistent
+for using it, discussing it, searching for it, sharing it... Consistent
 naming in the stdlib, API, and UI helps both users and developers discover and
 intuitively understand related concepts ("families"), and reduces cognitive
 burden. Discoverability encourages code re-use and likewise avoids redundant,

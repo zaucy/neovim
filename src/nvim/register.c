@@ -316,13 +316,12 @@ bool op_reg_set_previous(const char name)
 void update_yankreg_width(yankreg_T *reg)
 {
   if (reg->y_type == kMTBlockWise) {
-    size_t maxlen = 0;
+    int maxlen = 0;
     for (size_t i = 0; i < reg->y_size; i++) {
-      size_t rowlen = mb_string2cells_len(reg->y_array[i].data, reg->y_array[i].size);
+      int rowlen = mb_string2cells_len(reg->y_array[i].data, reg->y_array[i].size);
       maxlen = MAX(maxlen, rowlen);
     }
-    assert(maxlen <= INT_MAX);
-    reg->y_width = MAX(reg->y_width, (int)maxlen - 1);
+    reg->y_width = MAX(reg->y_width, maxlen - 1);
   }
 }
 
@@ -473,12 +472,12 @@ int do_record(int c)
       retval = FAIL;
     } else {
       reg_recording = c;
-      // TODO(bfredl): showmode based messaging is currently missing with cmdheight=0
-      showmode();
       regname = c;
       retval = OK;
 
       apply_autocmds(EVENT_RECORDINGENTER, NULL, NULL, false, curbuf);
+      // TODO(bfredl): showmode based messaging is currently missing with cmdheight=0
+      showmode();
     }
   } else {  // stop recording
     save_v_event_T save_v_event;
@@ -1190,7 +1189,7 @@ void op_yank_reg(oparg_T *oap, bool message, yankreg_T *reg, bool append)
       curbuf->b_op_start.col = 0;
       curbuf->b_op_end.col = MAXCOL;
     }
-    if (yank_type != kMTLineWise && !oap->inclusive) {
+    if (yank_type == kMTCharWise && !oap->inclusive) {
       // Exclude the end position.
       decl(&curbuf->b_op_end);
     }
@@ -1813,7 +1812,7 @@ void do_put(int regname, yankreg_T *reg, int dir, int count, int flags)
         vcol += incr;
         ci = cli.next;
       }
-      char *ptr = ci.ptr;
+      char *ptr = (char *)ci.ptr;
       bd.textcol = (colnr_T)(ptr - oldp);
 
       shortline = (vcol < col) || (vcol == col && !*ptr);
@@ -2628,14 +2627,14 @@ static void str_to_reg(yankreg_T *y_ptr, MotionType yank_type, const char *str, 
   size_t lnum = y_ptr->y_size;  // The current line number.
 
   // If called with `blocklen < 0`, we have to update the yank reg's width.
-  size_t maxlen = 0;
+  colnr_T maxlen = 0;
 
   // Find the end of each line and save it into the array.
   if (str_list) {
     for (char **ss = (char **)str; *ss != NULL; ss++, lnum++) {
       pp[lnum] = cstr_to_string(*ss);
       if (yank_type == kMTBlockWise) {
-        size_t charlen = mb_string2cells(*ss);
+        int charlen = mb_string2cells(*ss);
         maxlen = MAX(maxlen, charlen);
       }
     }
@@ -2644,26 +2643,13 @@ static void str_to_reg(yankreg_T *y_ptr, MotionType yank_type, const char *str, 
     for (const char *start = str, *end = str + len;
          start < end + extraline;
          start += line_len + 1, lnum++) {
-      int charlen = 0;
-
-      const char *line_end = start;
-      while (line_end < end) {  // find the end of the line
-        if (*line_end == '\n') {
-          break;
-        }
-        if (yank_type == kMTBlockWise) {
-          charlen += utf_ptr2cells_len(line_end, (int)(end - line_end));
-        }
-
-        if (*line_end == NUL) {
-          line_end++;  // registers can have NUL chars
-        } else {
-          line_end += utf_ptr2len_len(line_end, (int)(end - line_end));
-        }
+      // NB: registers can have NUL chars, so look after \n only!
+      const char *line_end = memchr(start, '\n', (size_t)(end - start));
+      line_len = (size_t)((line_end ? line_end : end) - start);
+      if (yank_type == kMTBlockWise) {
+        int charlen = mb_string2cells_len(start, line_len);
+        maxlen = MAX(maxlen, charlen);
       }
-      assert(line_end - start >= 0);
-      line_len = (size_t)(line_end - start);
-      maxlen = MAX(maxlen, (size_t)charlen);
 
       // When appending, copy the previous line and free it after.
       size_t extra = append ? pp[--lnum].size : 0;
@@ -2691,7 +2677,7 @@ static void str_to_reg(yankreg_T *y_ptr, MotionType yank_type, const char *str, 
   XFREE_CLEAR(y_ptr->additional_data);
   y_ptr->timestamp = (Timestamp)os_realtime();
   if (yank_type == kMTBlockWise) {
-    y_ptr->y_width = (blocklen == -1 ? (colnr_T)maxlen - 1 : blocklen);
+    y_ptr->y_width = (blocklen == -1 ? maxlen - 1 : blocklen);
   } else {
     y_ptr->y_width = 0;
   }
@@ -2838,7 +2824,7 @@ void write_reg_contents_ex(int name, const char *str, ssize_t len, bool must_app
 }
 
 /// @param[out] reg Expected to be empty
-bool prepare_yankreg_from_object(yankreg_T *reg, String regtype, size_t lines)
+bool prepare_yankreg_from_object(yankreg_T *reg, String regtype)
 {
   char type = regtype.data ? regtype.data[0] : NUL;
 

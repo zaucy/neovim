@@ -149,12 +149,13 @@ function vim.gsplit(s, sep, opts)
   local empty_start = true -- Only empty segments seen so far.
 
   --- @param i integer?
-  --- @param j integer
+  --- @param j integer?
   --- @param ... unknown
   --- @return string
   --- @return ...
   local function _pass(i, j, ...)
     if i then
+      assert(j)
       assert(j + 1 > start, 'Infinite loop detected')
       local seg = s:sub(start, i - 1)
       start = j + 1
@@ -817,8 +818,8 @@ end
 ---@generic T: table
 ---@param dst T List which will be modified and appended to
 ---@param src table List from which values will be inserted
----@param start integer? Start index on src. Defaults to 1
----@param finish integer? Final index on src. Defaults to `#src`
+---@param start integer? (default: 1) Start index on src.
+---@param finish integer? (default: `#src`) Final index on src.
 ---@return T dst
 function vim.list_extend(dst, src, start, finish)
   vim.validate('dst', dst, 'table')
@@ -893,7 +894,7 @@ end
 --- If the indexes start from 1 and are contiguous then the array is also a list. |vim.islist()|
 ---
 --- Empty table `{}` is an array, unless it was created by |vim.empty_dict()| or returned as
---- a dict-like |API| or Vimscript result, for example from |rpcrequest()| or |vim.fn|.
+--- a dict-like |API| or Vimscript result, for example from |vim.rpcrequest()| or |vim.fn|.
 ---
 ---@see https://github.com/openresty/luajit2#tableisarray
 ---
@@ -933,7 +934,7 @@ end
 --- |lua-length| calls a "regular array").
 ---
 --- Empty table `{}` is a list, unless it was created by |vim.empty_dict()| or returned as
---- a dict-like |API| or Vimscript result, for example from |rpcrequest()| or |vim.fn|.
+--- a dict-like |API| or Vimscript result, for example from |vim.rpcrequest()| or |vim.fn|.
 ---
 ---@see |vim.isarray()|
 ---
@@ -1552,8 +1553,7 @@ end
 --- Notes:
 --- - Context `{ buf = buf }` has no guarantees about current window when
 ---   inside context.
---- - Context `{ buf = buf, win = win }` is yet not allowed, but this seems
----   to be an implementation detail.
+--- - Context `{ buf = buf, win = win }` requires `win` to show `buf`.
 --- - There should be no way to revert currently set `context.sandbox = true`
 ---   (like with nested `vim._with()` calls). Otherwise it kind of breaks the
 ---   whole purpose of sandbox execution.
@@ -1570,6 +1570,7 @@ end
 --- @param context vim.context.mods
 --- @param f fun(): R...
 --- @return R...
+--- @overload fun(context: vim.context.mods, f: fun())
 function vim._with(context, f)
   vim.validate('context', context, 'table')
   vim.validate('f', f, 'function')
@@ -1741,7 +1742,7 @@ vim._maxint = 2 ^ 32 - 1
 ---
 --- @since 15
 --- @generic T
---- @param ... T
+--- @param ... T?
 --- @return T
 function vim.nonnil(...)
   local nargs = select('#', ...)

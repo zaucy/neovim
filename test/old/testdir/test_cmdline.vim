@@ -568,6 +568,13 @@ func Test_getcompletion()
   let l = getcompletion('det', 'filetypecmd')
   call assert_equal(['detect'], l)
 
+  command -nargs=1 -complete=filetypecmd DoFiletype :
+  let l = getcompletion('filetype plugin indent ', 'cmdline')
+  call assert_equal(['off', 'on'], l)
+  let l = getcompletion('DoFiletype ', 'cmdline')
+  call assert_equal(['detect', 'indent', 'off', 'on', 'plugin'], l)
+  delcommand DoFiletype
+
   let l = getcompletion('tag', 'function')
   call assert_true(index(l, 'taglist(') >= 0)
   let l = getcompletion('paint', 'function')
@@ -1260,6 +1267,12 @@ func Test_cmdline_complete_various()
   call feedkeys(":1,2\"\<C-A>\<C-B>\"\<CR>", 'xt')
   call assert_equal("\"1,2\"\<C-A>", @:)
 
+  " completion for command after a pattern address (containing delimiter)
+  call feedkeys(":/foo[/]bar\\/baz/num\<C-A>\<C-B>\"\<CR>", 'xt')
+  call assert_equal("\"/foo[/]bar\\/baz/number", @:)
+  call feedkeys(":?foo[?]bar\\?baz?num\<C-A>\<C-B>\"\<CR>", 'xt')
+  call assert_equal("\"?foo[?]bar\\?baz?number", @:)
+
   " completion for :k command
   call feedkeys(":ka\<C-A>\<C-B>\"\<CR>", 'xt')
   call assert_equal("\"ka\<C-A>", @:)
@@ -1372,6 +1385,14 @@ func Test_cmdline_complete_various()
   call feedkeys(":au X\<C-A>\<C-B>\"\<CR>", 'xt')
   call assert_equal("\"au XTest.test", @:)
   augroup! XTest.test
+
+  " command completion after "++once" and "++nested" in :autocmd
+  call feedkeys(":au BufEnter * ++once setl filety\<Tab>\<C-B>\"\<CR>", 'xt')
+  call assert_equal("\"au BufEnter * ++once setl filetype", @:)
+  call feedkeys(":au BufEnter * ++nested ++once setl filety\<Tab>\<C-B>\"\<CR>", 'xt')
+  call assert_equal("\"au BufEnter * ++nested ++once setl filetype", @:)
+  call feedkeys(":au BufEnter * nested setl filety\<Tab>\<C-B>\"\<CR>", 'xt')
+  call assert_equal("\"au BufEnter * nested setl filetype", @:)
 
   " completion for the :unlet command
   call feedkeys(":unlet one two\<C-A>\<C-B>\"\<CR>", 'xt')
@@ -2346,10 +2367,24 @@ func Wildmode_tests()
   call feedkeys(":MyCmd o\t\t\t\<C-Y>\<C-B>\"\<CR>", 'xt')
   call assert_equal('"MyCmd oneB', @:)
 
-  " 'noselect' has no effect when 'longest' is present.
+  " 'longest:noselect' and 'longest:noinsert' show the menu like 'longest:full'
+  cnoremap <expr> <F2> wildmenumode()
   set wildmode=noselect:longest
-  call feedkeys(":MyCmd o\t\<C-B>\"\<CR>", 'xt')
-  call assert_equal('"MyCmd one', @:)
+  call feedkeys(":MyCmd o\t\<F2>\<C-B>\"\<CR>", 'xt')
+  call assert_equal('"MyCmd one1', @:)
+  set wildmode=longest:noselect
+  call feedkeys(":MyCmd one\t\<F2>\<C-B>\"\<CR>", 'xt')
+  call assert_equal('"MyCmd one1', @:)
+  call feedkeys(":MyCmd o\t\<C-N>\<C-B>\"\<CR>", 'xt')
+  call assert_equal('"MyCmd oneA', @:)
+  call feedkeys(":h 'wil\t\<F2>\<C-B>\"\<CR>", 'xt')
+  call assert_equal("\"h 'wild1", @:)
+  set wildmode=longest:noinsert
+  call feedkeys(":MyCmd o\t\<F2>\<C-B>\"\<CR>", 'xt')
+  call assert_equal('"MyCmd one1', @:)
+  call feedkeys(":MyCmd o\t\<C-N>\<C-B>\"\<CR>", 'xt')
+  call assert_equal('"MyCmd oneA', @:)
+  cunmap <F2>
 
   " Complete 'noselect' value in 'wildmode' option
   set wildmode&
@@ -2651,6 +2686,18 @@ func Test_zero_line_search()
   0;/pattern/d
   call assert_equal(["2, ", "3, pattern"], getline(1,'$'))
   q!
+endfunc
+
+func Test_pattern_address_with_command()
+  new
+  call setline(1, ["one", "two - foo/bar/baz", "three - foo?bar?baz", "four"])
+  call cursor(1, 1)
+  :/foo[/]bar\/baz/print
+  call assert_equal("two - foo/bar/baz", getline('.'))
+  call cursor("$", 1)
+  :?foo[?]bar\?baz?print
+  call assert_equal("three - foo?bar?baz", getline('.'))
+  bwipe!
 endfunc
 
 func Test_read_shellcmd()
@@ -4240,6 +4287,13 @@ func Test_cmdline_complete_breakadd()
   call assert_equal(['expr', 'file', 'func', 'here'], getcompletion('', 'breakpoint'))
   let l = getcompletion('not', 'breakpoint')
   call assert_equal([], l)
+
+  command -nargs=1 -complete=breakpoint DoBreak :
+  call getcompletion('breakdel ', 'cmdline')
+  call assert_equal(['expr', 'file', 'func', 'here'], getcompletion('DoBreak ', 'cmdline'))
+  call getcompletion('breakdel ', 'cmdline')
+  call assert_equal(['expr', 'file', 'func', 'here'], getcompletion('', 'breakpoint'))
+  delcommand DoBreak
 
   " Test for :breakadd file [lnum] <file>
   call writefile([], 'Xscript')

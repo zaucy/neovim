@@ -2,16 +2,16 @@
     .name = .neovim,
     .fingerprint = 0x66eb090879307a38,
     .version = "0.13.0",
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.0",
 
     .dependencies = .{
         .zlua = .{
-            .url = "git+https://github.com/natecraddock/ziglua.git#9ae39fa50b1ab8427d35f963216116d7bff1e584",
-            .hash = "zlua-0.1.0-hGRpC1mUBQCNQf4CnmRTM4I7gxE3YpCvZ-p2EarlcyER",
+            .url = "git+https://github.com/natecraddock/ziglua#89b445c92113170c4ca2ff16b256cd24f300c743",
+            .hash = "zlua-0.1.0-hGRpC1yrBQD9E43yOh9oeuNDrmg2hQwCD_3GmJdI1bCn",
         },
         .luv = .{
-            .url = "git+https://github.com/luvit/luv?ref=1.52.1-0#f65fe9d7616f9fbcd20227fc7a73b38d1c5c180d",
-            .hash = "N-V-__8AANegDwD93oh3SzPCFx_LVS4ash9TDITp7Oq0HlDJ",
+            .url = "git+https://github.com/luvit/luv?ref=1.53.0-1#61e08e7b6911b43e4b8d9d16c0fee35f76729354",
+            .hash = "N-V-__8AADAJEADXgMzg26dqh2khfJZw1mUAwA2KmtTywT4m",
             .lazy = true,
         },
         .lua_compat53 = .{
@@ -20,26 +20,28 @@
             .lazy = true,
         },
         .treesitter = .{
-            .url = "git+https://github.com/tree-sitter/tree-sitter?ref=v0.27.0#6070dbfefd326bd735e5683eb128cc1b57dad0c0",
-            .hash = "tree_sitter-0.27.0-Tw2sRzbJDQAI0igzBO7QpcYZiblLoFMNjSLLHKbx1ck3",
+            .url = "git+https://github.com/tree-sitter/tree-sitter?ref=v0.27.2#3fb7be49145acfb07e33b61ed5689e2b6771b2e9",
+            .hash = "tree_sitter-0.27.2-Tw2sR8H1DQA0X6RmzcaABPYo71PUgl1SnGAn9YOYBYyU",
             .lazy = true,
         },
         .libuv = .{
-            .url = "git+https://github.com/allyourcodebase/libuv.git#c1ccce24e1077ae7780857c89fb4b3aeb9080315",
-            .hash = "libuv-1.52.0-htqqvzNqAAAB6cHIx-wIffe_mqMW5GOKjHeDBJYHGwls",
+            .url = "git+https://github.com/allyourcodebase/libuv#88bb15e5f2a0843f8dbb45b79bcaa76e91d8ee26",
+            .hash = "libuv-1.53.0-htqqv6ltAAB9F26lEJAp4KqL6xAmkUlRxenqnasabf0E",
             .lazy = true,
         },
         .utf8proc = .{
             .url = "git+https://github.com/juliastrings/utf8proc?ref=v2.12.0#79cdd5ab40c79afa559f689ffc13b76812dee1ac",
             .hash = "utf8proc-2.12.0-xFSJu938JQDM47JNh9SNXvUSz3ZN6cErXn_Ji3XU0I1_",
+            .lazy = true,
         },
         .unibilium = .{
             .url = "git+https://github.com/neovim/unibilium?ref=v2.1.4#b0567db6a30898d8b25d206223960a8be2795fa8",
             .hash = "unibilium-2.1.4-INdqiXdRAQAKcGtWWj0Pb85VOTw07W3TDjMv6jrwUXgx",
+            .lazy = true,
         },
         .uncrustify = .{
-            .url = "git+https://codeberg.org/allyourcodebase/uncrustify#2cdf880e4ffbe438a7946368cd45fca2df9f0f7a",
-            .hash = "uncrustify-0.83.0-qkVd7cVCAADAg1kS3ctVBhY2gkxEIs-W8wgurLadbgC-",
+            .url = "git+https://codeberg.org/allyourcodebase/uncrustify#ac65f4ab0786196f89ff03a3fc6328315edae29b",
+            .hash = "uncrustify-0.83.0-qkVd7WhCAACgSQizwSXaihK0_y8RYtX8kgEeKR4-aXNi",
         },
         .libiconv = .{
             .url = "git+https://github.com/allyourcodebase/libiconv#a244cea3e4f7a0962158307b0e09e656306f4936",
@@ -47,12 +49,12 @@
             .lazy = true,
         },
         .treesitter_c = .{
-            .url = "git+https://github.com/tree-sitter/tree-sitter-c?ref=v0.24.2#b780e47fc780ddc8da13afa35a3f4ed5c157823d",
-            .hash = "tree_sitter_c-0.24.2-y5boS-ptQADHoCoVfjGT_nFtFQ5LbomIkW0fxG3_cmdB",
+            .url = "git+https://github.com/tree-sitter-grammars/tree-sitter-c?ref=v0.24.3#f3202ac4f1041e0b0a2b908147d5dd0e951da7b1",
+            .hash = "N-V-__8AAKCLSADrSe-FxKXKw7DrCFBZb78ggafFhppAxuQC",
         },
         .treesitter_markdown = .{
-            .url = "git+https://github.com/tree-sitter-grammars/tree-sitter-markdown?ref=v0.5.3#f969cd3ae3f9fbd4e43205431d0ae286014c05b5",
-            .hash = "N-V-__8AAOphUwCl_jXY5BvJ_I-kB6cZuE48ZpMar9Gq2SiD",
+            .url = "git+https://github.com/tree-sitter-grammars/tree-sitter-markdown?ref=v0.5.4#41ff24a6c775492c543b09228aeb98d1cd2b3a0f",
+            .hash = "N-V-__8AAP9XVABr5KsZTXvcDyJk7qu2PQc0r4e1uFczkpyy",
         },
         .treesitter_lua = .{
             .url = "git+https://github.com/tree-sitter-grammars/tree-sitter-lua?ref=v0.5.0#10fe0054734eec83049514ea2e718b2a56acd0c9",
@@ -69,10 +71,6 @@
         .treesitter_query = .{
             .url = "git+https://github.com/tree-sitter-grammars/tree-sitter-query?ref=v0.8.0#a225e21d81201be77da58de614e2b7851735677a",
             .hash = "N-V-__8AAMR5AwAzZ5_8S2p2COTEf5usBeeT4ORzh-lBGkWy",
-        },
-        .compile_commands = .{
-            .url = "https://github.com/the-argus/zig-compile-commands/archive/9400cd1963ea6bb58fe47ba7d9700075b808cdd2.tar.gz",
-            .hash = "zig_compile_commands-0.0.1-OZg5-e_JAAAGg1WHAePtq4l4Uvjs34BexnFFCZk63EaG",
         },
         .treesitter_diff = .{
             .url = "git+https://github.com/tree-sitter-grammars/tree-sitter-diff?ref=v0.2.0#ada384ac7bfc1307f32de474620120add29998fb",

@@ -108,8 +108,6 @@ static const char e_expression_too_recursive_str[]
   = N_("E1169: Expression too recursive: %s");
 static const char e_dot_can_only_be_used_on_dictionary_str[]
   = N_("E1203: Dot can only be used on a dictionary: %s");
-static const char e_empty_function_name[]
-  = N_("E1192: Empty function name");
 static const char e_cannot_use_partial_here[]
   = N_("E1265: Cannot use a partial here");
 
@@ -143,6 +141,9 @@ typedef enum {
 static uint64_t last_timer_id = 1;
 static PMap(uint64_t) timers = MAP_INIT;
 
+/// v:event items saved by get_v_event(), latest first
+static save_v_event_T *saved_v_events = NULL;
+
 dict_T *get_v_event(save_v_event_T *sve)
 {
   dict_T *v_event = get_vim_var_dict(VV_EVENT);
@@ -151,7 +152,14 @@ dict_T *get_v_event(save_v_event_T *sve)
     // recursive use of v:event, save, make empty and restore later
     sve->sve_did_save = true;
     sve->sve_hashtab = v_event->dv_hashtab;
+    // A small hashtab uses the array inside the struct, use the copy.
+    if (sve->sve_hashtab.ht_array == v_event->dv_hashtab.ht_smallarray) {
+      sve->sve_hashtab.ht_array = sve->sve_hashtab.ht_smallarray;
+    }
     hash_init(&v_event->dv_hashtab);
+    // Remember the saved items for garbage collection.
+    sve->sve_next = saved_v_events;
+    saved_v_events = sve;
   } else {
     sve->sve_did_save = false;
   }
@@ -163,9 +171,27 @@ void restore_v_event(dict_T *v_event, save_v_event_T *sve)
   tv_dict_free_contents(v_event);
   if (sve->sve_did_save) {
     v_event->dv_hashtab = sve->sve_hashtab;
+    if (v_event->dv_hashtab.ht_array == sve->sve_hashtab.ht_smallarray) {
+      v_event->dv_hashtab.ht_array = v_event->dv_hashtab.ht_smallarray;
+    }
+    saved_v_events = sve->sve_next;
   } else {
     hash_init(&v_event->dv_hashtab);
   }
+}
+
+/// Mark the items of v:event that were saved for a nested autocommand.
+/// Returns true if setting references failed somehow.
+bool set_ref_in_saved_v_event(int64_t copyID)
+  FUNC_ATTR_WARN_UNUSED_RESULT
+{
+  save_v_event_T *sve;
+  bool abort = false;
+
+  for (sve = saved_v_events; sve != NULL && !abort; sve = sve->sve_next) {
+    abort = set_ref_in_ht(&sve->sve_hashtab, copyID, NULL);
+  }
+  return abort;
 }
 
 /// @return  "n1" divided by "n2", taking care of dividing by zero.
@@ -2159,34 +2185,10 @@ static int eval3(char **arg, typval_T *rettv, evalarg_T *const evalarg)
   return OK;
 }
 
-/// Handle third level expression:
-///      var1 == var2
-///      var1 =~ var2
-///      var1 != var2
-///      var1 !~ var2
-///      var1 > var2
-///      var1 >= var2
-///      var1 < var2
-///      var1 <= var2
-///      var1 is var2
-///      var1 isnot var2
-///
-/// "arg" must point to the first non-white of the expression.
-/// "arg" is advanced to the next non-white after the recognized expression.
-///
-/// @return  OK or FAIL.
-static int eval4(char **arg, typval_T *rettv, evalarg_T *const evalarg)
+static exprtype_T get_compare_type(const char *p, int *len)
 {
-  typval_T var2;
   exprtype_T type = EXPR_UNKNOWN;
-  int len = 2;
 
-  // Get the first variable.
-  if (eval5(arg, rettv, evalarg) == FAIL) {
-    return FAIL;
-  }
-
-  char *p = *arg;
   switch (p[0]) {
   case '=':
     if (p[1] == '=') {
@@ -2205,7 +2207,7 @@ static int eval4(char **arg, typval_T *rettv, evalarg_T *const evalarg)
   case '>':
     if (p[1] != '=') {
       type = EXPR_GREATER;
-      len = 1;
+      *len = 1;
     } else {
       type = EXPR_GEQUAL;
     }
@@ -2213,7 +2215,7 @@ static int eval4(char **arg, typval_T *rettv, evalarg_T *const evalarg)
   case '<':
     if (p[1] != '=') {
       type = EXPR_SMALLER;
-      len = 1;
+      *len = 1;
     } else {
       type = EXPR_SEQUAL;
     }
@@ -2221,17 +2223,48 @@ static int eval4(char **arg, typval_T *rettv, evalarg_T *const evalarg)
   case 'i':
     if (p[1] == 's') {
       if (p[2] == 'n' && p[3] == 'o' && p[4] == 't') {
-        len = 5;
+        *len = 5;
       }
-      if (!isalnum((uint8_t)p[len]) && p[len] != '_') {
-        type = len == 2 ? EXPR_IS : EXPR_ISNOT;
+      int i = (uint8_t)p[*len];
+      if (!isalnum(i) && i != '_') {
+        type = *len == 2 ? EXPR_IS : EXPR_ISNOT;
       }
     }
     break;
   }
+  return type;
+}
+
+/// Handle third level expression:
+///      var1 == var2
+///      var1 =~ var2
+///      var1 != var2
+///      var1 !~ var2
+///      var1 > var2
+///      var1 >= var2
+///      var1 < var2
+///      var1 <= var2
+///      var1 is var2
+///      var1 isnot var2
+///
+/// "arg" must point to the first non-white of the expression.
+/// "arg" is advanced to the next non-white after the recognized expression.
+///
+/// @return  OK or FAIL.
+static int eval4(char **arg, typval_T *rettv, evalarg_T *const evalarg)
+{
+  // Get the first variable.
+  if (eval5(arg, rettv, evalarg) == FAIL) {
+    return FAIL;
+  }
+
+  char *p = *arg;
+  int len = 2;
+  exprtype_T type = get_compare_type(p, &len);
 
   // If there is a comparative operator, use it.
   if (type != EXPR_UNKNOWN) {
+    typval_T var2;
     bool ic;
     // extra question mark appended: ignore case
     if (p[len] == '?') {
@@ -2755,7 +2788,12 @@ static int eval7(char **arg, typval_T *rettv, evalarg_T *const evalarg, bool wan
     if (**arg == ')') {
       (*arg)++;
     } else if (ret == OK) {
-      emsg(_("E110: Missing ')'"));
+      // Show where the expression stopped, unless at the end.
+      if (**arg == NUL) {
+        emsg(_(e_missing_closing_paren));
+      } else {
+        semsg(_(e_missing_closing_paren_str), *arg);
+      }
       tv_clear(rettv);
       ret = FAIL;
     }
@@ -3993,14 +4031,14 @@ bool func_equal(typval_T *tv1, typval_T *tv2, bool ic)
 ///
 /// Used for traversing nested structures e.g. when serializing them or garbage
 /// collecting.
-int get_copyID(void)
+int64_t get_copyID(void)
   FUNC_ATTR_WARN_UNUSED_RESULT
 {
   // CopyID for recursively traversing lists and dicts
   //
   // This value is needed to avoid endless recursiveness. Last bit is used for
   // previous_funccal and normally ignored when comparing.
-  static int current_copyID = 0;
+  static int64_t current_copyID = 0;
   current_copyID += COPYID_INC;
   return current_copyID;
 }
@@ -4059,7 +4097,7 @@ bool garbage_collect(bool testing)
 
   // We advance by two (COPYID_INC) because we add one for items referenced
   // through previous_funccal.
-  const int copyID = get_copyID();
+  const int64_t copyID = get_copyID();
 
   // 1. Go through all accessible variables and mark all lists and dicts
   // with copyID.
@@ -4171,6 +4209,9 @@ bool garbage_collect(bool testing)
   // v: vars
   ABORTING(garbage_collect_vimvars)(copyID);
 
+  // v:event items saved for a nested autocommand
+  ABORTING(set_ref_in_saved_v_event)(copyID);
+
   ABORTING(set_ref_in_quickfix)(copyID);
 
   bool did_free = false;
@@ -4195,7 +4236,7 @@ bool garbage_collect(bool testing)
 /// @param copyID  Free lists/dictionaries that don't have this ID.
 ///
 /// @return  true, if something was freed.
-static int free_unref_items(int copyID)
+static int free_unref_items(int64_t copyID)
 {
   bool did_free = false;
 
@@ -4264,7 +4305,7 @@ static int free_unref_items(int copyID)
 /// @param list_stack    Used to add lists to be marked. Can be NULL.
 ///
 /// @returns             true if setting references failed somehow.
-bool set_ref_in_ht(hashtab_T *ht, int copyID, list_stack_T **list_stack)
+bool set_ref_in_ht(hashtab_T *ht, int64_t copyID, list_stack_T **list_stack)
   FUNC_ATTR_WARN_UNUSED_RESULT
 {
   bool abort = false;
@@ -4302,7 +4343,7 @@ bool set_ref_in_ht(hashtab_T *ht, int copyID, list_stack_T **list_stack)
 /// @param ht_stack      Used to add hashtabs to be marked. Can be NULL.
 ///
 /// @returns             true if setting references failed somehow.
-bool set_ref_in_list_items(list_T *l, int copyID, ht_stack_T **ht_stack)
+bool set_ref_in_list_items(list_T *l, int64_t copyID, ht_stack_T **ht_stack)
   FUNC_ATTR_WARN_UNUSED_RESULT
 {
   bool abort = false;
@@ -4337,7 +4378,7 @@ bool set_ref_in_list_items(list_T *l, int copyID, ht_stack_T **ht_stack)
 
 /// Mark the dict "dd" with "copyID".
 /// Also see set_ref_in_item().
-static bool set_ref_in_item_dict(dict_T *dd, int copyID, ht_stack_T **ht_stack,
+static bool set_ref_in_item_dict(dict_T *dd, int64_t copyID, ht_stack_T **ht_stack,
                                  list_stack_T **list_stack)
 {
   if (dd == NULL || dd->dv_copyID == copyID) {
@@ -4367,7 +4408,7 @@ static bool set_ref_in_item_dict(dict_T *dd, int copyID, ht_stack_T **ht_stack,
 
 /// Mark the list "ll" with "copyID".
 /// Also see set_ref_in_item().
-static bool set_ref_in_item_list(list_T *ll, int copyID, ht_stack_T **ht_stack,
+static bool set_ref_in_item_list(list_T *ll, int64_t copyID, ht_stack_T **ht_stack,
                                  list_stack_T **list_stack)
 {
   if (ll == NULL || ll->lv_copyID == copyID) {
@@ -4390,7 +4431,7 @@ static bool set_ref_in_item_list(list_T *ll, int copyID, ht_stack_T **ht_stack,
 
 /// Mark the partial "pt" with "copyID".
 /// Also see set_ref_in_item().
-static bool set_ref_in_item_partial(partial_T *pt, int copyID, ht_stack_T **ht_stack,
+static bool set_ref_in_item_partial(partial_T *pt, int64_t copyID, ht_stack_T **ht_stack,
                                     list_stack_T **list_stack)
 {
   if (pt == NULL || pt->pt_copyID == copyID) {
@@ -4425,7 +4466,7 @@ static bool set_ref_in_item_partial(partial_T *pt, int copyID, ht_stack_T **ht_s
 /// @param list_stack    Used to add lists to be marked. Can be NULL.
 ///
 /// @returns             true if setting references failed somehow.
-bool set_ref_in_item(typval_T *tv, int copyID, ht_stack_T **ht_stack, list_stack_T **list_stack)
+bool set_ref_in_item(typval_T *tv, int64_t copyID, ht_stack_T **ht_stack, list_stack_T **list_stack)
   FUNC_ATTR_WARN_UNUSED_RESULT
 {
   bool abort = false;
@@ -4484,18 +4525,28 @@ static int eval_dict(char **arg, typval_T *rettv, evalarg_T *const evalarg, bool
   char *key = NULL;
   char *curly_expr = skipwhite(*arg + 1);
   char buf[NUMBUFLEN];
+  static int curly_expr_check_depth = 0;
+  bool in_curly_expr_check = curly_expr_check_depth > 0;
 
   // First check if it's not a curly-braces expression: {expr}.
   // Must do this without evaluating, otherwise a function may be called
   // twice.  Unfortunately this means we need to call eval1() twice for the
   // first item.
+  // When this is already a recursive check, do not parse a failed check.
+  // The outer check will report the error.
   // "{}" is an empty Dictionary.
   // "#{abc}" is never a curly-braces expression.
-  if (*curly_expr != '}'
-      && !literal
-      && eval1(&curly_expr, &tv, NULL) == OK
-      && *skipwhite(curly_expr) == '}') {
-    return NOTDONE;
+  if (*curly_expr != '}' && !literal) {
+    curly_expr_check_depth++;
+    int curly_result = eval1(&curly_expr, &tv, NULL);
+    curly_expr_check_depth--;
+
+    if (curly_result == FAIL && in_curly_expr_check) {
+      return FAIL;
+    }
+    if (curly_result == OK && *skipwhite(curly_expr) == '}') {
+      return NOTDONE;
+    }
   }
 
   dict_T *d = NULL;
@@ -5002,7 +5053,7 @@ bool callback_call(Callback *const callback, const int argcount_in, typval_T *co
   return ret;
 }
 
-bool set_ref_in_callback(Callback *callback, int copyID, ht_stack_T **ht_stack,
+bool set_ref_in_callback(Callback *callback, int64_t copyID, ht_stack_T **ht_stack,
                          list_stack_T **list_stack)
 {
   typval_T tv;
@@ -5024,8 +5075,8 @@ bool set_ref_in_callback(Callback *callback, int copyID, ht_stack_T **ht_stack,
   return false;
 }
 
-static bool set_ref_in_callback_reader(CallbackReader *reader, int copyID, ht_stack_T **ht_stack,
-                                       list_stack_T **list_stack)
+static bool set_ref_in_callback_reader(CallbackReader *reader, int64_t copyID,
+                                       ht_stack_T **ht_stack, list_stack_T **list_stack)
 {
   if (set_ref_in_callback(&reader->cb, copyID, ht_stack, list_stack)) {
     return true;
@@ -5454,13 +5505,11 @@ pos_T *var2fpos(const typval_T *const tv, const bool dollar_lnum, int *const ret
   pos.coladd = 0;
 
   if (name[0] == 'w' && dollar_lnum) {
-    // the "w_valid" flags are not reset when moving the cursor, but they
-    // do matter for update_topline() and validate_botline_win().
-    check_cursor_moved(wp);
-
+    // The "w_valid" flags are not reset when moving the cursor, so update
+    // the view before reading either endpoint.
+    update_topline(wp);
     pos.col = 0;
     if (name[1] == '0') {               // "w0": first visible line
-      update_topline(wp);
       // In silent Ex mode topline is zero, but that's not a valid line
       // number; use one instead.
       pos.lnum = wp->w_topline > 0 ? wp->w_topline : 1;
@@ -5568,15 +5617,9 @@ int list2fpos(typval_T *arg, pos_T *posp, int *fnump, colnr_T *curswantp, bool c
 /// @return  0 for error.
 int get_env_len(const char **arg)
 {
-  const char *p;
-  for (p = *arg; vim_isIDc((uint8_t)(*p)); p++) {}
-  if (p == *arg) {  // No name found.
-    return 0;
-  }
-
-  int len = (int)(p - *arg);
-  *arg = p;
-  return len;
+  const size_t len = env_name_len(*arg);
+  *arg += len;
+  return (int)len;
 }
 
 /// Get the length of the name of a function or internal variable.
@@ -6076,8 +6119,10 @@ void set_selfdict(typval_T *const rettv, dict_T *const selfdict)
 {
   // Don't do this when "dict.Func" is already a partial that was bound
   // explicitly (pt_auto is false).
-  if (rettv->v_type == VAR_PARTIAL && !rettv->vval.v_partial->pt_auto
-      && rettv->vval.v_partial->pt_dict != NULL) {
+  if (rettv->v_type == VAR_PARTIAL
+      && (rettv->vval.v_partial == NULL
+          || (!rettv->vval.v_partial->pt_auto
+              && rettv->vval.v_partial->pt_dict != NULL))) {
     return;
   }
   make_partial(selfdict, rettv);
@@ -6100,7 +6145,7 @@ void set_selfdict(typval_T *const rettv, dict_T *const selfdict)
 ///                     will emit a copy with (`copy[0] is copy[1]`) like in the
 ///                     original list. Not used when deep is false.
 int var_item_copy(const vimconv_T *const conv, typval_T *const from, typval_T *const to,
-                  const bool deep, const int copyID)
+                  const bool deep, const int64_t copyID)
   FUNC_ATTR_NONNULL_ARG(2, 3)
 {
   static int recurse = 0;

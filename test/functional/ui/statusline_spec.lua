@@ -47,6 +47,8 @@ for _, model in ipairs(mousemodels) do
       api.nvim_set_option_value('statusline', 'Not clicky stuff %0@MyClickFunc@Clicky stuff%T', {})
       api.nvim_input_mouse('left', 'press', '', 0, 6, 16)
       eq('', eval('g:testvar'))
+      api.nvim_input_mouse('left', 'press', '', 0, 7, 17) -- Cmdline.
+      eq('', eval('g:testvar'))
       api.nvim_input_mouse('right', 'press', '', 0, 6, 29)
       eq('', eval('g:testvar'))
       api.nvim_input_mouse('left', 'press', '', 0, 6, 17)
@@ -270,6 +272,19 @@ for _, model in ipairs(mousemodels) do
       eq('0 1 l', eval('g:testvar'))
       api.nvim_input_mouse('right', 'press', '', 0, 6, 5)
       eq('0 1 r', eval('g:testvar'))
+
+      -- Same column on the cmdline, or on a win separator. #42572
+      command('let g:testvar = "" | split')
+      local hsep_row = api.nvim_win_get_height(0)
+      for _, row in ipairs({ 7, hsep_row }) do
+        api.nvim_input_mouse('left', 'press', '', 0, row, 5)
+        eq('', eval('g:testvar'))
+      end
+      -- Dragging the separator resizes the window.
+      api.nvim_input_mouse('left', 'drag', '', 0, hsep_row + 1, 5)
+      n.poke_eventloop()
+      api.nvim_input_mouse('left', 'release', '', 0, hsep_row + 1, 5)
+      eq(hsep_row + 1, api.nvim_win_get_height(0))
     end)
 
     it('no memory leak with zero-width click labels', function()
@@ -764,21 +779,21 @@ describe('statusline', function()
     screen:expect(s2)
     feed('v')
     screen:expect([[
-      ^                                        |
+      {17:^ }                                       |
       {1:~                                       }|*5
       {3:v                                       }|
       {5:-- VISUAL --}                            |
     ]])
     feed('V')
     screen:expect([[
-      ^                                        |
+      {17:^ }                                       |
       {1:~                                       }|*5
       {3:V                                       }|
       {5:-- VISUAL LINE --}                       |
     ]])
     feed('<C-V>')
     screen:expect([[
-      ^                                        |
+      {17:^ }                                       |
       {1:~                                       }|*5
       {3:^V                                      }|
       {5:-- VISUAL BLOCK --}                      |
@@ -795,14 +810,14 @@ describe('statusline', function()
     ]])
     feed('iabc<Esc>v')
     screen:expect([[
-      ab^c                                     |
+      ab{17:^c}                                     |
       {1:~                                       }|*5
       {3:v 3 3                                   }|
       {5:-- VISUAL --}                            |
     ]])
     feed('iw')
     screen:expect([[
-      {17:ab}^c                                     |
+      {17:ab^c}                                     |
       {1:~                                       }|*5
       {3:v 1 3                                   }|
       {5:-- VISUAL --}                            |
@@ -1124,6 +1139,62 @@ describe('statusline', function()
       --No lines in buffer--                  |
     ]])
   end)
+
+  it('works with highlight scopes', function()
+    screen:add_extra_attr_ids({
+      [131] = {
+        bold = true,
+        reverse = true,
+        background = Screen.colors.Green,
+      },
+      [132] = {
+        bold = true,
+        reverse = true,
+        background = Screen.colors.Green,
+        foreground = Screen.colors.Red,
+      },
+      [133] = {
+        bold = true,
+        reverse = true,
+        background = Screen.colors.Green,
+        foreground = Screen.colors.Red,
+        underline = true,
+      },
+      [134] = {
+        bold = true,
+        reverse = true,
+        background = Screen.colors.Green,
+        underline = true,
+      },
+    })
+    command('hi User1 guibg=green')
+    command('hi User2 guifg=red')
+    command('hi User3 gui=underline')
+    command('set laststatus=2')
+    command('set statusline=a%#User1#b%$User2$c%#(%$User3$d%#)e')
+    screen:expect([[
+      ^                                        |
+      {1:~                                       }|*5
+      {3:a}{131:b}{132:c}{133:d}{132:e                                   }|
+                                              |
+    ]])
+    command('set statusline=a%$User1$b%$User2$c%#(%$User3$d%#)e')
+    screen:expect_unchanged()
+    command('set statusline=a%#(%#User1#b%#(%$User2$c%#(%$User3$d%#)e%#)f%#)g')
+    screen:expect([[
+      ^                                        |
+      {1:~                                       }|*5
+      {3:a}{131:b}{132:c}{133:d}{132:e}{131:f}{3:g                                 }|
+                                              |
+    ]])
+    command('set statusline=a%#(%#User1#b%#(%$User2$c%#)d%#(%$User3$e%#)f%#)g')
+    screen:expect([[
+      ^                                        |
+      {1:~                                       }|*5
+      {3:a}{131:b}{132:c}{131:d}{134:e}{131:f}{3:g                                 }|
+                                              |
+    ]])
+  end)
 end)
 
 describe('default statusline', function()
@@ -1135,6 +1206,8 @@ describe('default statusline', function()
     screen:add_extra_attr_ids {
       [100] = { foreground = Screen.colors.Magenta1, bold = true },
       [131] = { foreground = Screen.colors.NvimDarkGreen },
+      [132] = { bold = true, background = Screen.colors.LightBlue, reverse = true },
+      [133] = { background = Screen.colors.LightBlue, reverse = true },
     }
     command('set laststatus=2')
     command('set ruler')
@@ -1151,6 +1224,7 @@ describe('default statusline', function()
     ]])
 
     local default_statusline = table.concat({
+      "%(%#(%#StatusLineRemote# @%.30(%{ v:lua.require('vim._core.util').remote_host() }%<%) %#) %)",
       '%<',
       '%f',
       "%( %h%w%m%r%{ v:lua.require('vim._core.util').term_exitcode() }%)",
@@ -1215,6 +1289,59 @@ describe('default statusline', function()
     ]])
 
     exec_lua('vim.o.busy = 0')
+    screen:expect([[
+      ^                                                            |
+      {1:~                                                           }|*13
+      {3:[No Name]                                 0,0-1          All}|
+                                                                  |
+    ]])
+  end)
+
+  it('shows the hostname in an SSH session', function()
+    local function set_hostname(name)
+      exec_lua(function()
+        vim.fn.hostname = function()
+          return name
+        end
+      end)
+    end
+    set_hostname('host')
+    exec_lua("vim.o.statusline = ''")
+    command('let $SSH_CONNECTION = "10.0.0.1 50000 10.0.0.2 22" | redrawstatus')
+    screen:expect([[
+      ^                                                            |
+      {1:~                                                           }|*13
+      {132: @host }{3: [No Name]                         0,0-1          All}|
+                                                                  |
+    ]])
+
+    -- Only in the bottom-left statusline.
+    command('split | wincmd j | vsplit | wincmd k')
+    screen:expect([[
+      ^                                                            |
+      {1:~                                                           }|*6
+      {3:[No Name]                                 0,0-1          All}|
+                                    │                             |
+      {1:~                             }│{1:~                            }|*5
+      {133: @host }{2: <e] 0,0-1          All [No Name]  0,0-1          All}|
+                                                                  |
+    ]])
+
+    -- In the global statusline. Truncated from the right.
+    set_hostname(('h'):rep(40))
+    command('set laststatus=3 noruler')
+    screen:expect([[
+      ^                                                            |
+      {1:~                                                           }|*6
+      ──────────────────────────────┬─────────────────────────────|
+                                    │                             |
+      {1:~                             }│{1:~                            }|*5
+      {132: @hhhhhhhhhhhhhhhhhhhhhhhhhhhhh> }{3: [No Name]                 }|
+                                                                  |
+    ]])
+
+    command('set laststatus=2 ruler | only')
+    command('unlet $SSH_CONNECTION | redrawstatus')
     screen:expect([[
       ^                                                            |
       {1:~                                                           }|*13

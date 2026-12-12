@@ -22,7 +22,6 @@ local exec_lua = n.exec_lua
 local matches = t.matches
 local exec = n.exec
 local NIL = vim.NIL
-local retry = t.retry
 local next_msg = n.next_msg
 local remove_trace = t.remove_trace
 local poke_eventloop = n.poke_eventloop
@@ -458,6 +457,21 @@ describe('lua stdlib', function()
       'index out of range',
       pcall_err(exec_lua, 'return vim.str_utfindex(_G.test_text, ...)', len + 1)
     )
+  end)
+
+  it('vim.str_byteindex stays within the string for truncated sequences', function()
+    for _, s in ipairs({ '\xc3', '\xe4\xb8', '\xf0\x9f', '\xf0\x9f\x98', 'abc\xc3' }) do
+      for _, encoding in ipairs({ 'utf-8', 'utf-16', 'utf-32' }) do
+        for index = 0, #s + 2 do
+          local byteindex = exec_lua('return vim.str_byteindex(...)', s, encoding, index, false)
+          ok(
+            byteindex <= #s,
+            ('at most %d'):format(#s),
+            ('%d (encoding=%s, index=%d)'):format(byteindex, encoding, index)
+          )
+        end
+      end
+    end
   end)
 
   it('vim.str_utf_start', function()
@@ -1435,88 +1449,6 @@ describe('lua stdlib', function()
     eq('hello', exec_lua [[return vim.g.fnres]])
   end)
 
-  it('vim.rpcrequest and vim.rpcnotify', function()
-    exec_lua([[
-      chan = vim.fn.jobstart({'cat'}, {rpc=true})
-      vim.rpcrequest(chan, 'nvim_set_current_line', 'meow')
-    ]])
-    eq('meow', api.nvim_get_current_line())
-    command("let x = [3, 'aa', v:true, v:null]")
-    eq(
-      true,
-      exec_lua([[
-      ret = vim.rpcrequest(chan, 'nvim_get_var', 'x')
-      return #ret == 4 and ret[1] == 3 and ret[2] == 'aa' and ret[3] == true and ret[4] == vim.NIL
-    ]])
-    )
-    eq({ 3, 'aa', true, NIL }, exec_lua([[return ret]]))
-
-    eq(
-      { {}, {}, false, true },
-      exec_lua([[
-      vim.rpcrequest(chan, 'nvim_exec', 'let xx = {}\nlet yy = []', false)
-      local dict = vim.rpcrequest(chan, 'nvim_eval', 'xx')
-      local list = vim.rpcrequest(chan, 'nvim_eval', 'yy')
-      return {dict, list, vim.islist(dict), vim.islist(list)}
-     ]])
-    )
-
-    exec_lua([[
-       vim.rpcrequest(chan, 'nvim_set_var', 'aa', {})
-       vim.rpcrequest(chan, 'nvim_set_var', 'bb', vim.empty_dict())
-     ]])
-    eq({ 1, 1 }, eval('[type(g:aa) == type([]), type(g:bb) == type({})]'))
-
-    -- error handling
-    eq({ false, 'Invalid channel: 23' }, exec_lua([[return {pcall(vim.rpcrequest, 23, 'foo')}]]))
-    eq({ false, 'Invalid channel: 23' }, exec_lua([[return {pcall(vim.rpcnotify, 23, 'foo')}]]))
-
-    eq(
-      { false, 'Vim:E121: Undefined variable: foobar' },
-      exec_lua([[return {pcall(vim.rpcrequest, chan, 'nvim_eval', "foobar")}]])
-    )
-
-    -- rpcnotify doesn't wait on request
-    eq(
-      'meow',
-      exec_lua([[
-      vim.rpcnotify(chan, 'nvim_set_current_line', 'foo')
-      return vim.api.nvim_get_current_line()
-    ]])
-    )
-    retry(10, nil, function()
-      eq('foo', api.nvim_get_current_line())
-    end)
-
-    local screen = Screen.new(50, 7)
-    exec_lua([[
-      timer = vim.uv.new_timer()
-      timer:start(20, 0, function ()
-        -- notify ok (executed later when safe)
-        vim.rpcnotify(chan, 'nvim_set_var', 'yy', {3, vim.NIL})
-        -- rpcrequest an error
-        vim.rpcrequest(chan, 'nvim_set_current_line', 'bork')
-      end)
-    ]])
-    screen:expect {
-      grid = [[
-      {9:[string "<nvim>"]:6: E5560: rpcrequest must not be}|
-      {9: called in a fast event context}                   |
-      {9:stack traceback:}                                  |
-      {9:        [C]: in function 'rpcrequest'}             |
-      {9:        [string "<nvim>"]:6: in function <[string }|
-      {9:"<nvim>"]:2>}                                      |
-      {6:Press ENTER or type command to continue}^           |
-    ]],
-    }
-    feed('<cr>')
-    retry(10, nil, function()
-      eq({ 3, NIL }, api.nvim_get_var('yy'))
-    end)
-
-    exec_lua([[timer:close()]])
-  end)
-
   it('vim.empty_dict()', function()
     eq(
       { true, false, true, true },
@@ -1839,9 +1771,10 @@ describe('lua stdlib', function()
         local res
         local timer = assert(vim.uv.new_timer())
         timer:start(10, 0, function()
-          -- Enough matches to reach BREAKCHECK_SKIP, which would abort (reentrant event loop).
+          vim.uv.sleep(30) -- Ensure that fast_breakcheck() would poll within 1024 calls.
+          -- Enough to exceed the fast_breakcheck() window: must not poll (reentrant eventloop).
           local ok = true
-          for _ = 1, 3000 do
+          for _ = 1, 100 do
             ok = ok and re:match_str('internal/config/config.go') ~= nil
           end
           res = { ok, vim.in_fast_event() }
@@ -1853,36 +1786,69 @@ describe('lua stdlib', function()
         return res
       end)
     )
-  end)
 
-  it('vim.defer_fn', function()
+    -- CTRL-C interrupts a slow match.
     eq(
-      false,
-      exec_lua [[
-      vim.g.test = false
-      vim.defer_fn(function() vim.g.test = true end, 150)
-      return vim.g.test
-    ]]
+      { false, 'interrupted' },
+      exec_lua(function()
+        local timer = assert(vim.uv.new_timer())
+        timer:start(0, 0, function()
+          timer:close()
+          vim.api.nvim_input('<C-C>')
+        end)
+        local re = vim.regex([[\%#=1\v^((a|aa)*c|.*b)]]) -- Backtracks for ~1s.
+        return { pcall(re.match_str, re, ('a'):rep(34) .. 'b') }
+      end)
     )
-    exec_lua [[vim.wait(1000, function() return vim.g.test end)]]
-    eq(true, exec_lua [[return vim.g.test]])
   end)
 
-  it('nested vim.defer_fn does not leak handles on exit #19727', function()
-    n.expect_exit(exec_lua, function()
-      vim.defer_fn(function()
-        vim.defer_fn(function()
-          vim.defer_fn(function() end, 0)
-        end, 0)
-      end, 0)
-      vim.cmd('qall')
+  describe('vim.defer_fn', function()
+    it('works', function()
+      eq(
+        false,
+        exec_lua [[
+        vim.g.test = false
+        vim.defer_fn(function() vim.g.test = true end, 150)
+        return vim.g.test
+      ]]
+      )
+      exec_lua [[vim.wait(1000, function() return vim.g.test end)]]
+      eq(true, exec_lua [[return vim.g.test]])
     end)
-  end)
 
-  it('vim.defer_fn with timeout does not leak handles on exit', function()
-    n.expect_exit(exec_lua, function()
-      vim.defer_fn(function() end, 50)
-      vim.cmd('qall')
+    it('nested does not leak handles on exit #19727', function()
+      n.expect_exit(exec_lua, function()
+        vim.defer_fn(function()
+          vim.defer_fn(function()
+            vim.defer_fn(function() end, 0)
+          end, 0)
+        end, 0)
+        vim.cmd('qall')
+      end)
+    end)
+
+    it('with timeout does not leak handles on exit', function()
+      n.expect_exit(exec_lua, function()
+        vim.defer_fn(function() end, 50)
+        vim.cmd('qall')
+      end)
+    end)
+
+    it('timeout excludes prior event-loop blocking #42521', function()
+      local elapsed = exec_lua(function()
+        vim.uv.sleep(300) -- Ensure stale/outdated cached loop time relative to timeout=200 below.
+        local start = vim.uv.hrtime()
+        local elapsed --- @type number?
+        vim.defer_fn(function()
+          elapsed = (vim.uv.hrtime() - start) / 1e6
+        end, 200)
+        -- Wake the loop often: a stale timer fires on the first wakeup.
+        vim.wait(1000, function()
+          return elapsed ~= nil
+        end, 10)
+        return elapsed
+      end)
+      ok(elapsed >= 190, '>= 190 ms', elapsed)
     end)
   end)
 
@@ -2121,18 +2087,7 @@ describe('lua stdlib', function()
         KEYCB: key '^', typed '^'                                   |
         {6:Press ENTER or type command to continue}^                     |
       ]])
-      feed('<C-C>')
-      screen:expect([[
-                                                                    |
-        {1:~                                                           }|*3
-        {3:                                                            }|
-        key_cb                                                      |
-        KEYCB: key '^', typed '^'                                   |
-        key_cb                                                      |
-        KEYCB: key '{18:^C}', typed '{18:^C}'                                 |
-        {6:Press ENTER or type command to continue}^                     |
-      ]])
-      feed('<C-C>')
+      feed('<C-C>') -- Consumed by the prompt, not passed to the callback.
       screen:expect([[
         ^                                                            |
         {1:~                                                           }|*8
@@ -2412,6 +2367,21 @@ describe('lua stdlib', function()
           wait_result = wait_result,
         }
       ]]
+      )
+    end)
+
+    it('checks the callback after a deferred function runs past the timeout #11193', function()
+      eq(
+        true,
+        exec_lua(function()
+          vim.defer_fn(function()
+            vim.uv.sleep(100)
+            vim.g.timer_result = true
+          end, 0)
+          return vim.wait(50, function()
+            return vim.g.timer_result
+          end)
+        end)
       )
     end)
 

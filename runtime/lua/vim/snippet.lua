@@ -58,7 +58,7 @@ local function resolve_variable(var, default)
   elseif var == 'TM_FILENAME_BASE' then
     return expand_or_default('%:t:r')
   elseif var == 'TM_DIRECTORY' then
-    return expand_or_default('%:p:h:t')
+    return expand_or_default('%:p:h')
   elseif var == 'TM_FILEPATH' then
     return expand_or_default('%:p')
   end
@@ -178,7 +178,7 @@ end
 --- @param text string
 function Tabstop:set_text(text)
   local range = self:get_range()
-  vim.api.nvim_buf_set_text(self.bufnr, range[1], range[2], range[3], range[4], text_to_lines(text))
+  vim.api.nvim_buf_set_text(self.bufnr, range[1], range[2], range[3], range[4], text)
 end
 
 ---@alias (private) vim.snippet.TabStopGravity
@@ -390,6 +390,7 @@ local function select_tabstop(tabstop)
       ('<Cmd>call cursor(%s,%s)<CR>'):format(range[1] + 1, range[2] + 1),
       'v',
       ('<Cmd>call cursor(%s,%s)<CR>'):format(range[3] + 1, range[4]),
+      vim.o.selection == 'exclusive' and 'l' or '',
       'o<c-g><c-r>_',
     }
     feedkeys(table.concat(keys))
@@ -668,11 +669,12 @@ function M.jump(direction)
   -- The cursor is not on a tabstop so exit the session.
   if dest.index == 0 then
     M.stop()
-    return
   end
 
   -- Restore the autocommands.
-  setup_autocmds(M._session.bufnr)
+  if M._session then
+    setup_autocmds(M._session.bufnr)
+  end
 end
 
 --- @class vim.snippet.ActiveFilter

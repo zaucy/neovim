@@ -134,7 +134,10 @@ function M.input(opts, on_confirm)
   local _canceled = vim.NIL
   opts = vim.tbl_extend('keep', opts, { cancelreturn = _canceled })
 
-  local ok, input = pcall(vim.fn.input, opts)
+  -- EmmyLua workaround: a direct call resolves the table overload correctly.
+  local ok, input = pcall(function()
+    return vim.fn.input(opts)
+  end)
   if not ok or input == _canceled then
     on_confirm(nil)
   else
@@ -179,8 +182,7 @@ end
 ---@see |vim.system()|
 function M.open(path, opt)
   vim.validate('path', path, 'string')
-  local is_uri = path:match('%w+:')
-  if not is_uri then
+  if not vim.uri.parse(path) then
     path = vim.fs.normalize(path)
   end
 
@@ -199,8 +201,9 @@ function M.open(path, opt)
     if open_cmd[1] == 'xdg-open' then
       job_opt.stdout = false
       job_opt.stderr = false
-    elseif open_cmd[1] == 'cmd.exe' and is_uri then
-      path = path:gsub('([&|<>^%%!])', '^%1') -- Escape cmd.exe special chars. #41337
+    elseif open_cmd[1] == 'cmd.exe' and not path:find('[%s"]') then
+      -- Escape cmd.exe special chars, unless libuv quotes the arg (it has whitespace or '"').
+      path = path:gsub('([&|<>^%%!])', '^%1')
     end
     cmd = vim.list_extend(open_cmd, { path })
   end
@@ -257,7 +260,7 @@ local get_lsp_urls = function(bufnr)
         if document_link.target and range:has(position) then
           local target = document_link.target ---@type string
           if vim.startswith(target, 'file://') then
-            target = vim.uri_to_fname(target)
+            target = vim.uri.to_fname(target)
           end
           table.insert(urls, target)
         end
@@ -344,30 +347,26 @@ do
   --- Initialize Progress handlers.
   local function progress_init()
     progress_group = vim.api.nvim_create_augroup('nvim.ui.progress_status', { clear = true })
-    progress_autocmd = require('vim._core.util').nvim_on(
-      'Progress',
-      progress_group,
-      {
-        desc = 'Tracks progress messages for vim.ui.progress_status()',
-      }, ---@param ev {data: vim.event.progress.data}
-      function(ev)
-        if not ev.data or not ev.data.id then
-          return
-        end
-        ev.data.percent = ev.data.percent or 0
-        progress[ev.data.id] = ev.data
-
-        -- Clear finished items
-        if
-          ev.data.status == 'success'
-          or ev.data.percent == 100
-          or ev.data.status == 'failed'
-          or ev.data.status == 'cancel'
-        then
-          progress[ev.data.id] = nil
-        end
+    progress_autocmd = require('vim._core.util').nvim_on('Progress', progress_group, {
+      desc = 'Tracks progress messages for vim.ui.progress_status()',
+    }, function(ev)
+      if not ev.data or not ev.data.id then
+        return
       end
-    )
+      --- @cast ev.data vim.event.progress.data
+      ev.data.percent = ev.data.percent or 0
+      progress[ev.data.id] = ev.data
+
+      -- Clear finished items
+      if
+        ev.data.status == 'success'
+        or ev.data.percent == 100
+        or ev.data.status == 'failed'
+        or ev.data.status == 'cancel'
+      then
+        progress[ev.data.id] = nil
+      end
+    end)
   end
 
   --- Gets a status description summarizing currently running progress messages.

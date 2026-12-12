@@ -268,6 +268,42 @@ describe('API', function()
           { output = true }
         )
       )
+
+      -- nvim_exec2 script items have no name; :scriptnames/expand('<script>') shouldn't crash.
+      local anon_sid = api
+        .nvim_exec2(
+          [[
+          let s:x = 1
+          echo expand('<SID>')
+        ]],
+          { output = true }
+        ).output
+        :match('<SNR>(%d+)_')
+      eq('Vim(scriptnames):E474: Invalid argument', pcall_err(command, anon_sid .. 'scriptnames'))
+
+      matches(
+        'E1274:',
+        pcall_err(
+          api.nvim_exec2,
+          [[
+          func s:Foo()
+            verbose call expand('<script>')
+          endfunc
+          call s:Foo()
+        ]]
+        )
+      )
+      matches(
+        'E1274:',
+        pcall_err(
+          api.nvim_exec2,
+          [[
+          let s:a = 1
+          autocmd User foo verbose call expand('<script>')
+          doautocmd User foo
+        ]]
+        )
+      )
     end)
 
     it('non-ASCII input', function()
@@ -506,7 +542,7 @@ describe('API', function()
       api.nvim_input([[:echo "hi\nhi2"<CR>]])
 
       -- Verify hit-enter prompt.
-      eq({ mode = 'r', blocking = true }, api.nvim_get_mode())
+      eq({ mode = 'r', blocking = false }, api.nvim_get_mode())
       api.nvim_input([[<C-c>]])
 
       -- Verify NO hit-enter prompt.
@@ -1561,10 +1597,17 @@ describe('API', function()
   describe('nvim_put', function()
     it('validation', function()
       eq(
-        "Invalid 'line': expected String, got Integer",
+        "Invalid 'lines' item: expected String, got Integer",
         pcall_err(request, 'nvim_put', { 42 }, 'l', false, false)
       )
+      eq(
+        "Invalid 'lines': expected String or Array, got Integer",
+        pcall_err(request, 'nvim_put', 42, 'l', false, false)
+      )
       eq("Invalid 'type': 'x'", pcall_err(request, 'nvim_put', { 'foo' }, 'x', false, false))
+      -- BACKCOMPAT: NL in an item is not rejected, it becomes NUL. |NL-used-for-Nul|
+      request('nvim_put', { 'a\nb' }, 'c', false, false)
+      eq({ 'a\0b' }, api.nvim_buf_get_lines(0, 0, -1, true))
     end)
     it("fails if 'nomodifiable'", function()
       command('set nomodifiable')
@@ -1674,6 +1717,28 @@ describe('API', function()
         line 2
         line 3]])
       eq({ 0, 3, 6, 0 }, fn.getpos('.'))
+      command('%delete _')
+      -- String: linewise (final NL)
+      api.nvim_put('line 1\nline 2\n', '', true, true)
+      expect([[
+
+        line 1
+        line 2]])
+      eq({ 0, 3, 1, 0 }, fn.getpos('.'))
+      command('%delete _')
+      -- String: charwise (no final NL), may contain NUL
+      api.nvim_put('line\0 1\nline 2', '', true, true)
+      eq({ 'line\0 1', 'line 2' }, api.nvim_buf_get_lines(0, 0, -1, true))
+      eq({ 0, 2, 6, 0 }, fn.getpos('.'))
+      api.nvim_put('', '', true, true) -- No-op.
+      eq({ 'line\0 1', 'line 2' }, api.nvim_buf_get_lines(0, 0, -1, true))
+      command('%delete _')
+      -- String, linewise/blockwise: a final NL ends the last line, like setreg().
+      api.nvim_put('a\nb\n', 'l', true, false)
+      eq({ '', 'a', 'b' }, api.nvim_buf_get_lines(0, 0, -1, true))
+      api.nvim_win_set_cursor(0, { 2, 0 })
+      api.nvim_put('x\ny\n', 'b', false, false)
+      eq({ '', 'xa', 'yb' }, api.nvim_buf_get_lines(0, 0, -1, true))
     end)
 
     it('allows block width', function()
@@ -1725,6 +1790,20 @@ describe('API', function()
 
     it('cannot handle NULs', function()
       eq(0, api.nvim_strwidth('\0abc'))
+    end)
+
+    it('handles unprintable ASCII chars', function()
+      eq(2, api.nvim_strwidth('\1'))
+      eq(2, api.nvim_strwidth('\t'))
+      eq(2, api.nvim_strwidth('\n')) -- escaped, not causing a reset
+      eq(2, api.nvim_strwidth('\r'))
+      eq(2, api.nvim_strwidth('\127'))
+    end)
+
+    it('handles invalid bytes', function()
+      eq(4, api.nvim_strwidth('\255'))
+      eq(4, api.nvim_strwidth('\194'))
+      eq(4, api.nvim_strwidth('\128'))
     end)
 
     it('can handle emoji with variant selectors and ZWJ', function()
@@ -1974,6 +2053,10 @@ describe('API', function()
       matches(
         "Invalid 'scrolloff': expected a valid type, got String",
         pcall_err(api.nvim_set_option_value, 'scrolloff', 'wrong', {})
+      )
+      eq(
+        "Conflict: 'buf' not allowed with 'win'",
+        pcall_err(api.nvim_set_option_value, 'scrolloff', 1, { buf = 0, win = 0 })
       )
       local tab1 = api.nvim_get_current_tabpage()
       eq(
@@ -2404,6 +2487,7 @@ describe('API', function()
     end)
 
     it('dry runs reject invalid values with the same errors as assignments', function()
+      command("messages clear | let v:errmsg = 'unchanged'")
       api.nvim_set_option_value('foldlevel', 2, {})
       api.nvim_set_option_value('backupext', '.bak', {})
       api.nvim_set_option_value('patchmode', '.orig', {})
@@ -2438,14 +2522,30 @@ describe('API', function()
         { 'keymap', 'bad/name', 'E474:' },
         { 'isident', '256', 'E474:' },
         { 'iskeyword', '256', 'E474:' },
+        { 'iskeyword', '1-100000000000000000000000', 'E474:' },
+        { 'iskeyword', '4294967361', 'E474:' },
         { 'isfname', '256', 'E474:' },
         { 'isprint', '256', 'E519:' },
         { 'spelllang', 'en/gb', 'E474:' },
         { 'spellfile', 'words.txt', 'E474:' },
+        { 'spellcapcheck', [[\(]], 'E54:' },
+        { 'vartabstop', '4,0', 'E487:' },
+        { 'varsofttabstop', '4,0', 'E487:' },
         { 'complete', 'x', 'E539:' },
         { 'complete', '.^x', 'E535:' },
         { 'mkspellmem', '1,2,3', 'E474:' },
+        { 'spellsuggest', 'best,fast', 'E474:' },
+        { 'encoding', 'latin1', 'E519:' },
+        { 'fileencoding', 'utf-8,latin1', 'E474:' },
         { 'buftype', 'terminal', 'E474:' },
+        { 'cedit', 'x', 'E474:' },
+        { 'cursorlineopt', '', 'E474:' },
+        { 'cursorlineopt', 'line,screenline', 'E474:' },
+        { 'completeitemalign', 'abbr,kind', 'E474:' },
+        { 'completeitemalign', 'abbr,abbr,menu', 'E474:' },
+        { 'messagesopt', 'history:10', 'E474:' },
+        { 'messagesopt', 'wait:10001,history:10', 'E474:' },
+        { 'wildmode', 'full,full,full,full,full', 'E474:' },
         { 'shada', ':', 'E526:' },
         { 'shada', ':1', 'E528:' },
         { 'shada', "nfile,'100", 'E528:' }, -- The apostrophe is part of the filename.
@@ -2487,6 +2587,9 @@ describe('API', function()
         eq(dry_error, pcall_err(api.nvim_set_option_value, name, value, opts))
         eq(before, api.nvim_get_option_value(name, {}))
       end
+      -- API errors should be returned without also changing the message state.
+      eq('unchanged', eval('v:errmsg'))
+      eq('', exec_capture('messages'))
     end)
 
     it('dry runs validate the result of removal, not the removed item', function()
@@ -2501,6 +2604,27 @@ describe('API', function()
       )
     end)
 
+    it('regexp errors leave message state unchanged under silent!', function()
+      for _, dry_run in ipairs({ true, false }) do
+        for _, assert_nobeep in ipairs({ false, true }) do
+          command("messages clear | let v:errmsg = 'unchanged'")
+          local cmd = string.format(
+            "silent! lua local _, err = pcall(vim.api.nvim_set_option_value, 'spellcapcheck',"
+              .. ' [[\\(]], { dry_run = %s }); vim.g.validation_error = err',
+            tostring(dry_run)
+          )
+          if assert_nobeep then
+            cmd = 'call assert_nobeep(' .. fn.string(cmd) .. ')'
+          end
+          command(cmd)
+          eq([[E54: Unmatched \(]], eval('g:validation_error'))
+          eq('unchanged', eval('v:errmsg'))
+          eq('', exec_capture('messages'))
+          eq({}, eval('v:errors'))
+        end
+      end
+    end)
+
     it('dry runs and assignments accept valid edge cases', function()
       for _, case in ipairs({
         { 'backspace', '2' }, -- Legacy numeric spelling.
@@ -2509,6 +2633,8 @@ describe('API', function()
         { 'winborder', '+,-,+,|,+,-,+,|' }, -- Custom border characters.
         { 'complete', '.^2,w' }, -- A source can have a completion limit.
         { 'mkspellmem', '1000,50,10' }, -- Memory and word-count limits.
+        { 'cedit', '' }, -- Disables the command-line window key.
+        { 'wildmode', 'longest:full,full' }, -- Modes can be combined within a step.
         { 'shada', "'0" }, -- Zero disables file marks.
         { 'lispoptions', '' }, -- Empty is allowed.
         { 'signcolumn', 'auto:1-3' }, -- Range syntax is allowed.
@@ -2521,6 +2647,20 @@ describe('API', function()
       end
     end)
 
+    it('stores canonical encoding names only on assignment', function()
+      api.nvim_set_option_value('makeencoding', 'UTF8', { dry_run = true })
+      eq('', api.nvim_get_option_value('makeencoding', {}))
+      api.nvim_set_option_value('makeencoding', 'UTF8', {})
+      eq('utf-8', api.nvim_get_option_value('makeencoding', {}))
+    end)
+
+    it('clearing a local encoding restores the global value', function()
+      command('setglobal makeencoding=utf-8 | setlocal makeencoding=latin1')
+      api.nvim_set_option_value('makeencoding', NIL, { scope = 'local' })
+      eq('', api.nvim_get_option_value('makeencoding', { scope = 'local' }))
+      eq('utf-8', api.nvim_get_option_value('makeencoding', {}))
+    end)
+
     it('dry runs do not change which characters belong to words', function()
       api.nvim_set_option_value('iskeyword', '@', { buf = 0 })
       eq('one', fn.matchstr('one-two', [[\k\+]]))
@@ -2530,22 +2670,64 @@ describe('API', function()
       eq('one-two', fn.matchstr('one-two', [[\k\+]]))
     end)
 
-    it('only successful assignments change the spell suggestion limit', function()
+    it('only successful assignments change the spell suggestion mode and limit', function()
       exec_lua([[
-        vim.ui.select = function(items) _G.suggestion_count = #items end
+        vim.ui.select = function(items)
+          _G.suggestion_count = #items
+          _G.has_altscore = items[1].altscore ~= nil
+        end
       ]])
       api.nvim_buf_set_lines(0, 0, -1, true, { 'helo' })
       api.nvim_set_option_value('spellsuggest', 'fast,2', {})
       command('normal! z=')
       eq(2, exec_lua('return _G.suggestion_count'))
+      eq(false, exec_lua('return _G.has_altscore'))
 
+      api.nvim_set_option_value('spellsuggest', 'best,1', { dry_run = true })
+      command('normal! z=')
+      eq(2, exec_lua('return _G.suggestion_count'))
+      eq(false, exec_lua('return _G.has_altscore'))
       matches('E474:', pcall_err(api.nvim_set_option_value, 'spellsuggest', 'best,fast', {}))
       command('normal! z=')
       eq(2, exec_lua('return _G.suggestion_count'))
+      eq(false, exec_lua('return _G.has_altscore'))
 
-      api.nvim_set_option_value('spellsuggest', 'fast,1', {})
+      api.nvim_set_option_value('spellsuggest', 'best,1', {})
       command('normal! z=')
       eq(1, exec_lua('return _G.suggestion_count'))
+      eq(true, exec_lua('return _G.has_altscore'))
+    end)
+
+    it('prepared values only affect local state after valid assignments', function()
+      for _, name in ipairs({ 'vartabstop', 'varsofttabstop' }) do
+        clear()
+        command('setlocal expandtab nosmarttab tabstop=8 softtabstop=0 ' .. name .. '=4')
+        api.nvim_set_option_value(name, '2', { buf = 0, dry_run = true })
+        feed('i<Tab>x<Esc>')
+        eq('    x', api.nvim_get_current_line(), name .. ': dry run')
+
+        matches('E475:', pcall_err(api.nvim_set_option_value, name, '4,10000', { buf = 0 }))
+        feed('cc<Tab>x<Esc>')
+        eq('    x', api.nvim_get_current_line(), name .. ': invalid assignment')
+
+        api.nvim_set_option_value(name, '2', { scope = 'global' })
+        feed('cc<Tab>x<Esc>')
+        eq('    x', api.nvim_get_current_line(), name .. ': global assignment')
+      end
+
+      clear()
+      command('set spell spelllang=en')
+      api.nvim_set_option_value('spellcapcheck', '[!] ', { buf = 0, dry_run = true })
+      eq({ 'two', 'caps' }, fn.spellbadword('One. two.'))
+
+      matches('E54:', pcall_err(api.nvim_set_option_value, 'spellcapcheck', [[\(]], { buf = 0 }))
+      eq({ 'two', 'caps' }, fn.spellbadword('One. two.'))
+
+      api.nvim_set_option_value('spellcapcheck', '', { scope = 'global' })
+      eq({ 'two', 'caps' }, fn.spellbadword('One. two.'))
+
+      api.nvim_set_option_value('spellcapcheck', '', { buf = 0 })
+      eq({ '', '' }, fn.spellbadword('One. two.'))
     end)
 
     it('validates spellfile paths with Windows separators', function()
@@ -2579,6 +2761,7 @@ describe('API', function()
       local current = api.nvim_get_current_win()
       for _, case in ipairs({
         { 'fileformat', 'dos', { buf = buf }, 'E21:' },
+        { 'fileencoding', 'latin1', { buf = buf }, 'E21:' },
         { 'previewwindow', true, { win = win }, 'E590:' },
       }) do
         local name, value, opts, error = unpack(case)
@@ -2662,6 +2845,17 @@ describe('API', function()
       api.nvim_set_option_value('foldmarker', '[[[,]]]', { win = 0 })
       eq(0, fn.foldlevel(2))
       eq(1, fn.foldlevel(5))
+    end)
+
+    it('clearing vartabstop updates indent folds', function()
+      api.nvim_buf_set_lines(0, 0, -1, true, { 'one', '\ttwo', '\tthree', 'four' })
+      command('setlocal tabstop=8 shiftwidth=4 foldmethod=indent')
+      for _, value in ipairs({ '', '0' }) do
+        api.nvim_set_option_value('vartabstop', '4', { buf = 0 })
+        eq(1, fn.foldlevel(2))
+        api.nvim_set_option_value('vartabstop', value, { buf = 0 })
+        eq(2, fn.foldlevel(2))
+      end
     end)
 
     it('dry runs do not change when motions open folds', function()
@@ -3049,7 +3243,7 @@ describe('API', function()
       eq({ mode = 'n', blocking = false }, api.nvim_get_mode())
     end)
 
-    it('during hit-enter prompt returns blocking=true', function()
+    it('during hit-enter prompt returns blocking=false', function()
       api.nvim_ui_attach(80, 20, {})
       eq({ mode = 'n', blocking = false }, api.nvim_get_mode())
       command("echom 'msg1'")
@@ -3059,7 +3253,10 @@ describe('API', function()
       command("echom 'msg5'")
       eq({ mode = 'n', blocking = false }, api.nvim_get_mode())
       api.nvim_input(':messages<CR>')
-      eq({ mode = 'r', blocking = true }, api.nvim_get_mode())
+      -- Events are processed during the prompt, RPC calls are *not* blocked.
+      eq({ mode = 'r', blocking = false }, api.nvim_get_mode())
+      eq(2, api.nvim_eval('1+1'))
+      eq({ mode = 'r', blocking = false }, api.nvim_get_mode())
     end)
 
     it('during getchar() returns blocking=false', function()
@@ -3097,7 +3294,7 @@ describe('API', function()
         },
         NIL,
       }, api.nvim_call_atomic(req))
-      eq({ mode = 'r', blocking = true }, api.nvim_get_mode())
+      eq({ mode = 'r', blocking = false }, api.nvim_get_mode())
     end)
     it('during insert-mode map-pending, returns blocking=true #6166', function()
       command('inoremap xx foo')
@@ -3553,271 +3750,6 @@ describe('API', function()
     end)
   end)
 
-  describe('nvim_list_chans, nvim_get_chan_info', function()
-    before_each(function()
-      command('autocmd ChanOpen * let g:opened_event = deepcopy(v:event)')
-      command('autocmd ChanInfo * let g:info_event = deepcopy(v:event)')
-    end)
-    local testinfo = {
-      stream = 'stdio',
-      id = 1,
-      mode = 'rpc',
-      client = {},
-    }
-    local stderr = {
-      stream = 'stderr',
-      id = 2,
-      mode = 'bytes',
-    }
-
-    it('returns {} for invalid channel', function()
-      eq({}, api.nvim_get_chan_info(-1))
-      -- more preallocated numbers might be added, try something high
-      eq({}, api.nvim_get_chan_info(10))
-    end)
-
-    it('stream=stdio channel', function()
-      eq({ [1] = testinfo, [2] = stderr }, api.nvim_list_chans())
-      -- 0 should return current channel
-      eq(testinfo, api.nvim_get_chan_info(0))
-      eq(testinfo, api.nvim_get_chan_info(1))
-      eq(stderr, api.nvim_get_chan_info(2))
-
-      api.nvim_set_client_info(
-        'functionaltests',
-        { major = 0, minor = 3, patch = 17 },
-        'ui',
-        { do_stuff = { n_args = { 2, 3 } } },
-        { license = 'Apache2' }
-      )
-      local info = {
-        stream = 'stdio',
-        id = 1,
-        mode = 'rpc',
-        client = {
-          name = 'functionaltests',
-          version = { major = 0, minor = 3, patch = 17 },
-          type = 'ui',
-          methods = { do_stuff = { n_args = { 2, 3 } } },
-          attributes = { license = 'Apache2' },
-        },
-      }
-      eq({ info = info }, api.nvim_get_var('info_event'))
-      eq({ [1] = info, [2] = stderr }, api.nvim_list_chans())
-      eq(info, api.nvim_get_chan_info(1))
-    end)
-
-    it('stream=job channel', function()
-      eq(3, eval("jobstart(['cat'], {'rpc': v:true})"))
-      local catpath = vim.fs.normalize(eval('exepath("cat")'))
-      local info = {
-        stream = 'job',
-        id = 3,
-        argv = { catpath },
-        mode = 'rpc',
-        client = {},
-      }
-      eq({ info = info }, api.nvim_get_var('opened_event'))
-      eq({ [1] = testinfo, [2] = stderr, [3] = info }, api.nvim_list_chans())
-      eq(info, api.nvim_get_chan_info(3))
-      eval(
-        'rpcrequest(3, "nvim_set_client_info", "amazing-cat", {}, "remote",'
-          .. '{"nvim_command":{"n_args":1}},' -- and so on
-          .. '{"description":"The Amazing Cat"})'
-      )
-      info = {
-        stream = 'job',
-        id = 3,
-        argv = { catpath },
-        mode = 'rpc',
-        client = {
-          name = 'amazing-cat',
-          version = { major = 0 },
-          type = 'remote',
-          methods = { nvim_command = { n_args = 1 } },
-          attributes = { description = 'The Amazing Cat' },
-        },
-      }
-      eq({ info = info }, api.nvim_get_var('info_event'))
-      eq({ [1] = testinfo, [2] = stderr, [3] = info }, api.nvim_list_chans())
-
-      eq(
-        "Vim:Invoking 'nvim_set_current_buf' on channel 3 (amazing-cat):\nWrong type for argument 1 when calling nvim_set_current_buf, expecting Buffer",
-        pcall_err(eval, 'rpcrequest(3, "nvim_set_current_buf", -1)')
-      )
-      eq(info, eval('rpcrequest(3, "nvim_get_chan_info", 0)'))
-    end)
-
-    local function term_channel_info(id, buffer, argv)
-      return {
-        stream = 'job',
-        id = id,
-        argv = argv,
-        mode = 'terminal',
-        buf = buffer,
-        buffer = buffer, -- deprecated
-        pty = '?',
-        exitcode = -1,
-      }
-    end
-
-    it('stream=job :terminal channel', function()
-      Screen.new(80, 24)
-
-      command(':terminal')
-      eq(1, api.nvim_get_current_buf())
-      eq(3, api.nvim_get_option_value('channel', { buf = 1 }))
-
-      local info = term_channel_info(3, 1, { vim.fs.normalize(eval('exepath(&shell)')) })
-      local event = api.nvim_get_var('opened_event')
-      if not is_os('win') then
-        info.pty = event.info.pty
-        neq(nil, string.match(info.pty, '^/dev/'))
-      end
-      eq({ info = info }, event)
-      info.buf = 1
-      info.buffer = 1 -- deprecated
-      eq({ [1] = testinfo, [2] = stderr, [3] = info }, api.nvim_list_chans())
-      eq(info, api.nvim_get_chan_info(3))
-
-      -- :terminal with args + running process (Nvim TUI).
-      -- Don't use a shell here, so that SIGHUP handling doesn't depend on the shell.
-      command('enew')
-      local argv = { n.nvim_prog, '-u', 'NONE', '-i', 'NONE' }
-      fn.jobstart(argv, {
-        term = true,
-        env = { VIMRUNTIME = os.getenv('VIMRUNTIME') },
-      })
-      eq(-1, eval('jobwait([&channel], 0)[0]')) -- Running?
-      local expected2 = term_channel_info(4, 2, argv)
-      local actual2 = eval('nvim_get_chan_info(&channel)')
-      expected2.pty = actual2.pty
-      eq(expected2, actual2)
-
-      -- Make sure Nvim TUI is started (which is after registering SIGHUP handler).
-      t.retry(nil, nil, function()
-        matches('Nvim is open source and freely distributable', n.curbuf_contents())
-      end)
-
-      -- :terminal with args + stopped process (Nvim TUI).
-      eq(1, eval('jobstop(&channel)'))
-      eval('jobwait([&channel], 1000)') -- Wait.
-      expected2.pty = (is_os('win') and '?' or '') -- pty stream was closed.
-      -- On Unix, SIGHUP is handled by Nvim TUI, so exit code is 1.
-      -- On Windows, even though Nvim TUI handles SIGHUP, it's not possible for the
-      -- parent process to know that, so exit code reflects SIGHUP.
-      expected2.exitcode = (is_os('win') and 129 or 1)
-      eq(expected2, eval('nvim_get_chan_info(&channel)'))
-
-      -- :terminal with args + stopped process (shell-test).
-      command('enew')
-      -- Use a process that doesn't read stdin, so PTY EOF can't race SIGHUP.
-      argv = { n.testprg('shell-test'), 'HOLD' }
-      fn.jobstart(argv, { term = true })
-      t.retry(nil, nil, function()
-        matches('holding %$', n.curbuf_contents())
-      end)
-      eq(1, eval('jobstop(&channel)'))
-      eval('jobwait([&channel], 1000)') -- Wait.
-      local expected3 = term_channel_info(5, 3, argv)
-      expected3.pty = (is_os('win') and '?' or '') -- pty stream was closed.
-      -- Exit code should reflect SIGHUP as shell-test doesn't handle it.
-      expected3.exitcode = 129
-      eq(expected3, eval('nvim_get_chan_info(&channel)'))
-    end)
-  end)
-
-  describe('nvim_call_atomic', function()
-    it('works', function()
-      api.nvim_buf_set_lines(0, 0, -1, true, { 'first' })
-      local req = {
-        { 'nvim_get_current_line', {} },
-        { 'nvim_set_current_line', { 'second' } },
-      }
-      eq({ { 'first', NIL }, NIL }, api.nvim_call_atomic(req))
-      eq({ 'second' }, api.nvim_buf_get_lines(0, 0, -1, true))
-    end)
-
-    it('allows multiple return values', function()
-      local req = {
-        { 'nvim_set_var', { 'avar', true } },
-        { 'nvim_set_var', { 'bvar', 'string' } },
-        { 'nvim_get_var', { 'avar' } },
-        { 'nvim_get_var', { 'bvar' } },
-      }
-      eq({ { NIL, NIL, true, 'string' }, NIL }, api.nvim_call_atomic(req))
-    end)
-
-    it('is aborted by errors in call', function()
-      local error_types = api.nvim_get_api_info()[2].error_types
-      local req = {
-        { 'nvim_set_var', { 'one', 1 } },
-        { 'nvim_buf_set_lines', {} },
-        { 'nvim_set_var', { 'two', 2 } },
-      }
-      eq({
-        { NIL },
-        {
-          1,
-          error_types.Exception.id,
-          'Wrong number of arguments: expecting 5 but got 0',
-        },
-      }, api.nvim_call_atomic(req))
-      eq(1, api.nvim_get_var('one'))
-      eq(false, pcall(api.nvim_get_var, 'two'))
-
-      -- still returns all previous successful calls
-      req = {
-        { 'nvim_set_var', { 'avar', 5 } },
-        { 'nvim_set_var', { 'bvar', 'string' } },
-        { 'nvim_get_var', { 'avar' } },
-        { 'nvim_buf_get_lines', { 0, 10, 20, true } },
-        { 'nvim_get_var', { 'bvar' } },
-      }
-      eq(
-        { { NIL, NIL, 5 }, { 3, error_types.Validation.id, 'Index out of bounds' } },
-        api.nvim_call_atomic(req)
-      )
-
-      req = {
-        { 'i_am_not_a_method', { 'xx' } },
-        { 'nvim_set_var', { 'avar', 10 } },
-      }
-      eq(
-        { {}, { 0, error_types.Exception.id, 'Invalid method: i_am_not_a_method' } },
-        api.nvim_call_atomic(req)
-      )
-      eq(5, api.nvim_get_var('avar'))
-    end)
-
-    it('validation', function()
-      local req = {
-        { 'nvim_set_var', { 'avar', 1 } },
-        { 'nvim_set_var' },
-        { 'nvim_set_var', { 'avar', 2 } },
-      }
-      eq("Invalid 'calls' item: expected 2-item Array", pcall_err(api.nvim_call_atomic, req))
-      -- call before was done, but not after
-      eq(1, api.nvim_get_var('avar'))
-
-      req = {
-        { 'nvim_set_var', { 'bvar', { 2, 3 } } },
-        12,
-      }
-      eq("Invalid 'calls' item: expected Array, got Integer", pcall_err(api.nvim_call_atomic, req))
-      eq({ 2, 3 }, api.nvim_get_var('bvar'))
-
-      req = {
-        { 'nvim_set_current_line', 'little line' },
-        { 'nvim_set_var', { 'avar', 3 } },
-      }
-      eq('Invalid call args: expected Array, got String', pcall_err(api.nvim_call_atomic, req))
-      -- call before was done, but not after
-      eq(1, api.nvim_get_var('avar'))
-      eq({ '' }, api.nvim_buf_get_lines(0, 0, -1, true))
-    end)
-  end)
-
   describe('nvim_list_runtime_paths', function()
     local test_dir = 'Xtest_list_runtime_paths'
 
@@ -4103,49 +4035,6 @@ describe('API', function()
     end)
 
     require('test.unit.viml.expressions.parser_tests')(it, _check_parsing, hl, fmtn)
-  end)
-
-  describe('nvim_list_uis', function()
-    it('returns empty if --headless', function()
-      -- Test runner defaults to --headless.
-      eq({}, api.nvim_list_uis())
-    end)
-    it('returns attached UIs', function()
-      local screen = Screen.new(20, 4, { override = true })
-      local expected = {
-        {
-          chan = 1,
-          ext_cmdline = false,
-          ext_hlstate = false,
-          ext_linegrid = screen._options.ext_linegrid or false,
-          ext_messages = false,
-          ext_multigrid = false,
-          ext_popupmenu = false,
-          ext_tabline = false,
-          ext_termcolors = false,
-          ext_wildmenu = false,
-          height = 4,
-          override = true,
-          rgb = true,
-          stdin_tty = false,
-          stdout_tty = false,
-          term_background = '',
-          term_colors = 0,
-          term_name = '',
-          width = 20,
-        },
-      }
-
-      eq(expected, api.nvim_list_uis())
-
-      screen:detach()
-      screen = Screen.new(44, 99, { rgb = false }) -- luacheck: ignore
-      expected[1].rgb = false
-      expected[1].override = false
-      expected[1].width = 44
-      expected[1].height = 99
-      eq(expected, api.nvim_list_uis())
-    end)
   end)
 
   describe('nvim_create_namespace', function()
@@ -4700,6 +4589,8 @@ describe('API', function()
     it('can save message history', function()
       command('set cmdheight=2') -- suppress Press ENTER
       api.nvim_echo({ { 'msg\nmsg' }, { 'msg' } }, true, {})
+      -- A dry run of history:0 must leave saved messages intact.
+      api.nvim_set_option_value('messagesopt', 'hit-enter,history:0', { dry_run = true })
       eq('msg\nmsgmsg', exec_capture('messages'))
     end)
 
@@ -4746,156 +4637,6 @@ describe('API', function()
         vim.api.nvim__redraw({ flush = true }) -- ui_flush -> arena_mem_free go brrr
         vim.cmd.messages()
       end)
-    end)
-  end)
-
-  describe('nvim_open_term', function()
-    local screen
-
-    before_each(function()
-      screen = Screen.new(100, 35)
-      screen:add_extra_attr_ids {
-        [100] = { background = tonumber('0xffff40'), bg_indexed = true },
-        [101] = {
-          background = Screen.colors.LightMagenta,
-          foreground = tonumber('0x00e000'),
-          fg_indexed = true,
-        },
-        [102] = { background = Screen.colors.LightMagenta, reverse = true },
-        [103] = { background = Screen.colors.LightMagenta, bold = true, reverse = true },
-        [104] = { fg_indexed = true, foreground = tonumber('0xe00000') },
-        [105] = { fg_indexed = true, foreground = tonumber('0xe0e000') },
-      }
-    end)
-
-    it('can batch process sequences', function()
-      local b = api.nvim_create_buf(true, true)
-      api.nvim_open_win(
-        b,
-        false,
-        { width = 79, height = 31, row = 1, col = 1, relative = 'editor' }
-      )
-      local term = api.nvim_open_term(b, {})
-
-      api.nvim_chan_send(term, io.open('test/functional/fixtures/smile2.cat', 'r'):read('*a'))
-      screen:expect {
-        grid = [[
-        ^                                                                                                    |
-        {1:~}{4::smile                                                                         }{1:                    }|
-        {1:~}{4:                            }{100:oooo$$$$$$$$$$$$oooo}{4:                               }{1:                    }|
-        {1:~}{4:                        }{100:oo$$$$$$$$$$$$$$$$$$$$$$$$o}{4:                            }{1:                    }|
-        {1:~}{4:                     }{100:oo$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$o}{4:         }{100:o$}{4:   }{100:$$}{4: }{100:o$}{4:      }{1:                    }|
-        {1:~}{4:     }{100:o}{4: }{100:$}{4: }{100:oo}{4:        }{100:o$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$o}{4:       }{100:$$}{4: }{100:$$}{4: }{100:$$o$}{4:     }{1:                    }|
-        {1:~}{4:  }{100:oo}{4: }{100:$}{4: }{100:$}{4: "}{100:$}{4:      }{100:o$$$$$$$$$}{4:    }{100:$$$$$$$$$$$$$}{4:    }{100:$$$$$$$$$o}{4:       }{100:$$$o$$o$}{4:      }{1:                    }|
-        {1:~}{4:  "}{100:$$$$$$o$}{4:     }{100:o$$$$$$$$$}{4:      }{100:$$$$$$$$$$$}{4:      }{100:$$$$$$$$$$o}{4:    }{100:$$$$$$$$}{4:       }{1:                    }|
-        {1:~}{4:    }{100:$$$$$$$}{4:    }{100:$$$$$$$$$$$}{4:      }{100:$$$$$$$$$$$}{4:      }{100:$$$$$$$$$$$$$$$$$$$$$$$}{4:       }{1:                    }|
-        {1:~}{4:    }{100:$$$$$$$$$$$$$$$$$$$$$$$}{4:    }{100:$$$$$$$$$$$$$}{4:    }{100:$$$$$$$$$$$$$$}{4:  """}{100:$$$}{4:         }{1:                    }|
-        {1:~}{4:     "}{100:$$$}{4:""""}{100:$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$}{4:     "}{100:$$$}{4:        }{1:                    }|
-        {1:~}{4:      }{100:$$$}{4:   }{100:o$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$}{4:     "}{100:$$$o}{4:      }{1:                    }|
-        {1:~}{4:     }{100:o$$}{4:"   }{100:$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$}{4:       }{100:$$$o}{4:     }{1:                    }|
-        {1:~}{4:     }{100:$$$}{4:    }{100:$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$}{4:" "}{100:$$$$$$ooooo$$$$o}{4:   }{1:                    }|
-        {1:~}{4:    }{100:o$$$oooo$$$$$}{4:  }{100:$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$}{4:   }{100:o$$$$$$$$$$$$$$$$$}{4:  }{1:                    }|
-        {1:~}{4:    }{100:$$$$$$$$}{4:"}{100:$$$$}{4:   }{100:$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$}{4:     }{100:$$$$}{4:""""""""        }{1:                    }|
-        {1:~}{4:   """"       }{100:$$$$}{4:    "}{100:$$$$$$$$$$$$$$$$$$$$$$$$$$$$}{4:"      }{100:o$$$}{4:                 }{1:                    }|
-        {1:~}{4:              "}{100:$$$o}{4:     """}{100:$$$$$$$$$$$$$$$$$$}{4:"}{100:$$}{4:"         }{100:$$$}{4:                  }{1:                    }|
-        {1:~}{4:                }{100:$$$o}{4:          "}{100:$$}{4:""}{100:$$$$$$}{4:""""           }{100:o$$$}{4:                   }{1:                    }|
-        {1:~}{4:                 }{100:$$$$o}{4:                                }{100:o$$$}{4:"                    }{1:                    }|
-        {1:~}{4:                  "}{100:$$$$o}{4:      }{100:o$$$$$$o}{4:"}{100:$$$$o}{4:        }{100:o$$$$}{4:                      }{1:                    }|
-        {1:~}{4:                    "}{100:$$$$$oo}{4:     ""}{100:$$$$o$$$$$o}{4:   }{100:o$$$$}{4:""                       }{1:                    }|
-        {1:~}{4:                       ""}{100:$$$$$oooo}{4:  "}{100:$$$o$$$$$$$$$}{4:"""                          }{1:                    }|
-        {1:~}{4:                          ""}{100:$$$$$$$oo}{4: }{100:$$$$$$$$$$}{4:                               }{1:                    }|
-        {1:~}{4:                                  """"}{100:$$$$$$$$$$$}{4:                              }{1:                    }|
-        {1:~}{4:                                      }{100:$$$$$$$$$$$$}{4:                             }{1:                    }|
-        {1:~}{4:                                       }{100:$$$$$$$$$$}{4:"                             }{1:                    }|
-        {1:~}{4:                                        "}{100:$$$}{4:""""                               }{1:                    }|
-        {1:~}{4:                                                                               }{1:                    }|
-        {1:~}{101:Press ENTER or type command to continue}{4:                                        }{1:                    }|
-        {1:~}{103:term://~/config2/docs/pres//32693:vim --clean +smile         29,39          All}{1:                    }|
-        {1:~}{4::call nvim__screenshot("smile2.cat")                                           }{1:                    }|
-        {1:~                                                                                                   }|*2
-                                                                                                            |
-      ]],
-      }
-    end)
-
-    it('can handle input', function()
-      screen:try_resize(50, 10)
-      eq(
-        { 3, 2 },
-        exec_lua [[
-        buf = vim.api.nvim_create_buf(1,1)
-
-        stream = ''
-        do_the_echo = false
-        function input(_,t1,b1,data)
-          stream = stream .. data
-          _G.vals = {t1, b1}
-          if do_the_echo then
-            vim.api.nvim_chan_send(t1, data)
-          end
-        end
-
-        term = vim.api.nvim_open_term(buf, {on_input=input})
-        vim.api.nvim_open_win(buf, true, {width=40, height=5, row=1, col=1, relative='editor'})
-        return {term, buf}
-      ]]
-      )
-
-      screen:expect {
-        grid = [[
-                                                          |
-        {1:~}{4:^                                        }{1:         }|
-        {1:~}{4:                                        }{1:         }|*4
-        {1:~                                                 }|*3
-                                                          |
-      ]],
-      }
-
-      feed 'iba<c-x>bla'
-      screen:expect {
-        grid = [[
-                                                          |
-        {1:~}{4:^                                        }{1:         }|
-        {1:~}{4:                                        }{1:         }|*4
-        {1:~                                                 }|*3
-        {5:-- TERMINAL --}                                    |
-      ]],
-      }
-
-      eq('ba\024bla', exec_lua [[ return stream ]])
-      eq({ 3, 2 }, exec_lua [[ return vals ]])
-
-      exec_lua [[ do_the_echo = true ]]
-      feed 'herrejösses!'
-
-      screen:expect {
-        grid = [[
-                                                          |
-        {1:~}{4:herrejösses!^                            }{1:         }|
-        {1:~}{4:                                        }{1:         }|*4
-        {1:~                                                 }|*3
-        {5:-- TERMINAL --}                                    |
-      ]],
-      }
-      eq('ba\024blaherrejösses!', exec_lua [[ return stream ]])
-    end)
-
-    it('parses text from the current buffer', function()
-      local b = api.nvim_create_buf(true, true)
-      api.nvim_buf_set_lines(b, 0, -1, true, { '\027[31mHello\000\027[0m', '\027[33mworld\027[0m' })
-      api.nvim_set_current_buf(b)
-      screen:expect([[
-        {18:^^[}[31mHello{18:^@^[}[0m                                                                                  |
-        {18:^[}[33mworld{18:^[}[0m                                                                                    |
-        {1:~                                                                                                   }|*32
-                                                                                                            |
-      ]])
-      api.nvim_open_term(b, {})
-      screen:expect([[
-        {104:^Hello}                                                                                               |
-        {105:world}                                                                                               |
-                                                                                                            |*33
-      ]])
     end)
   end)
 
@@ -4965,6 +4706,28 @@ describe('API', function()
       }, api.nvim_eval_statusline('%%StatusLineString%#WarningMsg#WithHighlights', {}))
     end)
 
+    it('api-fast, uv_run(): no crash with %{vimscript}', function()
+      exec([[
+        function! F_breakcheck()
+          return 'x'
+        endfunction
+        function! F_sleep()
+          sleep 1m
+          return 'y'
+        endfunction
+        function! F_getchar()
+          return getchar(0)
+        endfunction
+      ]])
+      uv.sleep(30) -- Ensure that line_breakcheck() polls.
+      eq(
+        { str = ('x'):rep(64), width = 64 },
+        api.nvim_eval_statusline(('%{F_breakcheck()}'):rep(64), {})
+      )
+      eq({ str = 'y', width = 1 }, api.nvim_eval_statusline('%{F_sleep()}', {}))
+      eq({ str = '0', width = 1 }, api.nvim_eval_statusline('%{F_getchar()}', {}))
+    end)
+
     it('rejects invalid format characters', function()
       eq('E539: Illegal character <^>', pcall_err(api.nvim_eval_statusline, '%^', {}))
       eq('E539: Illegal character <}>', pcall_err(api.nvim_eval_statusline, '%{%}', {}))
@@ -5017,8 +4780,6 @@ describe('API', function()
       ['~'] = 'supports ASCII fillchar',
       ['━'] = 'supports single-width multibyte fillchar',
       ['c̳'] = 'supports single-width fillchar with composing',
-      ['哦'] = 'treats double-width fillchar as single-width',
-      ['\031'] = 'treats control character fillchar as single-width',
     }) do
       it(desc, function()
         eq(
@@ -5033,23 +4794,33 @@ describe('API', function()
           { str = 'a' .. fc:rep(3) .. 'b', width = 5 },
           api.nvim_eval_statusline('a%=b', { fillchar = fc, use_tabline = true, maxwidth = 5 })
         )
-        eq(
-          { str = 'a' .. fc:rep(3) .. 'b', width = 5 },
-          api.nvim_eval_statusline('a%=b', { fillchar = fc, use_statuscol_lnum = 1, maxwidth = 5 })
-        )
       end)
     end
 
+    it('rejects control-character fillchar', function()
+      eq(
+        "Invalid 'fillchar': expected one single-width character",
+        pcall_err(api.nvim_eval_statusline, '', { fillchar = '\031' })
+      )
+    end)
+
+    it('rejects double-width fillchar', function()
+      eq(
+        "Invalid 'fillchar': expected one single-width character",
+        pcall_err(api.nvim_eval_statusline, '', { fillchar = '哦' })
+      )
+    end)
+
     it('rejects multiple-character fillchar', function()
       eq(
-        "Invalid 'fillchar': expected single character",
+        "Invalid 'fillchar': expected one single-width character",
         pcall_err(api.nvim_eval_statusline, '', { fillchar = 'aa' })
       )
     end)
 
     it('rejects empty string fillchar', function()
       eq(
-        "Invalid 'fillchar': expected single character",
+        "Invalid 'fillchar': expected one single-width character",
         pcall_err(api.nvim_eval_statusline, '', { fillchar = '' })
       )
     end)
@@ -5229,8 +5000,41 @@ describe('API', function()
   end)
 
   describe('nvim_parse_cmd', function()
+    local function eq_cmd(expected, actual)
+      eq(
+        mergedicts_copy({
+          mods = {
+            browse = false,
+            confirm = false,
+            emsg_silent = false,
+            filter = {
+              pattern = '',
+              force = false,
+            },
+            hide = false,
+            horizontal = false,
+            keepalt = false,
+            keepjumps = false,
+            keepmarks = false,
+            keeppatterns = false,
+            lockmarks = false,
+            noautocmd = false,
+            noswapfile = false,
+            sandbox = false,
+            silent = false,
+            split = '',
+            tab = -1,
+            unsilent = false,
+            verbose = -1,
+            vertical = false,
+          },
+        }, expected),
+        actual
+      )
+    end
+
     it('works', function()
-      eq({
+      eq_cmd({
         cmd = 'echo',
         args = { 'foo' },
         bang = false,
@@ -5241,35 +5045,10 @@ describe('API', function()
         },
         nargs = '*',
         nextcmd = '',
-        mods = {
-          browse = false,
-          confirm = false,
-          emsg_silent = false,
-          filter = {
-            pattern = '',
-            force = false,
-          },
-          hide = false,
-          horizontal = false,
-          keepalt = false,
-          keepjumps = false,
-          keepmarks = false,
-          keeppatterns = false,
-          lockmarks = false,
-          noautocmd = false,
-          noswapfile = false,
-          sandbox = false,
-          silent = false,
-          split = '',
-          tab = -1,
-          unsilent = false,
-          verbose = -1,
-          vertical = false,
-        },
       }, api.nvim_parse_cmd('echo foo', {}))
     end)
     it('works with ranges', function()
-      eq({
+      eq_cmd({
         cmd = 'substitute',
         args = { '/math.random/math.max/' },
         bang = false,
@@ -5281,35 +5060,10 @@ describe('API', function()
         },
         nargs = '*',
         nextcmd = '',
-        mods = {
-          browse = false,
-          confirm = false,
-          emsg_silent = false,
-          filter = {
-            pattern = '',
-            force = false,
-          },
-          hide = false,
-          horizontal = false,
-          keepalt = false,
-          keepjumps = false,
-          keepmarks = false,
-          keeppatterns = false,
-          lockmarks = false,
-          noautocmd = false,
-          noswapfile = false,
-          sandbox = false,
-          silent = false,
-          split = '',
-          tab = -1,
-          unsilent = false,
-          verbose = -1,
-          vertical = false,
-        },
       }, api.nvim_parse_cmd('4,6s/math.random/math.max/', {}))
     end)
     it('works with count', function()
-      eq({
+      eq_cmd({
         cmd = 'buffer',
         args = {},
         bang = false,
@@ -5322,35 +5076,10 @@ describe('API', function()
         },
         nargs = '*',
         nextcmd = '',
-        mods = {
-          browse = false,
-          confirm = false,
-          emsg_silent = false,
-          filter = {
-            pattern = '',
-            force = false,
-          },
-          hide = false,
-          horizontal = false,
-          keepalt = false,
-          keepjumps = false,
-          keepmarks = false,
-          keeppatterns = false,
-          lockmarks = false,
-          noautocmd = false,
-          noswapfile = false,
-          sandbox = false,
-          silent = false,
-          split = '',
-          tab = -1,
-          unsilent = false,
-          verbose = -1,
-          vertical = false,
-        },
       }, api.nvim_parse_cmd('buffer 1', {}))
     end)
     it('works with register', function()
-      eq({
+      eq_cmd({
         cmd = 'put',
         args = {},
         bang = false,
@@ -5362,33 +5091,8 @@ describe('API', function()
         },
         nargs = '0',
         nextcmd = '',
-        mods = {
-          browse = false,
-          confirm = false,
-          emsg_silent = false,
-          filter = {
-            pattern = '',
-            force = false,
-          },
-          hide = false,
-          horizontal = false,
-          keepalt = false,
-          keepjumps = false,
-          keepmarks = false,
-          keeppatterns = false,
-          lockmarks = false,
-          noautocmd = false,
-          noswapfile = false,
-          sandbox = false,
-          silent = false,
-          split = '',
-          tab = -1,
-          unsilent = false,
-          verbose = -1,
-          vertical = false,
-        },
       }, api.nvim_parse_cmd('put +', {}))
-      eq({
+      eq_cmd({
         cmd = 'put',
         args = {},
         bang = false,
@@ -5400,35 +5104,10 @@ describe('API', function()
         },
         nargs = '0',
         nextcmd = '',
-        mods = {
-          browse = false,
-          confirm = false,
-          emsg_silent = false,
-          filter = {
-            pattern = '',
-            force = false,
-          },
-          hide = false,
-          horizontal = false,
-          keepalt = false,
-          keepjumps = false,
-          keepmarks = false,
-          keeppatterns = false,
-          lockmarks = false,
-          noautocmd = false,
-          noswapfile = false,
-          sandbox = false,
-          silent = false,
-          split = '',
-          tab = -1,
-          unsilent = false,
-          verbose = -1,
-          vertical = false,
-        },
       }, api.nvim_parse_cmd('put', {}))
     end)
     it('works with range, count and register', function()
-      eq({
+      eq_cmd({
         cmd = 'delete',
         args = {},
         bang = false,
@@ -5442,35 +5121,10 @@ describe('API', function()
         },
         nargs = '0',
         nextcmd = '',
-        mods = {
-          browse = false,
-          confirm = false,
-          emsg_silent = false,
-          filter = {
-            pattern = '',
-            force = false,
-          },
-          hide = false,
-          horizontal = false,
-          keepalt = false,
-          keepjumps = false,
-          keepmarks = false,
-          keeppatterns = false,
-          lockmarks = false,
-          noautocmd = false,
-          noswapfile = false,
-          sandbox = false,
-          silent = false,
-          split = '',
-          tab = -1,
-          unsilent = false,
-          verbose = -1,
-          vertical = false,
-        },
       }, api.nvim_parse_cmd('1,3delete * 5', {}))
     end)
     it('works with bang', function()
-      eq({
+      eq_cmd({
         cmd = 'write',
         args = {},
         bang = true,
@@ -5481,35 +5135,10 @@ describe('API', function()
         },
         nargs = '?',
         nextcmd = '',
-        mods = {
-          browse = false,
-          confirm = false,
-          emsg_silent = false,
-          filter = {
-            pattern = '',
-            force = false,
-          },
-          hide = false,
-          horizontal = false,
-          keepalt = false,
-          keepjumps = false,
-          keepmarks = false,
-          keeppatterns = false,
-          lockmarks = false,
-          noautocmd = false,
-          noswapfile = false,
-          sandbox = false,
-          silent = false,
-          split = '',
-          tab = -1,
-          unsilent = false,
-          verbose = -1,
-          vertical = false,
-        },
       }, api.nvim_parse_cmd('w!', {}))
     end)
     it('works with modifiers', function()
-      eq(
+      eq_cmd(
         {
           cmd = 'split',
           args = { 'foo.txt' },
@@ -5522,29 +5151,15 @@ describe('API', function()
           nargs = '?',
           nextcmd = '',
           mods = {
-            browse = false,
-            confirm = false,
             emsg_silent = true,
             filter = {
               pattern = 'foo',
-              force = false,
             },
-            hide = false,
             horizontal = true,
-            keepalt = false,
-            keepjumps = false,
-            keepmarks = false,
-            keeppatterns = false,
-            lockmarks = false,
-            noautocmd = false,
-            noswapfile = false,
-            sandbox = false,
             silent = true,
             split = 'topleft',
             tab = 1,
-            unsilent = false,
             verbose = 15,
-            vertical = false,
           },
         },
         api.nvim_parse_cmd(
@@ -5552,7 +5167,7 @@ describe('API', function()
           {}
         )
       )
-      eq(
+      eq_cmd(
         {
           cmd = 'split',
           args = { 'foo.txt' },
@@ -5565,29 +5180,15 @@ describe('API', function()
           nargs = '?',
           nextcmd = '',
           mods = {
-            browse = false,
             confirm = true,
-            emsg_silent = false,
             filter = {
               pattern = 'foo',
               force = true,
             },
-            hide = false,
-            horizontal = false,
-            keepalt = false,
-            keepjumps = false,
-            keepmarks = false,
-            keeppatterns = false,
-            lockmarks = false,
-            noautocmd = false,
-            noswapfile = false,
-            sandbox = false,
-            silent = false,
             split = 'botright',
             tab = 0,
             unsilent = true,
             verbose = 0,
-            vertical = false,
           },
         },
         api.nvim_parse_cmd(
@@ -5598,7 +5199,7 @@ describe('API', function()
     end)
     it('works with user commands', function()
       command('command -bang -nargs=+ -range -addr=lines MyCommand echo foo')
-      eq({
+      eq_cmd({
         cmd = 'MyCommand',
         args = { 'test', 'it' },
         bang = true,
@@ -5610,35 +5211,10 @@ describe('API', function()
         },
         nargs = '+',
         nextcmd = '',
-        mods = {
-          browse = false,
-          confirm = false,
-          emsg_silent = false,
-          filter = {
-            pattern = '',
-            force = false,
-          },
-          hide = false,
-          horizontal = false,
-          keepalt = false,
-          keepjumps = false,
-          keepmarks = false,
-          keeppatterns = false,
-          lockmarks = false,
-          noautocmd = false,
-          noswapfile = false,
-          sandbox = false,
-          silent = false,
-          split = '',
-          tab = -1,
-          unsilent = false,
-          verbose = -1,
-          vertical = false,
-        },
       }, api.nvim_parse_cmd('4,6MyCommand! test it', {}))
     end)
     it('sets nextcmd for bar-separated commands', function()
-      eq({
+      eq_cmd({
         cmd = 'argadd',
         args = { 'a.txt' },
         bang = false,
@@ -5649,31 +5225,6 @@ describe('API', function()
         },
         nargs = '*',
         nextcmd = 'argadd b.txt',
-        mods = {
-          browse = false,
-          confirm = false,
-          emsg_silent = false,
-          filter = {
-            pattern = '',
-            force = false,
-          },
-          hide = false,
-          horizontal = false,
-          keepalt = false,
-          keepjumps = false,
-          keepmarks = false,
-          keeppatterns = false,
-          lockmarks = false,
-          noautocmd = false,
-          noswapfile = false,
-          sandbox = false,
-          silent = false,
-          split = '',
-          tab = -1,
-          unsilent = false,
-          verbose = -1,
-          vertical = false,
-        },
       }, api.nvim_parse_cmd('argadd a.txt | argadd b.txt', {}))
     end)
     it('sets nextcmd after expr-arg commands #36029', function()
@@ -5693,7 +5244,7 @@ describe('API', function()
       eq('', api.nvim_get_vvar('errmsg'))
     end)
     it('parses :map commands with space in RHS', function()
-      eq({
+      eq_cmd({
         addr = 'none',
         args = { 'a', 'b  c' },
         bang = false,
@@ -5702,38 +5253,13 @@ describe('API', function()
           bar = true,
           file = false,
         },
-        mods = {
-          browse = false,
-          confirm = false,
-          emsg_silent = false,
-          filter = {
-            force = false,
-            pattern = '',
-          },
-          hide = false,
-          horizontal = false,
-          keepalt = false,
-          keepjumps = false,
-          keepmarks = false,
-          keeppatterns = false,
-          lockmarks = false,
-          noautocmd = false,
-          noswapfile = false,
-          sandbox = false,
-          silent = false,
-          split = '',
-          tab = -1,
-          unsilent = false,
-          verbose = -1,
-          vertical = false,
-        },
         nargs = '*',
         nextcmd = '',
       }, api.nvim_parse_cmd('map a b  c', {}))
     end)
     it('works for nargs=1', function()
       command('command -nargs=1 MyCommand echo <q-args>')
-      eq({
+      eq_cmd({
         cmd = 'MyCommand',
         args = { 'test it' },
         bang = false,
@@ -5744,31 +5270,6 @@ describe('API', function()
         },
         nargs = '1',
         nextcmd = '',
-        mods = {
-          browse = false,
-          confirm = false,
-          emsg_silent = false,
-          filter = {
-            pattern = '',
-            force = false,
-          },
-          hide = false,
-          horizontal = false,
-          keepalt = false,
-          keepjumps = false,
-          keepmarks = false,
-          keeppatterns = false,
-          lockmarks = false,
-          noautocmd = false,
-          noswapfile = false,
-          sandbox = false,
-          silent = false,
-          split = '',
-          tab = -1,
-          unsilent = false,
-          verbose = -1,
-          vertical = false,
-        },
       }, api.nvim_parse_cmd('MyCommand test it', {}))
     end)
     it('validates command', function()
@@ -5789,6 +5290,8 @@ describe('API', function()
         'Parsing command-line: E464: Ambiguous use of user-defined command',
         pcall_err(api.nvim_parse_cmd, 'F', {})
       )
+      eq('Parsing command-line: E16: Invalid range', pcall_err(api.nvim_parse_cmd, "'btab", {}))
+      eq('Parsing command-line: E16: Invalid range', pcall_err(api.nvim_parse_cmd, '99tab sp', {}))
     end)
     it('does not interfere with printing line in Ex mode #19400', function()
       local screen = Screen.new(60, 12)
@@ -5808,7 +5311,7 @@ describe('API', function()
       eq('', fn.getreg('/'))
       eq('', fn.histget('search'))
       feed(':') -- call the API in cmdline mode to test whether it changes search history
-      eq({
+      eq_cmd({
         cmd = 'normal',
         args = { 'x' },
         bang = true,
@@ -5820,31 +5323,6 @@ describe('API', function()
         },
         nargs = '+',
         nextcmd = '',
-        mods = {
-          browse = false,
-          confirm = false,
-          emsg_silent = false,
-          filter = {
-            pattern = '',
-            force = false,
-          },
-          hide = false,
-          horizontal = false,
-          keepalt = false,
-          keepjumps = false,
-          keepmarks = false,
-          keeppatterns = false,
-          lockmarks = false,
-          noautocmd = false,
-          noswapfile = false,
-          sandbox = false,
-          silent = false,
-          split = '',
-          tab = -1,
-          unsilent = false,
-          verbose = -1,
-          vertical = false,
-        },
       }, api.nvim_parse_cmd('+2;/bar/normal! x', {}))
       eq({ 1, 0 }, api.nvim_win_get_cursor(0))
       eq('', fn.getreg('/'))
@@ -5881,7 +5359,7 @@ describe('API', function()
       ]]
       api.nvim_win_set_cursor(0, { 4, 4 })
       local res = api.nvim_parse_cmd('1', {})
-      eq({
+      eq_cmd({
         addr = 'line',
         args = {},
         bang = false,
@@ -5889,31 +5367,6 @@ describe('API', function()
         magic = {
           bar = false,
           file = false,
-        },
-        mods = {
-          browse = false,
-          confirm = false,
-          emsg_silent = false,
-          filter = {
-            force = false,
-            pattern = '',
-          },
-          hide = false,
-          horizontal = false,
-          keepalt = false,
-          keepjumps = false,
-          keepmarks = false,
-          keeppatterns = false,
-          lockmarks = false,
-          noautocmd = false,
-          noswapfile = false,
-          sandbox = false,
-          silent = false,
-          split = '',
-          tab = -1,
-          unsilent = false,
-          verbose = -1,
-          vertical = false,
         },
         nargs = '0',
         nextcmd = '',

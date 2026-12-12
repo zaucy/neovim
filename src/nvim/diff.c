@@ -901,14 +901,6 @@ static int diff_write(buf_T *buf, diffin_T *din, linenr_T start, linenr_T end)
     return diff_write_buffer(buf, &din->din_mmfile, start, end);
   }
 
-  // Writing the diff buffers may trigger changes in the window structure
-  // via ctx_switch()/ctx_restore() commands.
-  // This may cause recursively calling winframe_remove() which is not safe and causes
-  // use after free, so let's stop it here.
-  if (frames_locked()) {
-    return FAIL;
-  }
-
   if (end < 0) {
     end = buf->b_ml.ml_line_count;
   }
@@ -1119,6 +1111,13 @@ void ex_diffupdate(exarg_T *eap)
     return;
   }
 
+  // Updating may run autocommands and 'diffexpr', which is not safe while
+  // a window is being removed.  Keep the diff invalid and update later.
+  if (frames_locked()) {
+    curtab->tp_diff_invalid = true;
+    return;
+  }
+
   int had_diffs = curtab->tp_first_diff != NULL;
 
   // Delete all diffblocks.
@@ -1156,14 +1155,16 @@ void ex_diffupdate(exarg_T *eap)
   diff_try_update(&diffio, idx_orig, eap);
 
   // force updating cursor position on screen
-  curwin->w_valid_cursor.lnum = 0;
+  changed_line_abv_curs();
 
 theend:
   // A redraw is needed if there were diffs and they were cleared, or there
   // are diffs now, which means they got updated.
   if (had_diffs || curtab->tp_first_diff != NULL) {
     diff_redraw(true);
+    window_layout_lock();
     apply_autocmds(EVENT_DIFFUPDATED, NULL, NULL, false, curbuf);
+    window_layout_unlock();
   }
 }
 
@@ -2601,6 +2602,7 @@ void diff_set_topline(win_T *fromwin, win_T *towin)
 
   check_topfill(towin, false);
   hasFolding(towin, towin->w_topline, &towin->w_topline, NULL);
+  set_topline_valid(towin);
 }
 
 /// Parse the diff anchors. If "check_only" is set, will only make sure the
@@ -3075,18 +3077,23 @@ static void diff_refine_inline_word_highlight(diff_T *dp_orig, garray_T *linemap
     diff_T *dp = dp_orig;
 
     while (dp != NULL && dp->df_next != NULL) {
+      // Index of the last line of this block and of the first line of the
+      // next one.  When this block is empty, which happens for inserted
+      // lines, it has no last line and "idx_entry1" is negative.
+      linenr_T idx_entry1 = dp->df_lnum[idx1] + dp->df_count[idx1] - 2;
+      linenr_T idx_entry2 = dp->df_next->df_lnum[idx1] - 1;
+
       // Only merge blocks on the same line
-      if (dp->df_lnum[idx1] + dp->df_count[idx1] - 1 >= linemap[idx1].ga_len
-          || dp->df_next->df_lnum[idx1] - 1 >= linemap[idx1].ga_len) {
+      if (idx_entry1 < 0 || idx_entry1 >= linemap[idx1].ga_len
+          || idx_entry2 < 0 || idx_entry2 >= linemap[idx1].ga_len) {
         dp = dp->df_next;
         continue;
       }
 
       linemap_entry_T *entry1 =
-        &((linemap_entry_T *)linemap[idx1].ga_data)[dp->df_lnum[idx1]
-                                                    + dp->df_count[idx1] - 2];
+        &((linemap_entry_T *)linemap[idx1].ga_data)[idx_entry1];
       linemap_entry_T *entry2 =
-        &((linemap_entry_T *)linemap[idx1].ga_data)[dp->df_next->df_lnum[idx1] - 1];
+        &((linemap_entry_T *)linemap[idx1].ga_data)[idx_entry2];
 
       // Skip if blocks are on different lines
       if (entry1->lineoff != entry2->lineoff) {
@@ -3546,6 +3553,7 @@ bool diff_find_change(win_T *wp, linenr_T lnum, diffline_T *diffline)
   // will be considered a changed line instead.
   bool added = false;
   if (num_changes == 1 && change_idx == dp->df_changes.ga_len) {
+    char *line = ml_get_buf(wp->w_buffer, lnum);
     added = true;
     for (int i = 0; i < DB_COUNT; i++) {
       if (idx == i) {
@@ -3561,6 +3569,12 @@ bool diff_find_change(win_T *wp, linenr_T lnum, diffline_T *diffline)
         break;
       }
     }
+    // Text appended to a line is not an added line.  Leading white space
+    // may not be a token when ignoring white space.
+    if (added && diffline->changes->dc_start_lnum_off[idx] == off
+        && diffline->changes->dc_start[idx] > skipwhite(line) - line) {
+      added = false;
+    }
   }
   return added;
 }
@@ -3572,7 +3586,7 @@ bool diff_find_change(win_T *wp, linenr_T lnum, diffline_T *diffline)
 /// @param  lnum  line number to check within the buffer
 ///
 /// @return false if there are no diff blocks at all in this window.
-bool diff_infold(win_T *wp, linenr_T lnum)
+bool diff_infold(win_T *wp, tabpage_T *tp, linenr_T lnum)
   FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT FUNC_ATTR_NONNULL_ARG(1)
 {
   // Return if 'diff' isn't set.
@@ -3580,12 +3594,16 @@ bool diff_infold(win_T *wp, linenr_T lnum)
     return false;
   }
 
+  if (tp == NULL) {
+    tp = curtab;
+  }
+
   int idx = -1;
   bool other = false;
   for (int i = 0; i < DB_COUNT; i++) {
-    if (curtab->tp_diffbuf[i] == wp->w_buffer) {
+    if (tp->tp_diffbuf[i] == wp->w_buffer) {
       idx = i;
-    } else if (curtab->tp_diffbuf[i] != NULL) {
+    } else if (tp->tp_diffbuf[i] != NULL) {
       other = true;
     }
   }
@@ -3595,20 +3613,20 @@ bool diff_infold(win_T *wp, linenr_T lnum)
     return false;
   }
 
-  if (curtab->tp_diff_invalid) {
+  if (tp == curtab && tp->tp_diff_invalid) {
     // update after a big change
     ex_diffupdate(NULL);
   }
 
   // Return if there are no diff blocks.  All lines will be folded.
-  if (curtab->tp_first_diff == NULL) {
+  if (tp->tp_first_diff == NULL) {
     return true;
   }
 
   // Resume from the scan finger to avoid restarting at the first block.
   diff_T *le = NULL;             // last block with df_lnum[idx] <= lnum
   bool result = true;
-  for (diff_T *dp = diff_scan_start(curtab, idx, lnum); dp != NULL; dp = dp->df_next) {
+  for (diff_T *dp = diff_scan_start(tp, idx, lnum); dp != NULL; dp = dp->df_next) {
     if (dp->df_lnum[idx] <= lnum) {
       le = dp;
     }
@@ -3622,7 +3640,7 @@ bool diff_infold(win_T *wp, linenr_T lnum)
       break;
     }
   }
-  diff_scan_remember(curtab, idx, lnum, le);
+  diff_scan_remember(tp, idx, lnum, le);
   return result;
 }
 
@@ -3792,7 +3810,7 @@ void ex_diffgetput(exarg_T *eap)
   if (!curbuf->b_changed) {
     change_warning(curbuf, 0);
     if (diff_buf_idx(curbuf, curtab) != idx_to) {
-      emsg(_("E787: Buffer changed unexpectedly"));
+      emsg(_(e_buffer_changed_unexpectedly));
       ctx_restore(&aco);
       goto theend;
     }
@@ -3806,7 +3824,7 @@ void ex_diffgetput(exarg_T *eap)
     // another buffer.  Sync undo if the command was typed.  This isn't
     // 100% right when ":diffput" is used in a function or mapping.
     if (KeyTyped) {
-      u_sync(false);
+      u_sync(curbuf, false);
     }
     ctx_restore(&aco);
   }
@@ -3839,7 +3857,9 @@ theend:
   } else {
     // Also need to redraw the other buffers.
     diff_redraw(false);
+    window_layout_lock();
     apply_autocmds(EVENT_DIFFUPDATED, NULL, NULL, false, curbuf);
+    window_layout_unlock();
   }
 }
 

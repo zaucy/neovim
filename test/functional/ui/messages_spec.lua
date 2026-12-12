@@ -100,7 +100,7 @@ describe('ui/ext_messages', function()
           content = { { writemsg } },
           history = true,
           id = 'nvim.bufwrite "Xtest_functional_ui_messages_spec"',
-          kind = 'progress',
+          kind = 'bufwrite',
         },
         {
           content = { { 'W10: Warning: Changing a readonly file', 19, 'WarningMsg' } },
@@ -572,7 +572,7 @@ describe('ui/ext_messages', function()
       },
     })
 
-    -- No empty message event for empty option value
+    -- No empty message event for empty option value, no "history" from previous empty message
     feed(':set foldclose<CR>')
     screen:expect({
       grid = [[
@@ -580,7 +580,18 @@ describe('ui/ext_messages', function()
         ^line                     |
         {1:~                        }|*3
       ]],
-      messages = { { content = { { '  foldclose=' } }, history = true, kind = 'list_cmd' } },
+      messages = { { content = { { '  foldclose=' } }, kind = 'list_cmd' } },
+    })
+
+    -- No empty message event for an empty chunk of a non-empty message
+    feed(':lua vim.api.nvim_echo({ { "foo\\n" }, { "" } }, false, {})<CR>')
+    screen:expect({
+      grid = [[
+        line 1                   |
+        ^line                     |
+        {1:~                        }|*3
+      ]],
+      messages = { { content = { { 'foo\n' } }, kind = 'echo' } },
     })
 
     -- Indent message
@@ -873,7 +884,7 @@ describe('ui/ext_messages', function()
         ^                         |
         {1:~                        }|*4
       ]],
-      showmode = { { '-- INSERT --recording @q', 5, 'ModeMsg' } },
+      showmode = { { '-- INSERT -- recording @q', 5, 'ModeMsg' } },
     }
 
     feed('<esc>')
@@ -986,7 +997,7 @@ describe('ui/ext_messages', function()
     feed('<c-v>k2l')
     screen:expect({
       grid = [[
-        {17:ab}^cde                    |
+        {17:ab^c}de                    |
         {17:123}45                    |
         {1:~                        }|*3
       ]],
@@ -1408,7 +1419,7 @@ stack traceback:
       messages = {
         {
           content = { { string.format('"%s" [New] 0L, 0B written', fname) } },
-          kind = 'progress',
+          kind = 'bufwrite',
           id = 'nvim.bufwrite "Xtest_functional_ui_messages_spec"',
           history = true,
         },
@@ -1728,28 +1739,31 @@ describe('ui/builtin messages', function()
     }
   end)
 
-  it('no cursor flicker during :write message (marks UI busy) #25974', function()
+  it('hides cursor during :write #25974', function()
     local fname = 'Xtest_write_busy'
     finally(function()
       os.remove(fname)
     end)
-    local busy_start, busy_stop = 0, 0
+    local busy_start = 0
     screen._handle_busy_start = (function(orig)
       return function()
         orig(screen)
         busy_start = busy_start + 1
       end
     end)(screen._handle_busy_start)
-    screen._handle_busy_stop = (function(orig)
-      return function()
-        orig(screen)
-        busy_stop = busy_stop + 1
-      end
-    end)(screen._handle_busy_stop)
+    -- Cursor ever shown in the cmdline ("writing"/"written" messages).
+    local cmdline_cursor = false
+    screen._handle_flush = function()
+      cmdline_cursor = cmdline_cursor or (not screen._busy and screen._cursor.row == 7)
+    end
     command('write ' .. fname)
-    screen:expect({ any = 'written' })
-    eq(true, busy_start >= 1) -- cursor was hidden while the message was emitted
-    eq(busy_start, busy_stop) -- balanced: cursor restored afterwards
+    screen:expect({ any = '^.*written' })
+    eq({ 1, false }, { busy_start, cmdline_cursor })
+
+    -- No message/busy if :silent.
+    command('silent write')
+    screen:expect({ any = '^.*written', unchanged = true })
+    eq(1, busy_start)
   end)
 
   it(':write message not clobbered by v:lua in statusline redraw #40616', function()
@@ -1800,7 +1814,6 @@ describe('ui/builtin messages', function()
       {6:Press ENTER or type command to}|
       {6: continue}^                     |
     ]])
-    feed('<cr>')
 
     -- screen size doesn't affect internal output #10285
     eq('ErrorMsg       xxx ctermfg=15 ctermbg=1 guifg=White guibg=Red', exec_capture('hi ErrorMsg'))
@@ -1838,7 +1851,6 @@ describe('ui/builtin messages', function()
                          {18:links to} Comment                    |
       {6:Press ENTER or type command to continue}^                |
     ]])
-    feed('<cr>')
 
     -- ignore final whitespace inside string
     -- luacheck: push ignore
@@ -2183,6 +2195,68 @@ describe('ui/builtin messages', function()
                                                                   |
     ]])
     eq(1, api.nvim_get_option_value('cmdheight', {}))
+  end)
+
+  it('hit-enter prompt processes events', function()
+    exec_lua(function()
+      vim.schedule(function()
+        vim.api.nvim_echo({ { 'line1\nline2\nline3\nline4\nline5\nline6' } }, true, {})
+        vim.rpcnotify(1, 'echo-done')
+      end)
+    end)
+    screen:expect([[
+      line1                                                       |
+      line2                                                       |
+      line3                                                       |
+      line4                                                       |
+      line5                                                       |
+      line6                                                       |
+      {6:Press ENTER or type command to continue}^                     |
+    ]])
+    -- Not blocked: RPC requests and `vim.schedule()` callbacks are processed.
+    eq({ mode = 'r', blocking = false }, api.nvim_get_mode())
+    exec_lua(function()
+      vim.schedule(function()
+        vim.api.nvim_echo({ { 'from event' } }, true, {}) -- Shown below, then the prompt again.
+        vim.cmd.redraw() -- Postponed: doesn't clear the messages.
+      end)
+    end)
+    screen:expect([[
+      line2                                                       |
+      line3                                                       |
+      line4                                                       |
+      line5                                                       |
+      line6                                                       |
+      from event                                                  |
+      {6:Press ENTER or type command to continue}^                     |
+    ]])
+    feed('<CR>')
+    eq({ 'notification', 'echo-done', {} }, n.next_msg(1000))
+    screen:expect([[
+      ^                                                            |
+      {1:~                                                           }|*5
+                                                                  |
+    ]])
+  end)
+
+  it('pending hit-enter prompt is not cleared by a forced redraw', function()
+    command('normal! ix')
+    command('enew | au BufUnload <buffer> redrawstatus')
+    feed(':q<CR>')
+    screen:expect([[
+                                                                  |
+      {1:~                                                           }|*2
+      {3:                                                            }|
+      {9:E37: No write since last change}                             |
+      {9:E162: No write since last change for buffer "[No Name]"}     |
+      {6:Press ENTER or type command to continue}^                     |
+    ]])
+    feed('<CR>')
+    screen:expect([[
+      ^x                                                           |
+      {1:~                                                           }|*5
+                                                                  |
+    ]])
   end)
 
   it('using nvim_echo in VimResized does not cause hit-enter prompt #26139', function()
@@ -3931,39 +4005,93 @@ describe('progress-message', function()
     })
   end)
 
-  it('emitted by :write, not by :read #41193', function()
+  it('emitted by slow :write/:read/:edit #41193 #41713', function()
     local fname = 'Xtest_progress_bufwrite'
     finally(function()
       os.remove(fname)
     end)
-    command('write ' .. fname)
-    assert_progress_autocmd({
-      data = {},
-      id = ('nvim.bufwrite "%s"'):format(fname),
-      source = 'nvim',
-      status = 'success',
-      text = { ('"%s" [New] 0L, 0B written'):format(fname) },
-      title = '',
-    })
 
-    -- ":read" is not a write: it must not start a progress that never ends.
+    -- ":write" faster than `slow_io_ns` does not emit a progress-msg.
+    command('write ' .. fname)
+    assert_progress_autocmd(nil)
+
+    -- ":read" faster than `slow_io_ns` does not emit a progress-msg.
     command('read ' .. fname)
     assert_progress_autocmd(nil)
 
-    -- A failed write ends the progress-msg.
-    local events = exec_lua(function(f)
-      local out = {}
-      vim.api.nvim_create_autocmd('Progress', {
-        callback = function(ev)
-          table.insert(out, { id = ev.data.id, status = ev.data.status, text = ev.data.text[1] })
-        end,
-      })
-      pcall(vim.cmd.write, ('%s/nodir'):format(f))
-      return out
-    end, fname)
-    eq({ 'running', 'failed' }, { events[1].status, events[2].status })
-    eq(events[1].id, events[2].id)
-    t.matches('^E%d+:', events[2].text)
+    --- Slow :read/:edit (decided by `slow_io_ns()`).
+    local function slow_read(cmd)
+      return exec_lua(function(fname_, cmd_)
+        local out = {}
+        vim.api.nvim_create_autocmd('Progress', {
+          group = vim.api.nvim_create_augroup('test_slow_read', {}),
+          callback = function(ev)
+            table.insert(out, ev.data.status)
+            out.id = ev.data.id
+            -- :bwipeout disallowed (E937) while reading.
+            out.wiped = out.wiped or pcall(vim.cmd.bwipe, { bang = true })
+          end,
+        })
+
+        -- XXX: $NVIM_TEST + v:testing = slow_io_ns() treats all file I/O as "slow".
+        vim.v.testing = 1
+        vim.cmd[cmd_](fname_)
+        vim.v.testing = 0
+
+        return { out[1], out[#out], out.wiped, out.id }
+      end, fname, cmd)
+    end
+
+    fn.writefile({ 'a', 'b' }, fname)
+    local read_id = ('nvim.bufread "%s"'):format(fname)
+    eq({ 'running', 'success', false, read_id }, slow_read('edit')) -- Despite 'shortmess' F.
+    eq({ 'running', 'success', false, read_id }, slow_read('read'))
+
+    --- Slow :write (decided by `slow_io_ns()`). Writes to a fifo read by `cmd`, if given.
+    local function slow_write(cmd, edit_on)
+      return exec_lua(function(fname_, cmd_, edit_on_)
+        local out = {}
+        vim.api.nvim_create_autocmd('Progress', {
+          group = vim.api.nvim_create_augroup('test_slow_write', {}),
+          callback = function(ev)
+            table.insert(out, ev.data.status)
+            -- :bwipeout disallowed (E937) while writing.
+            out.wiped = out.wiped or pcall(vim.cmd.bwipe, { bang = true })
+            if ev.data.status == edit_on_ and not out.edited then
+              out.edited = true
+              -- Progress handler (naughty) edits the buffer DURING :write.
+              vim.api.nvim_buf_set_lines(0, -1, -1, true, { 'not written' })
+            end
+          end,
+        })
+        vim.api.nvim_buf_set_lines(0, 0, -1, true, vim.fn['repeat']({ ('x'):rep(99) }, 2000))
+        local proc = cmd_
+          and vim.system({ 'sh', '-c', ('%s "$1" >/dev/null'):format(cmd_), 'sh', fname_ })
+
+        -- XXX: $NVIM_TEST + v:testing = slow_io_ns() treats all file I/O as "slow".
+        vim.v.testing = 1
+        local ok, err = pcall(vim.cmd.write, { fname_, bang = true })
+        vim.v.testing = 0
+
+        if proc then
+          proc:wait()
+        end
+        return { out[1], out[#out], out.wiped, ok and 'ok' or err:match('E%d+') }
+      end, fname, cmd or false, edit_on or false)
+    end
+
+    eq({ 'running', 'success', false, 'ok' }, slow_write(nil, 'success'))
+    -- Buffer changed after writing: still 'modified'.
+    eq(true, api.nvim_get_option_value('modified', {}))
+    -- Buffer changed while writing: abort, restore the original file.
+    fn.writefile({ 'original' }, fname)
+    eq({ 'running', 'failed', false, 'E787' }, slow_write(nil, 'running'))
+    eq({ 'original' }, fn.readfile(fname))
+
+    t.skip(t.is_os('win'), 'N/A for Windows') -- Using mkfifo to simulate a write error.
+    os.remove(fname)
+    fn.system({ 'mkfifo', fname })
+    eq({ 'running', 'failed', false, 'E514' }, slow_write('head -c 100000')) -- Write error (EPIPE).
   end)
 
   it('emitted by ins-completion scan', function()

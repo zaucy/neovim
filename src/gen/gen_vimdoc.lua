@@ -5,13 +5,11 @@
 ---     make doc
 ---
 --- The generated :help text for each function is formatted as follows:
---- - Max width of 78 columns (`TEXT_WIDTH`).
+--- - Max width of 78 columns (`TEXT_WIDTH`), except long function signatures.
 --- - Indent with spaces (not tabs).
 --- - Indent of 4 columns for body text (`INDENTATION`).
---- - Function signature and helptag (right-aligned) on the same line.
----   - Signature and helptag must have a minimum of 8 spaces between them.
----   - If the signature is too long, it is placed on the line after the helptag.
----     Signature wraps with subsequent lines indented to the open parenthesis.
+--- - Function signature and helptag on the same line: helptag right-aligned, or after two spaces if
+---   the signature is too long.
 ---   - Subsection bodies are indented an additional 4 spaces.
 --- - Body consists of function description, parameters, return description, and
 ---   C declaration (`INCLUDE_C_DECL`).
@@ -26,7 +24,6 @@ local lint = require('gen.lint')
 
 local fmt = string.format
 
-local wrap = util.wrap
 local md_to_vimdoc = util.md_to_vimdoc
 local align_tags = util.align_tags
 
@@ -38,7 +35,9 @@ local INDENTATION = 4
 --- Generated documentation target, e.g. api.txt
 --- @field filename string
 ---
---- @field section_order string[]
+--- Ordered filenames or groups of filenames to merge into one section.
+--- For a group, the first entry determines the section name and help tag.
+--- @field section_order? (string|string[])[]
 ---
 --- List of files/directories for doxygen to read, relative to `base_dir`.
 --- @field files string[]
@@ -52,18 +51,21 @@ local INDENTATION = 4
 ---
 --- @field brief_xform? fun(brief: string): string
 ---
+--- @field text_xform? fun(text: string): string
+---
+--- Apply Neovim naming conventions to the source.
+--- @field lint? boolean
+---
+--- Compatibility alias for a section, class, or function help tag.
+--- @field helptag_alias? fun(tag: string): string?
+---
 --- For generated section names.
---- @field section_fmt fun(name: string): string
+--- @field section_fmt? fun(name: string): string
 ---
 --- @field helptag_fmt fun(name: string): string|string[]
 ---
 --- Per-function helptag.
 --- @field fn_helptag_fmt? fun(fun: nvim.gen_vimdoc.HelptagTarget): string
----
---- @field append_only? string[]
----
---- Merge parsed files into the first section instead of rendering one section per file.
---- @field merge_files? boolean
 
 ---@alias nvim.gen_vimdoc.HelptagTarget
 ---| nvim.luacats.parser.fun
@@ -121,13 +123,37 @@ local function fn_helptag_fmt_common(fun)
     return fmt('%s.%s%s', fun.module, fun.name, fn_sfx)
   end
   if fun.classvar then
-    return fmt('%s:%s%s', fun.classvar, fun.name, fn_sfx)
+    return fmt('%s%s%s%s', fun.classvar, fun.member_sep or ':', fun.name, fn_sfx)
   end
   if fun.module then
     return fmt('%s.%s%s', fun.module, fun.name, fn_sfx)
   end
   return fun.name .. fn_sfx
 end
+
+--- @param tags string|string[]
+--- @param cfg nvim.gen_vimdoc.Config
+--- @return string
+local function helptags(tags, cfg)
+  local labels = {}
+  for _, tag in ipairs(type(tags) == 'table' and tags or { tags }) do
+    labels[#labels + 1] = tag
+    local alias = cfg.helptag_alias and cfg.helptag_alias(tag)
+    if alias then
+      labels[#labels + 1] = alias
+    end
+  end
+  return '*' .. table.concat(labels, '* *') .. '*'
+end
+
+--- @param name string
+--- @return string
+local function luv_section_tag(name)
+  name = name:match('^`[^`]+` %- (.*)$') or name
+  return 'luv-' .. name:lower():gsub('%s+', '-')
+end
+
+local luv_links --- @type table<string,string>?
 
 --- @type table<string,nvim.gen_vimdoc.Config>
 local config = {
@@ -179,9 +205,8 @@ local config = {
       -- Sections at the top, in a specific order:
       'builtin.lua',
       'options.lua',
-      'editor.lua',
+      { 'editor.lua', 'inspect.lua', 'shared.lua' },
       '_inspector.lua',
-      'shared.lua',
 
       -- Sections in alphanumeric order:
       'base64.lua',
@@ -233,6 +258,7 @@ local config = {
       'runtime/lua/vim/fs.lua',
       'runtime/lua/vim/glob.lua',
       'runtime/lua/vim/hl.lua',
+      'runtime/lua/vim/inspect.lua',
       'runtime/lua/vim/iter.lua',
       'runtime/lua/vim/keymap.lua',
       'runtime/lua/vim/loader.lua',
@@ -249,11 +275,11 @@ local config = {
       'runtime/lua/vim/version.lua',
     },
     fn_xform = function(fun)
-      if contains(fun.module, { 'vim.uri', 'vim._core.shared', 'vim._core.editor' }) then
+      if contains(fun.module, { 'vim._core.shared', 'vim._core.editor' }) then
         fun.module = 'vim'
       end
 
-      if fun.module == 'vim' and contains(fun.name, { 'cmd', 'inspect' }) then
+      if fun.module == 'vim' and fun.name == 'cmd' then
         fun.table = nil
       end
 
@@ -312,15 +338,62 @@ local config = {
 
       return fn_helptag_fmt_common(fun)
     end,
-    append_only = {
-      'shared.lua',
-    },
+  },
+  luv = {
+    filename = 'luvref.txt',
+    files = { 'runtime/lua/uv/_meta.lua' },
+    lint = false, -- Vendored from upstream
+    helptag_fmt = luv_section_tag,
+    helptag_alias = function(tag)
+      local aliases = {
+        ['luv-error-handling'] = 'uv.errno',
+        ['luv-event-loop'] = 'uv_loop_t',
+      }
+      return aliases[tag] or tag:match('^uv%.(uv_.+)$')
+    end,
+    fn_xform = function(fun)
+      -- The source path (uv._meta) is not part of the public function name.
+      fun.module = nil
+
+      -- Document nil constants with their type.
+      if fun.table and fun.type then
+        fun.desc = ('(%s)%s'):format(fun.type[1].type, fun.desc and ' ' .. fun.desc or '')
+      end
+    end,
+    -- Resolve upstream Markdown references without changing the vendored source.
+    text_xform = function(text)
+      if not luv_links then
+        luv_links = {}
+        for line in io.lines('runtime/lua/uv/_meta.lua') do
+          local name, url = line:match('^%-%-%- %[(.-)%]: (%S+)')
+          if name then
+            luv_links[name] = url:gsub('^http://', 'https://')
+          end
+        end
+      end
+
+      text = text:gsub('%[[^]]+%]%(%#([^)]+)%)', '|luv-%1|')
+      text = text:gsub('|userdata|', '`userdata`')
+      -- Single-quoted prose is parsed as a Vim option in :help.
+      text = text:gsub("([%s(])'([^'\n]+%s[^'\n]+)'", '%1"%2"')
+      text = text:gsub('http://', 'https://')
+
+      return (
+        text:gsub('%[([^]]+)%]%[%]', function(name)
+          if luv_links[name] then
+            return ('[%s](%s)'):format(name, luv_links[name])
+          end
+          local ty = name:match('^`([^`]+)`$')
+          return '|' .. (ty or luv_section_tag(name)) .. '|'
+        end)
+      )
+    end,
   },
   lsp = {
     filename = 'lsp.txt',
     section_order = {
       -- Sections at the top, in a specific order:
-      'lsp.lua',
+      { 'lsp.lua', 'tagfunc.lua' },
 
       -- Sections in alphanumeric order:
       'buf.lua',
@@ -338,7 +411,6 @@ local config = {
       'on_type_formatting.lua',
       'rpc.lua',
       'semantic_tokens.lua',
-      'tagfunc.lua',
 
       -- Sections at the end, in a specific order:
       'util.lua',
@@ -373,9 +445,8 @@ local config = {
   async = {
     filename = 'lua-async.txt',
     section_order = {
-      'async.lua',
+      { 'async.lua', '_core.lua', '_semaphore.lua' },
     },
-    merge_files = true,
     files = {
       'runtime/lua/vim/async.lua',
       'runtime/lua/vim/async/_core.lua',
@@ -388,14 +459,26 @@ local config = {
       return { 'lua-async', 'vim.async' }
     end,
     fn_xform = function(fun)
-      if fun.module == 'vim.async._core' or fun.module == 'vim.async._semaphore' then
-        fun.module = 'vim.async'
-      end
-      if fun.name == 'new_semaphore' then
-        fun.name = 'semaphore'
-      end
       if fun.classvar == 'M' then
         fun.classvar = nil
+      end
+      -- Nvim-specific behavior (see `runtime.config()` in async.lua). #42729
+      if fun.class == 'vim.async.Task' and fun.name == 'wait' then
+        fun.notes = fun.notes or {}
+        table.insert(fun.notes, {
+          desc = vim.text.indent(
+            0,
+            [[
+            CTRL-C interrupts the wait like a timeout, but fails with `"interrupted"`.
+            ```lua
+            local ok, result_or_err = task:pwait(1000)
+            if not ok then
+              task:close() -- Timed out, or CTRL-C.
+            end
+            ```
+            ]]
+          ),
+        })
       end
     end,
   },
@@ -425,10 +508,8 @@ local config = {
       'highlighter.lua',
       'language.lua',
       'languagetree.lua',
-      'query.lua',
-      'tsquery.lua',
+      { 'query.lua', 'tsquery.lua' },
     },
-    append_only = { 'tsquery.lua' },
     files = {
       'runtime/lua/vim/treesitter/_meta/',
       'runtime/lua/vim/treesitter.lua',
@@ -556,6 +637,7 @@ local config = {
 
       local table_rows = { { 'Field', 'Type' } }
       local col1_max_width = 0
+      local col2_max_width = 0
       --- @param defs string[]
       --- @param type string
       --- @param omit_padding_row nil | boolean
@@ -567,6 +649,7 @@ local config = {
         for _, def in ipairs(defs) do
           table.insert(table_rows, { def, type })
           col1_max_width = math.max(col1_max_width, #def)
+          col2_max_width = math.max(col2_max_width, #type)
         end
         if not omit_padding_row then
           table.insert(table_rows, { '', '' })
@@ -581,25 +664,18 @@ local config = {
       add_defs(shifted_keys, 'string[]')
       add_defs(f_keys, 'string', true, true)
 
-      -- Convert all the table rows into strings by calculating the padding
-      -- needed between them
-      local table_str_rows = {}
-      local min_padding = 3 -- padding between table columns
-      local max_width = 0 -- max width of col1 + padding + col2
+      -- Tab-delimited table (see "Tables" in the tree-sitter-vimdoc README), with a separator line
+      -- between groups. Column 2 starts at the first tabstop after the widest column 1.
       local indent = '    '
-      for _, row in ipairs(table_rows) do
-        if #row[1] == 0 then
-          table.insert(table_str_rows, '')
-        else
-          local padding = string.rep(' ', col1_max_width + min_padding - #row[1])
-          local val = table.concat(row, padding)
-          max_width = math.max(max_width, #val)
-          table.insert(table_str_rows, indent .. val)
-        end
+      local col2 = (math.floor((#indent + col1_max_width) / 8) + 1) * 8
+      local sep = indent .. string.rep('-', col2 - #indent + col2_max_width)
+      local table_str_rows = {}
+      for i, row in ipairs(table_rows) do
+        local ntabs = col2 / 8 - math.floor((#indent + #row[1]) / 8)
+        local hdr = i == 1 and ' ~' or ''
+        local val = ('%s%s%s%s%s'):format(indent, row[1], ('\t'):rep(ntabs), row[2], hdr)
+        table.insert(table_str_rows, #row[1] == 0 and sep or val)
       end
-
-      -- Add table header
-      table.insert(table_str_rows, 2, indent .. string.rep('-', max_width))
       return (brief:gsub('NVIM_TERMDEFS_TABLE', table.concat(table_str_rows, '\n')))
     end,
   },
@@ -650,10 +726,7 @@ end
 
 --- @param p nvim.luacats.parser.param|nvim.luacats.parser.field
 local function should_render_field_or_param(p)
-  return not p.nodoc
-    and not p.access
-    and not contains(p.name, { '_', 'self' })
-    and not vim.startswith(p.name, '_')
+  return not p.nodoc and not p.deprecated and not p.access and not vim.startswith(p.name, '_')
 end
 
 --- Gets a field's description and its "(default: …)" value, if any (see `lsp/client.lua` for
@@ -808,10 +881,18 @@ local function render_class(class, classes, hidden_fields, cfg)
 
   local ret = {} --- @type string[]
 
-  table.insert(ret, fmt('*%s*\n', class.name))
+  -- Plaintext name + helptag, like a function signature. |help-tag-heading|
+  -- Example:
+  --        vim.Diagnostic <whitespace> *vim.Diagnostic*
+  local tag = helptags(class.name, cfg)
+  local pad = (' '):rep(math.max(2, TEXT_WIDTH - #class.name - #tag))
+  table.insert(ret, fmt('%s%s%s\n', class.name, pad, tag))
 
   if class.parent then
     local txt = fmt('Extends: |%s|', class.parent)
+    if cfg.text_xform then
+      txt = cfg.text_xform(txt)
+    end
     table.insert(ret, md_to_vimdoc(txt, INDENTATION, INDENTATION, TEXT_WIDTH))
     table.insert(ret, '\n')
   end
@@ -865,18 +946,16 @@ end
 --- @param fun nvim.luacats.parser.fun
 --- @param cfg nvim.gen_vimdoc.Config
 local function render_fun_header(fun, cfg)
-  local ret = {} --- @type string[]
-
   local args = {} --- @type string[]
   for _, p in ipairs(fun.params or {}) do
-    if p.name ~= 'self' then
+    if p.name ~= 'self' or fun.member_sep ~= ':' then
       args[#args + 1] = fmt_field_name(p.name)
     end
   end
 
   local nm = fun.name
   if fun.classvar and not is_module_fun(fun) then
-    nm = fmt('%s:%s', fun.classvar, nm)
+    nm = fmt('%s%s%s', fun.classvar, fun.member_sep or ':', nm)
   end
   if nm == 'vim.bo' then
     nm = 'vim.bo[{bufnr}]'
@@ -887,23 +966,10 @@ local function render_fun_header(fun, cfg)
 
   local proto = fun.table and nm or nm .. '(' .. table.concat(args, ', ') .. ')'
 
-  local tag = '*' .. cfg.fn_helptag_fmt(fun) .. '*'
+  local tag = helptags(cfg.fn_helptag_fmt(fun), cfg)
 
-  if #proto + #tag > TEXT_WIDTH - 8 then
-    table.insert(ret, fmt('%78s\n', tag))
-    local name, pargs = proto:match('([^(]+%()(.*)')
-    if name then
-      table.insert(ret, name)
-      table.insert(ret, wrap(pargs, 0, #name, TEXT_WIDTH))
-    else
-      table.insert(ret, proto)
-    end
-  else
-    local pad = TEXT_WIDTH - #proto - #tag
-    table.insert(ret, proto .. string.rep(' ', pad) .. tag)
-  end
-
-  return table.concat(ret)
+  local pad = math.max(2, TEXT_WIDTH - #proto - #tag)
+  return ('%s%s%s'):format(proto, (' '):rep(pad), tag)
 end
 
 --- @param returns nvim.luacats.parser.return[]
@@ -1011,7 +1077,10 @@ local function render_fun(fun, classes, cfg)
   end
 
   if fun.params and #fun.params > 0 then
-    local param_txt = render_fields_or_params(fun.params, fun.generics, classes, cfg)
+    local params = vim.tbl_filter(function(p)
+      return p.name ~= 'self' or fun.member_sep ~= ':'
+    end, fun.params)
+    local param_txt = render_fields_or_params(params, fun.generics, classes, cfg)
     if not param_txt:match('^%s*$') then
       table.insert(ret, '\n    Parameters: ~\n')
       ret[#ret + 1] = param_txt
@@ -1050,6 +1119,9 @@ local function render_briefs(briefs, cfg)
   local ret = {} --- @type string[]
 
   for _, b in ipairs(briefs) do
+    if cfg.text_xform then
+      b = cfg.text_xform(b)
+    end
     if cfg.brief_xform then
       b = cfg.brief_xform(b)
     end
@@ -1141,20 +1213,15 @@ end
 --- @param classes_txt string
 --- @return nvim.gen_vimdoc.Section?
 local function make_section(filename, cfg, briefs, funs_txt, classes_txt)
-  -- filename: e.g., 'autocmd.c'
-  -- name: e.g. 'autocmd'
-  local name = filename:match('(.*)%.[a-z]+')
-
-  -- Formatted (this is what's going to be written in the vimdoc)
-  -- e.g., "Autocmd Functions"
-  local sectname = cfg.section_name and cfg.section_name[filename] or mktitle(name)
+  local sectname = filename
+  if cfg.section_order then
+    -- For file-based sections, e.g. 'autocmd.c' -> 'Autocmd'.
+    sectname = mktitle(filename:match('(.*)%.[a-z]+') or filename)
+  end
+  sectname = cfg.section_name and cfg.section_name[filename] or sectname
 
   -- section tag: e.g., "*api-autocmd*"
-  local help_labels = cfg.helptag_fmt(sectname)
-  if type(help_labels) == 'table' then
-    help_labels = table.concat(help_labels, '* *')
-  end
-  local help_tags = '*' .. help_labels .. '*'
+  local help_tags = helptags(cfg.helptag_fmt(sectname), cfg)
 
   if funs_txt == '' and classes_txt == '' and #briefs == 0 then
     return
@@ -1162,7 +1229,7 @@ local function make_section(filename, cfg, briefs, funs_txt, classes_txt)
 
   return {
     name = sectname,
-    title = cfg.section_fmt(sectname),
+    title = cfg.section_fmt and cfg.section_fmt(sectname) or sectname,
     help_tag = help_tags,
     funs_txt = funs_txt,
     classes_txt = classes_txt,
@@ -1171,21 +1238,16 @@ local function make_section(filename, cfg, briefs, funs_txt, classes_txt)
 end
 
 --- @param section nvim.gen_vimdoc.Section
---- @param add_header? boolean
-local function render_section(section, add_header)
+local function render_section(section)
   local doc = {} --- @type string[]
 
   if not section.title then
     error(('section.title is nil, check section_fmt(). section: %s'):format(vim.inspect(section)))
   end
 
-  if add_header ~= false then
-    vim.list_extend(doc, {
-      string.rep('=', TEXT_WIDTH),
-      '\n',
-      align_tags(TEXT_WIDTH)(section.title .. ' ' .. section.help_tag),
-    })
-  end
+  doc[#doc + 1] = string.rep('=', TEXT_WIDTH)
+    .. '\n'
+    .. align_tags(TEXT_WIDTH)(section.title .. ' ' .. section.help_tag)
 
   if next(section.briefs) then
     local briefs_txt = {} --- @type string[]
@@ -1193,23 +1255,21 @@ local function render_section(section, add_header)
       briefs_txt[#briefs_txt + 1] = md_to_vimdoc(b, 0, 0, TEXT_WIDTH)
     end
 
-    local sdoc = '\n\n' .. table.concat(briefs_txt, '\n')
+    local sdoc = table.concat(briefs_txt, '\n')
     if sdoc:find('[^%s]') then
       doc[#doc + 1] = sdoc
     end
   end
 
   if section.classes_txt ~= '' then
-    table.insert(doc, '\n\n')
     table.insert(doc, (section.classes_txt:gsub('\n+$', '\n')))
   end
 
   if section.funs_txt ~= '' then
-    table.insert(doc, '\n\n')
     table.insert(doc, section.funs_txt)
   end
 
-  return table.concat(doc)
+  return table.concat(doc, '\n\n')
 end
 
 local parsers = {
@@ -1243,11 +1303,96 @@ local function find_module_class(classes, modvar)
   end
 end
 
+--- Add callable exports and inherited module functions under their public names.
+--- E.g. `M.semaphore = require('vim.async._semaphore')` in vim.async exposes
+--- that module's returned `new_semaphore` function as `vim.async.semaphore()`.
+--- A callable table uses its module name: vim.inspect's `__call` => `vim.inspect()`.
+--- @param modules table<string,nvim.luacats.parser.module>
+local function expand_module_docs(modules)
+  local exports = {} --- @type table<nvim.luacats.parser.module,string[]>
+  for _, module in pairs(modules) do
+    local documented = {} --- @type table<string,true>
+    for _, fun in ipairs(module.funs) do
+      if fun.modvar == module.modvar and (not fun.classvar or fun.classvar == module.modvar) then
+        documented[fun.name] = true
+      end
+    end
+    for name, imported in pairs(module.imports) do
+      local public_name = module.name .. '.' .. name
+      if not documented[name] and not ('.' .. public_name):find('%._') then
+        exports[imported] = exports[imported] or {}
+        table.insert(exports[imported], public_name)
+      end
+    end
+  end
+
+  for name, module in pairs(modules) do
+    -- E.g. new_semaphore becomes vim.async.semaphore through a require() binding.
+    -- Otherwise, use the public module path (vim.inspect for its __call).
+    if module.callable and (exports[module] or not ('.' .. name):find('%._')) then
+      for _, public_name in ipairs(exports[module] or { name }) do
+        local fun = vim.deepcopy(module.callable)
+        fun.module, fun.name = public_name:match('^(.*)%.([^.]+)$')
+        fun.name = fun.name or public_name
+        module.funs[#module.funs + 1] = fun
+      end
+    end
+  end
+
+  -- `@class vim.async: vim.async._core` makes `vim.async._core.run()` => `vim.async.run()`.
+  -- Copy inherited functions under the public module name, keeping nearer declarations.
+  local hidden = {} --- @type table<nvim.luacats.parser.fun,true>
+  for _, module in pairs(modules) do
+    if module.class and not ('.' .. module.name):find('%._') then
+      local names = {} --- @type table<string,true>
+      local seen = {} --- @type table<nvim.luacats.parser.module,true>
+      local source = module
+      while source and not seen[source] do
+        seen[source] = true
+        for _, fun in ipairs(source.funs) do
+          if fun.class == source.class.name and fun.member_sep == '.' then
+            if
+              source ~= module
+              and not names[fun.name]
+              and not fun.nodoc
+              and not fun.access
+              and fun.name:sub(1, 1) ~= '_'
+            then
+              local inherited = vim.deepcopy(fun)
+              inherited.module, inherited.class = module.name, module.class.name
+              inherited.modvar, inherited.classvar = module.modvar, module.modvar
+              module.funs[#module.funs + 1] = inherited
+            end
+            if source ~= module and ('.' .. source.name):find('%._') then
+              hidden[fun] = true
+            end
+            -- Include functions already inherited by the source module.
+            names[fun.name] = true
+          end
+        end
+        -- A nearer declaration shadows ancestors, including non-function fields.
+        for _, field in ipairs(source.class.fields) do
+          names[field.name] = true
+        end
+        for name in pairs(source.assignments) do
+          names[name] = true
+        end
+        source = source.parent
+      end
+    end
+  end
+  -- Delay hiding until all modules have inherited the original documentation.
+  for fun in pairs(hidden) do
+    fun.nodoc = true
+  end
+end
+
 --- @param cfg nvim.gen_vimdoc.Config
 local function gen_target(cfg)
   cfg.fn_helptag_fmt = cfg.fn_helptag_fmt or fn_helptag_fmt_common
   print('Target:', cfg.filename)
-  local sections = {} --- @type table<string,nvim.gen_vimdoc.Section>
+  local sections = {} --- @type nvim.gen_vimdoc.Section[]
+  local section_order = vim.list_slice(cfg.section_order or {})
 
   expand_files(cfg.files)
 
@@ -1257,27 +1402,55 @@ local function gen_target(cfg)
   --- @type table<string,nvim.luacats.parser.class>
   local all_classes = {}
 
-  --- First pass so we can collect all classes
+  --- @type table<string,nvim.luacats.parser.module>
+  local modules = {}
+
+  --- @type table<string,[table<string,nvim.luacats.parser.class>, nvim.luacats.parser.fun[], string[]]>
+  local files_by_name = {}
+
+  --- First pass so we can collect all classes and module exports.
   for _, f in vim.spairs(cfg.files) do
     local ext = f:match('%.([^.]+)$')
     local parser = parsers[ext]
     if parser then
-      local classes, funs, briefs = parser(f)
+      local classes, funs, briefs, _, module, source_sections =
+        parser(f, { sections = not cfg.section_order })
       file_results[f] = { classes, funs, briefs }
+      for _, section in ipairs(source_sections or {}) do
+        assert(not files_by_name[section.name], 'duplicate section: ' .. section.name)
+        section_order[#section_order + 1] = section.name
+        files_by_name[section.name] = { section.classes, section.funs, section.briefs }
+      end
       all_classes = vim.tbl_extend('error', all_classes, classes)
+      if module then
+        modules[module.name] = module
+      end
     end
   end
 
-  local merged_classes = {} --- @type table<string,nvim.luacats.parser.class>
-  local merged_funs = {} --- @type nvim.luacats.parser.fun[]
-  local merged_briefs = {} --- @type string[]
+  luacats_parser.resolve_modules(modules)
+  expand_module_docs(modules)
 
   for f, r in vim.spairs(file_results) do
     local classes, funs, briefs = r[1], r[2], r[3]
 
-    if not f:find('ui_events%.in%.h$') then -- TODO(justinmk): also lint UI events.
+    if cfg.lint ~= false and not f:find('ui_events%.in%.h$') then -- TODO(justinmk): also lint UI events.
       lint.lint_names(f, funs, nil, classes)
       lint.lint_quasi_keysets(f, funs)
+    end
+
+    if cfg.text_xform then
+      local function transform(obj)
+        for key, value in pairs(obj) do
+          if key == 'desc' and type(value) == 'string' then
+            obj[key] = cfg.text_xform(value)
+          elseif type(value) == 'table' then
+            transform(value)
+          end
+        end
+      end
+      transform(classes)
+      transform(funs)
     end
 
     local mod_cls_nm = find_module_class(classes, 'M')
@@ -1291,43 +1464,37 @@ local function gen_target(cfg)
 
     print('    Processing file:', f)
 
-    if cfg.merge_files then
-      merged_classes = vim.tbl_extend('error', merged_classes, classes)
-      vim.list_extend(merged_funs, funs)
-      vim.list_extend(merged_briefs, briefs)
-    else
-      -- FIXME: Using f_base will confuse `_meta/protocol.lua` with `protocol.lua`
-      local f_base = vim.fs.basename(f)
-      sections[f_base] = make_section(
-        f_base,
-        cfg,
-        render_briefs(briefs, cfg),
-        render_funs(funs, all_classes, cfg),
-        render_classes(classes, funs, cfg)
-      )
-    end
+    -- FIXME: Using basenames will confuse `_meta/protocol.lua` with `protocol.lua`
+    files_by_name[vim.fs.basename(f)] = r
   end
 
-  if cfg.merge_files then
-    local section_file = cfg.section_order[1]
-    sections[section_file] = make_section(
-      section_file,
+  for _, entry in ipairs(section_order) do
+    local files = type(entry) == 'table' and entry or { entry }
+    local classes = {} --- @type table<string,nvim.luacats.parser.class>
+    local funs = {} --- @type nvim.luacats.parser.fun[]
+    local briefs = {} --- @type string[]
+    for _, f in ipairs(files) do
+      local r = files_by_name[f]
+      if r then
+        classes = vim.tbl_extend('error', classes, r[1])
+        vim.list_extend(funs, r[2])
+        vim.list_extend(briefs, r[3])
+      end
+    end
+    sections[#sections + 1] = make_section(
+      files[1],
       cfg,
-      render_briefs(merged_briefs, cfg),
-      render_funs(merged_funs, all_classes, cfg),
-      render_classes(merged_classes, merged_funs, cfg)
+      render_briefs(briefs, cfg),
+      render_funs(funs, all_classes, cfg),
+      render_classes(classes, funs, cfg)
     )
   end
 
-  local first_section_tag = sections[cfg.section_order[1]].help_tag
+  local first_section_tag = sections[1].help_tag
   local docs = {} --- @type string[]
-  for _, f in ipairs(cfg.section_order) do
-    local section = sections[f]
-    if section then
-      print(fmt("    Rendering section: '%s'", section.title))
-      local add_sep_and_header = not vim.tbl_contains(cfg.append_only or {}, f)
-      docs[#docs + 1] = render_section(section, add_sep_and_header)
-    end
+  for _, section in ipairs(sections) do
+    print(fmt("    Rendering section: '%s'", section.title))
+    docs[#docs + 1] = render_section(section)
   end
 
   table.insert(

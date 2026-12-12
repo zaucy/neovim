@@ -77,6 +77,7 @@
 #include "nvim/undo.h"
 #include "nvim/undo_defs.h"
 #include "nvim/vim_defs.h"
+#include "nvim/window.h"
 
 #ifdef BACKSLASH_IN_FILENAME
 # include "nvim/charset.h"
@@ -104,6 +105,11 @@
 
 static const char *e_auchangedbuf = N_("E812: Autocommands changed buffer or buffer name");
 
+/// CWD at the last shorten_fnames(): the parent dir of relative buffer names. Empty if unknown.
+static char fnames_dir[MAXPATHL] = "";
+/// PERF: Incremented when `fnames_dir` changes, i.e. Nvim changed CWD. Avoids slow getcwd() check.
+static unsigned fnames_gen = 0;
+
 // Bitmask with 0x80 set in each byte of a uint64_t word, used to detect
 // non-ASCII bytes (high bit set) in multiple bytes at once.
 #define NONASCII_MASK (((uint64_t)(-1) / 0xFF) * 0x80)
@@ -111,8 +117,7 @@ static const char *e_auchangedbuf = N_("E812: Autocommands changed buffer or buf
 /// Shows a message about file `name`, e.g. `"foo.txt" [New]`.
 ///
 /// @param s Info appended to the filename, e.g. "[New]".
-/// @param msg_id Emit as a progress-message with this id, or NULL for a plain message.
-///               Caller must emit a non-"running" status for `msg_id`, later.
+/// @param msg_id Emit as a "bufwrite" message with this id, or NULL for a plain message.
 static void filemess(buf_T *buf, char *name, char *s, const char *msg_id)
 {
   int prev_msg_col = msg_col;
@@ -144,7 +149,7 @@ static void filemess(buf_T *buf, char *name, char *s, const char *msg_id)
   msg_scrolled_ign = true;
   // may truncate the message to avoid a hit-return prompt
   if (msg_id != NULL) {
-    msg_progress(IObuff, (char *)msg_id, "running", 0, false, true, false);
+    msg_with_id(IObuff, (char *)msg_id, "bufwrite", NULL, 0, false, true, false);
   } else {
     msg_outtrans(msg_may_trunc(false, IObuff), 0, false);
   }
@@ -152,11 +157,42 @@ static void filemess(buf_T *buf, char *name, char *s, const char *msg_id)
   msg_scrolled_ign = false;
 }
 
-/// Shows the "busy" message for writing file `name`, as a progress-message. #39280
-/// Caller must end the progress by emitting a non-"running" status to the same `msg_id`.
-void filemess_progress(buf_T *buf, char *name, const char *msg_id)
+/// Shows file `name` before writing it, as a "bufwrite" message with `msg_id`, which buf_write()
+/// replaces when done (or with a progress-message, if slow).
+void filemess_bufwrite(buf_T *buf, char *name, const char *msg_id)
 {
   filemess(buf, name, "", msg_id);
+}
+
+/// If a file read/write is slower than this, emit a progress-message.
+uint64_t slow_io_ns(void)
+{
+  // XXX: combine v:testing + $NVIM_TEST. this is a shitty hack but i dont want another gd flag.
+  return nvim_testing && get_vim_var_nr(VV_TESTING) ? 0 : NS_PER_SEC / 2;
+}
+
+/// Shows the progress-message of a slow readfile(). Locks `curbuf` so Progress handlers cannot
+/// accidentally unload it while it is loading.
+static char *readfile_progress(char *s, char *msg_id, char *status, int percent, bool hist)
+{
+  buf_T *buf = curbuf;
+  buf->b_locked++;
+  char *rv = msg_progress(s, msg_id, status, percent, 0, hist, s != NULL, false);
+  buf->b_locked--;
+  return rv;
+}
+
+/// @return true if `fname` is (still) equivalent to curbuf file, eg "./f" if `b_fname` is now "f".
+static bool is_curbuf_fname(const char *fname)
+{
+  if (fname == NULL) {
+    return curbuf->b_fname == NULL;
+  }
+  // Resolve even if unchanged: after a raw chdir, a relative name is another file.
+  char *ffname = fix_fname(fname);  // Like `b_ffname`.
+  bool same = !otherfile(ffname);
+  xfree(ffname);
+  return same;
 }
 
 /// Read lines from file "fname" into the buffer after line "from".
@@ -202,6 +238,7 @@ int readfile(char *fname, char *sfname, linenr_T from, linenr_T lines_to_skip,
   linenr_T lnum = from;
   char *ptr = NULL;              // pointer into read buffer
   char *buffer = NULL;           // read buffer
+  size_t buffer_size = 0;        // allocated size of "buffer"
   char *new_buffer = NULL;       // init to shut up gcc
   char *line_start = NULL;       // init to shut up gcc
   int wasempty;                         // buffer was empty before reading
@@ -254,7 +291,7 @@ int readfile(char *fname, char *sfname, linenr_T from, linenr_T lines_to_skip,
   pos_T orig_start;
   buf_T *old_curbuf;
   char *old_b_ffname;
-  char *old_b_fname;
+  char *old_b_fname = NULL;
   int using_b_ffname;
   int using_b_fname;
   static char *msg_is_a_directory = N_("is a directory");
@@ -283,9 +320,15 @@ int readfile(char *fname, char *sfname, linenr_T from, linenr_T lines_to_skip,
   // point to one of these values.
   old_curbuf = curbuf;
   old_b_ffname = curbuf->b_ffname;
-  old_b_fname = curbuf->b_fname;
   using_b_ffname = (fname == curbuf->b_ffname) || (sfname == curbuf->b_ffname);
   using_b_fname = (fname == curbuf->b_fname) || (sfname == curbuf->b_fname);
+  // Continue with a copy of `b_fname`: a CWD round trip (e.g. ctx_switch enters a :bcd dir) may
+  // reallocate or re-shorten `b_fname`.
+  if (curbuf->b_fname != NULL) {
+    old_b_fname = xstrdup(curbuf->b_fname);
+    fname = fname == curbuf->b_fname ? old_b_fname : fname;
+    sfname = sfname == curbuf->b_fname ? old_b_fname : sfname;
+  }
 
   // don't display the file info for another buffer now
   need_fileinfo = false;
@@ -487,8 +530,7 @@ int readfile(char *fname, char *sfname, linenr_T from, linenr_T lines_to_skip,
         if (curbuf != old_curbuf
             || (using_b_ffname
                 && (old_b_ffname != curbuf->b_ffname))
-            || (using_b_fname
-                && (old_b_fname != curbuf->b_fname))) {
+            || (using_b_fname && !is_curbuf_fname(old_b_fname))) {
           emsg(_(e_auchangedbuf));
           goto theend;
         }
@@ -560,7 +602,7 @@ int readfile(char *fname, char *sfname, linenr_T from, linenr_T lines_to_skip,
     if (!read_stdin
         && (curbuf != old_curbuf
             || (using_b_ffname && (old_b_ffname != curbuf->b_ffname))
-            || (using_b_fname && (old_b_fname != curbuf->b_fname)))) {
+            || (using_b_fname && !is_curbuf_fname(old_b_fname)))) {
       emsg(_(e_auchangedbuf));
       if (!read_buffer) {
         close(fd);
@@ -665,7 +707,7 @@ int readfile(char *fname, char *sfname, linenr_T from, linenr_T lines_to_skip,
     // (cd for example) if it invalidates fname or sfname.
     if (!read_stdin && (curbuf != old_curbuf
                         || (using_b_ffname && (old_b_ffname != curbuf->b_ffname))
-                        || (using_b_fname && (old_b_fname != curbuf->b_fname))
+                        || (using_b_fname && !is_curbuf_fname(old_b_fname))
                         || (fd = os_open(fname, O_RDONLY, 0)) < 0)) {
       no_wait_return--;
       msg_scroll = msg_save;
@@ -682,11 +724,19 @@ int readfile(char *fname, char *sfname, linenr_T from, linenr_T lines_to_skip,
   // Autocommands may add lines to the file, need to check if it is empty
   wasempty = (curbuf->b_ml.ml_flags & ML_EMPTY);
 
-  if (!recoverymode && !filtering && !(flags & READ_DUMMY) && !silent) {
-    if (!read_stdin && !read_buffer) {
-      filemess(curbuf, sfname, "", NULL);
-    }
+  // `silent` ('shortmess=F') skips file msg, but not the progress-message of a slow read.
+  const bool show_msg = !recoverymode && !filtering && !(flags & READ_DUMMY)
+                        && !read_stdin && !read_buffer && msg_silent == 0;
+  if (show_msg && !silent) {
+    filemess(curbuf, sfname, "", NULL);
   }
+
+  // Slow read: progress-message id, and last shown percent.
+  char msg_id[MAXPATHL + 32];
+  fname_msg_id(msg_id, sizeof(msg_id), "nvim.bufread", curbuf, sfname);
+  bool progress = false;
+  int percent = -1;  // -1: unknown size (fifo).
+  const uint64_t read_start = os_hrtime();
 
   msg_scroll = false;                   // overwrite the file message
 
@@ -911,9 +961,8 @@ retry:
     // up to max_unsigned characters (and other things).
     {
       if (!skip_read) {
-        // Use buffer >= 64K.  Add linerest to double the size if the
-        // line gets very long, to avoid a lot of copying. But don't
-        // read more than 1 Mbyte at a time, so we can be interrupted.
+        // Read at least 64K plus the partial line length, but not more
+        // than 1 Mbyte at a time, so we can be interrupted.
         size = MIN(0x10000 + linerest, 0x100000);
       }
 
@@ -928,21 +977,32 @@ retry:
         *ptr = NL;  // split line by inserting a NL
         size = 1;
       } else if (!skip_read) {
-        for (; size >= 10; size /= 2) {
-          new_buffer = verbose_try_malloc((size_t)size + (size_t)linerest + 1);
-          if (new_buffer) {
+        size_t need = (size_t)size + (size_t)linerest + 1;
+        if (need > buffer_size) {
+          size_t alloc_size = MAX(need, buffer_size * 2);
+          new_buffer = try_malloc(alloc_size);
+          if (new_buffer == NULL) {
+            for (; size >= 10; size /= 2) {
+              alloc_size = (size_t)size + (size_t)linerest + 1;
+              new_buffer = verbose_try_malloc(alloc_size);
+              if (new_buffer) {
+                break;
+              }
+            }
+          }
+          if (new_buffer == NULL) {
+            error = true;
             break;
           }
+          if (linerest) {         // copy characters from the previous buffer
+            memmove(new_buffer, ptr - linerest, (size_t)linerest);
+          }
+          xfree(buffer);
+          buffer = new_buffer;
+          buffer_size = alloc_size;
+        } else if (linerest && ptr - linerest != buffer) {
+          memmove(buffer, ptr - linerest, (size_t)linerest);
         }
-        if (new_buffer == NULL) {
-          error = true;
-          break;
-        }
-        if (linerest) {         // copy characters from the previous buffer
-          memmove(new_buffer, ptr - linerest, (size_t)linerest);
-        }
-        xfree(buffer);
-        buffer = new_buffer;
         ptr = buffer + linerest;
         line_start = buffer;
 
@@ -1637,6 +1697,20 @@ rewind_retry:
       size = -1;
     }
     linerest = (ptr - line_start);
+
+    // Slow read: show a progress-message (with updated %).
+    if (show_msg && (progress || os_hrtime() - read_start > slow_io_ns())) {
+      FileInfo info;
+      const uint64_t total = os_fileinfo_fd(fd, &info) ? os_fileinfo_size(&info) : 0;
+      const int pct = total > 0 ? (int)MIN((uint64_t)filesize * 100 / total, 100) : -1;
+      if (!progress || pct != percent) {
+        progress = true;
+        percent = pct;
+        add_quoted_fname(IObuff, IOSIZE, curbuf, sfname);
+        readfile_progress(IObuff, msg_id, "running", percent, false);
+      }
+    }
+
     os_breakcheck();
   }
 
@@ -1752,6 +1826,9 @@ failed:
     }
 
     if (got_int) {
+      if (progress) {
+        readfile_progress(NULL, msg_id, "cancel", -1, false);
+      }
       if (!(flags & READ_DUMMY)) {
         filemess(curbuf, sfname, _(e_interr), NULL);
         if (newfile) {
@@ -1835,7 +1912,9 @@ failed:
         if (msg_col > 0) {
           msg_putchar('\r');  // overwrite previous message
         }
-        p = (uint8_t *)msg_trunc(IObuff, false, 0);
+        p = (uint8_t *)(progress
+                        ? readfile_progress(IObuff, msg_id, error ? "failed" : "success", -1, true)
+                        : msg_trunc(IObuff, false, 0));
       }
 
       if (read_stdin || read_buffer || restart_edit != 0
@@ -1848,6 +1927,8 @@ failed:
         set_keep_msg((char *)p, 0);
       }
       msg_scrolled_ign = false;
+    } else if (progress) {
+      readfile_progress(NULL, msg_id, error ? "failed" : "success", -1, false);
     }
 
     // with errors writing the file requires ":w!"
@@ -1937,6 +2018,7 @@ failed:
       msg_scroll = m;
     }
     if (aborting()) {       // autocmds may abort script processing
+      xfree(old_b_fname);
       return FAIL;
     }
   }
@@ -1952,6 +2034,7 @@ theend:
     curbuf->b_ml.ml_mfp->mf_dirty = MF_DIRTY_YES;
   }
 
+  xfree(old_b_fname);
   return retval;
 }
 
@@ -2185,6 +2268,17 @@ void add_quoted_fname(char *const ret_buf, const size_t bufsize, const buf_T *co
   xstrlcpy(ret_buf + len, "\" ", bufsize - len);
 }
 
+/// Sets progress-message id of reading/writing file `fname`, e.g. `nvim.bufread "foo.txt"`.
+/// Call this once per read/write, so its messages share a msg-id.
+void fname_msg_id(char *msg_id, size_t size, const char *prefix, const buf_T *buf,
+                  const char *fname)
+  FUNC_ATTR_NONNULL_ARG(1, 3)
+{
+  size_t len = (size_t)snprintf(msg_id, size, "%s ", prefix);
+  add_quoted_fname(msg_id + len, size - len, buf, fname);
+  msg_id[strlen(msg_id) - 1] = NUL;  // add_quoted_fname() appends a space, for display only.
+}
+
 /// Append message for text mode to IObuff.
 ///
 /// @param eol_type line ending type
@@ -2386,8 +2480,7 @@ bool shorten_buf_fname(buf_T *buf, char *dirname, int force)
   char *p = path_shorten_fname(buf->b_ffname, dirname);
   bool shorten = p != NULL && *p != NUL;
   if (shorten && buf->b_sfname != NULL && strcmp(p, buf->b_sfname) == 0) {
-    // Same name: keep the allocation. Callers (readfile()) alias `b_fname` across autocommands and
-    // check the pointer to detect a rename. Very cool... #41454
+    // Same name: keep the allocation. Callers alias `b_fname` across autocmds. Very cool... #41454
     return false;
   }
 
@@ -2407,24 +2500,77 @@ bool shorten_buf_fname(buf_T *buf, char *dirname, int force)
   return changed;
 }
 
-/// Shortens filenames for all buffers. Schedules a statusline redraw if any name changed.
+/// Rebases a relative filename, kept "as-typed" (e.g. a symlink path, |cpo-~|), from `old_dir` onto
+/// `dirname`: "f" in "/a" => "a/f" in "/".
+///
+/// @return  True if `b_fname` changed.
+static bool rebase_buf_fname(buf_T *buf, const char *old_dir, char *dirname)
+{
+  if (buf->b_sfname == NULL || buf->b_fname != buf->b_sfname || bt_nofilename(buf)
+      || path_with_url(buf->b_sfname) || path_is_absolute(buf->b_sfname)) {
+    return false;
+  }
+  char *full = concat_fnames_realloc(xstrdup(old_dir), buf->b_sfname, true);
+  simplify_filename(full);
+  char *p = path_shorten_fname(full, dirname);
+  char *new_fname = xstrdup(p != NULL && *p != NUL ? p : full);
+  xfree(full);
+  if (strcmp(new_fname, buf->b_sfname) == 0) {
+    xfree(new_fname);  // Keep the allocation (see shorten_buf_fname()).
+    return false;
+  }
+  xfree(buf->b_sfname);
+  buf->b_sfname = new_fname;
+  buf->b_fname = new_fname;
+  return true;
+}
+
+/// Shortens filenames for all(!) buffers: formats absolute filenames as relative to CWD, rebases
+/// "as-typed" names from the previous CWD (unless `force`).
+///
+/// Call refresh_cwd() first, unless Nvim just changed CWD, else `globaldir` misses a "raw" chdir.
+/// Schedules a statusline redraw if any name changed.
+///
+/// @param force  Also recompute names kept as typed from their full name (see shorten_buf_fname()).
 void shorten_fnames(int force)
 {
   char dirname[MAXPATHL];
   bool changed = false;
 
-  os_dirname(dirname, MAXPATHL);
+  bool known = os_dirname(dirname, MAXPATHL) == OK;  // Else names become absolute.
+  bool dir_changed = !known || strcmp(dirname, fnames_dir) != 0;
+  // Names kept "as-typed" are relative to the previous CWD.
+  bool rebase = !force && dir_changed && *fnames_dir != NUL;
   FOR_ALL_BUFFERS(buf) {
+    if (rebase) {
+      changed |= rebase_buf_fname(buf, fnames_dir, dirname);
+    }
     changed |= shorten_buf_fname(buf, dirname, force);
 
     // Always make the swap file name a full path, a "nofile" buffer may
     // also have a swap file.
     mf_fullname(buf->b_ml.ml_mfp);
   }
+  if (dir_changed) {
+    xstrlcpy(fnames_dir, known ? dirname : "", MAXPATHL);
+    fnames_gen++;
+  }
   if (changed) {
     status_redraw_all();
     redraw_tabline = true;
   }
+}
+
+/// Whether buffer names are relative to `cwd`: false after a raw chdir (see refresh_cwd()).
+bool fnames_relative_to(const char *cwd)
+{
+  return strcmp(cwd, fnames_dir) == 0;
+}
+
+/// Changes whenever Nvim changes CWD (see shorten_fnames()).
+unsigned fnames_dir_gen(void)
+{
+  return fnames_gen;
 }
 
 /// Get new filename ended by given extension.
@@ -2717,7 +2863,9 @@ static int rename_with_tmp(const char *const from, const char *const to)
         }
         // Strange, the second step failed.  Try moving the
         // file back and return failure.
-        os_rename(tempname, from);
+        if (os_rename(tempname, from) != OK) {
+          ELOG("failed to restore %s, file is at: %s", from, tempname);
+        }
         return -1;
       }
       // If it fails for one temp name it will most likely fail
@@ -2766,14 +2914,13 @@ int vim_rename(const char *from, const char *to)
     return rename_with_tmp(from, to);
   }
 
-  // Delete the "to" file, this is required on some systems to make the
-  // os_rename() work, on other systems it makes sure that we don't have
-  // two files when the os_rename() fails.
-
-  os_remove(to);
-
-  // First try a normal rename, return if it works.
+  // First try a normal rename without removing "to".
   if (os_rename(from, to) == OK) {
+    return 0;
+  }
+
+  // Retry after removing "to", e.g. when renaming a directory over a file.
+  if (os_remove(to) == 0 && os_rename(from, to) == OK) {
     return 0;
   }
 
@@ -3193,7 +3340,7 @@ void buf_reload(buf_T *buf, int orig_mode, bool reload_options)
   if (p_ur < 0 || curbuf->b_ml.ml_line_count <= p_ur) {
     // Save all the text, so that the reload can be undone.
     // Sync first so that this is a separate undo-able action.
-    u_sync(false);
+    u_sync(curbuf, false);
     saved = u_savecommon(curbuf, 0, curbuf->b_ml.ml_line_count + 1, 0, true);
     flags |= READ_KEEP_UNDO;
   }
@@ -3271,6 +3418,7 @@ void buf_reload(buf_T *buf, int orig_mode, bool reload_options)
   curwin->w_cursor = old_cursor;
   check_cursor(curwin);
   update_topline(curwin);
+  check_lnums(false);
   curbuf->b_keep_filetype = false;
 
   // Update folds unless they are defined manually.

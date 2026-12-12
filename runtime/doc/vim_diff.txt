@@ -4,6 +4,7 @@
                             NVIM REFERENCE MANUAL
 
 
+==============================================================================
 Differences between Nvim and Vim                               *vim-differences*
 
 Nvim differs from Vim in many ways, although editor and Vimscript (not
@@ -149,7 +150,6 @@ you never want any default mappings, call |:mapclear| early in your config.
 - <C-W> |i_CTRL-W-default|
 - <C-L> |CTRL-L-default|
 - & |&-default|
-- - |dir-mappings|
 - @ |v_@-default|
 - # |v_#-default|
 - * |v_star-default|
@@ -337,6 +337,8 @@ Commands:
 - |:uptime|
 
 Editor:
+- Tempfiles |tempname()| share a common root amongst all Nvim sessions for the
+  current user.
 - |ins-repeat| replays the full Insert session, including cursor-moves:
   "iab<Left>c<Esc>." produces "acb", not "c".
 - |visual-repeat| is "semantic" instead of "fixed-size". If you prefer Vim's
@@ -437,6 +439,7 @@ Options:
 - 'guicursor'   works in the terminal (TUI)
 - 'inccommand'  shows interactive results for |:substitute|-like commands
                 and |:command-preview| commands
+- 'isident'     does not affect environment variable name parsing. |expr-env|
 - 'jumpoptions'
     - "view" tries to restore |mark-view| when moving through the |jumplist|,
       |changelist|, |alternate-file|, and |mark-motions|.
@@ -510,6 +513,7 @@ TUI:
 - Start Nvim with 'verbose' level 3 to show terminal capabilities: >
         nvim -V3
 <
+
                         *'term'* *E529* *E530* *E531*
 - 'term' reflects the terminal type derived from |$TERM| and other environment
   checks.  Use `:echo &term` to get its value. For debugging only; not
@@ -527,7 +531,6 @@ TUI:
   uses one or the other, it does not attempt to merge the two.
 
 UI/Display:
-- |Visual| selection highlights the character at cursor. |visual-use|
 - messages: When showing messages longer than 'cmdheight', only
   scroll the message lines, not the entire screen. The
   separator line is decorated by |hl-MsgSeparator| and
@@ -562,6 +565,7 @@ These Nvim features were later integrated into Vim.
 - |vim-tutor-mode|
 - Lua: `require()` also searches for modules in 'runtimepath'.
 - Lua: vim.g, vim.w, vim.b, vim.t, vim.v, vim.fn, vim.call()
+- |Visual| selection highlights the character at cursor. |visual-use|
 
 ==============================================================================
 Other changes                                            *nvim-changed*
@@ -620,6 +624,8 @@ Additional differences:
 - Some errors make ShaDa code keep temporary file in-place for user to decide
   what to do with it.  Vim deletes temporary file in these cases.
   |shada-error-handling|
+- A damaged ShaDa file (e.g. truncated by a crash) is repaired on the next
+  write and keeps any valid entries.  |shada-error-handling|
 - ShaDa file keeps search direction (|v:searchforward|), viminfo does not.
 
 |printf()| returns something meaningful when used with `%p` argument: in Vim
@@ -690,6 +696,8 @@ Marks:
   being undone; the mark shifts with the text it was moved to, the same as a
   mark the change never touched. Vim restores its old (wrong) position. Marks
   moved by the change itself are still restored.
+- An operator on a target that creates a Visual selection ("cgn") does not
+  change |'<| |'>|. |gv|
 
 Motion:
 - The |jumplist| avoids useless/phantom jumps.
@@ -739,6 +747,7 @@ These legacy Vim features are not yet implemented:
 - *'guitablabel'* *'gtl'*
 - *'guitabtooltip'* *'gtt'*
 - *'mouseshape'* *'mouses'*
+- *quote~* *<Drop>*
 
 ==============================================================================
 Removed legacy features                                  *nvim-removed*
@@ -837,8 +846,9 @@ Options:
 - *'ed'* *'edcompatible'* *'noed'* *'noedcompatible'*
 - 'encoding' ("utf-8" is always used)
 - esckeys
-- 'guioptions' "t" flag was removed
 - *'guifontset'* *'gfs'* (Use 'guifont' instead.)
+- *'guiheadroom* *'ghr'*
+- 'guioptions' "t" flag was removed
 - *'guipty'* (Nvim uses pipes and PTYs consistently on all platforms.)
 - 'highlight' (Names of builtin |highlight-groups| cannot be changed.)
 - *'hkmap'* *'hk'* use `set keymap=hebrew` instead.

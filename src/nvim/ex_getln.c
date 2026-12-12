@@ -138,7 +138,6 @@ typedef struct {
   // mouse drag and release events are ignored, unless they are
   // preceded with a mouse down event
   bool ignore_drag_release;
-  bool break_ctrl_c;
   expand_T xpc;
   OptInt *b_im_ptr;
   buf_T *b_im_ptr_buf;  ///< buffer where b_im_ptr is valid
@@ -475,7 +474,6 @@ static void may_do_incsearch_highlighting(int firstc, int count, incsearch_state
 
     // if interrupted while searching, behave like it failed
     if (got_int) {
-      vpeekc();               // remove <C-C> from input stream
       got_int = false;              // don't abandon the command line
       found = 0;
     } else if (char_avail()) {
@@ -538,6 +536,7 @@ static void may_do_incsearch_highlighting(int firstc, int count, incsearch_state
   } else if (found != 0) {
     curwin->w_cursor = end_pos;
     curwin->w_valid_cursor = end_pos;  // mark as valid for cmdline_show redraw
+    set_topline_valid(curwin);
   }
 
   msg_starthere();
@@ -716,9 +715,9 @@ static uint8_t *command_line_enter(int firstc, int count, int indent, bool clear
     CLEAR_FIELD(ccline);
   }
 
+  s->state.prompt = s->firstc == '@' || s->firstc == -1;  // input(), prompt_for_input()
   if (s->firstc == -1) {
     s->firstc = NUL;
-    s->break_ctrl_c = true;
   }
 
   init_ccline(s->firstc, s->indent);
@@ -1165,7 +1164,6 @@ static int command_line_wildchar_complete(CommandLineState *s)
 
     // if interrupted while completing, behave like it failed
     if (got_int) {
-      vpeekc();               // remove <C-C> from input stream
       got_int = false;              // don't abandon the command line
       ExpandOne(&s->xpc, NULL, NULL, 0, WILD_FREE);
       s->xpc.xp_context = EXPAND_NOTHING;
@@ -1176,7 +1174,7 @@ static int command_line_wildchar_complete(CommandLineState *s)
     if (res == OK && s->xpc.xp_numfiles > ((wim_noselect || wim_noinsert) ? 0 : 1)) {
       if (wim_longest) {
         bool found_longest_prefix = (ccline.cmdpos != cmdpos_before);
-        bool show_menu = p_wmnu && wim_full;
+        bool show_menu = p_wmnu && (wim_full || wim_noselect || wim_noinsert);
         if (wim_list || show_menu) {
           showmatches(&s->xpc, show_menu, wim_list, kOptWimFlagNoselect);
         } else if (!found_longest_prefix) {
@@ -1275,7 +1273,7 @@ static int command_line_execute(VimState *state, int key)
 
   if (s->c == K_EVENT || s->c == K_COMMAND || s->c == K_LUA) {
     if (s->c == K_EVENT) {
-      state_handle_k_event();
+      state_handle_k_event(s->state.prompt);
     } else if (s->c == K_COMMAND) {
       do_cmdline(NULL, getcmdkeycmd, NULL, DOCMD_NOWAIT);
     } else {
@@ -1335,17 +1333,6 @@ static int command_line_execute(VimState *state, int key)
         s->c = K_C_RIGHT; break;
       }
     }
-  }
-
-  // Ignore got_int when CTRL-C was typed here.
-  // Don't ignore it in :global, we really need to break then, e.g., for
-  // ":g/pat/normal /pat" (without the <CR>).
-  // Don't ignore it for the input() function.
-  if ((s->c == Ctrl_C)
-      && s->firstc != '@'
-      && !s->break_ctrl_c
-      && !global_busy) {
-    got_int = false;
   }
 
   // free old command line when finished moving around in the history
@@ -2570,7 +2557,7 @@ static void cmdpreview_prepare(CpInfo *cpinfo)
   cmdmod.cmod_tab = 0;           // Disable :tab modifier
   cmdmod.cmod_flags |= CMOD_NOSWAPFILE;  // Disable swap for preview buffer
 
-  u_sync(true);
+  u_sync(curbuf, true);
 }
 
 /// Restore the state of buffers and windows for command preview.
@@ -2922,18 +2909,14 @@ char *getcmdline_prompt(const int firstc, const char *const prompt, const int hl
   return ret;
 }
 
-/// Read the 'wildmode' option, fill wim_flags[].
-int check_opt_wim(void)
+/// Parse 'wildmode', updating flags only when non-NULL and the value is valid.
+int check_opt_wim(const char *value, uint8_t *flags)
 {
-  uint8_t new_wim_flags[4];
+  uint8_t new_wim_flags[4] = { 0 };
   int i;
   int idx = 0;
 
-  for (i = 0; i < 4; i++) {
-    new_wim_flags[i] = 0;
-  }
-
-  for (char *p = p_wim; *p; p++) {
+  for (const char *p = value; *p; p++) {
     // Note: Keep this in sync with opt_wim_values.
     for (i = 0; ASCII_ISALPHA(p[i]); i++) {}
     if (p[i] != NUL && p[i] != ',' && p[i] != ':') {
@@ -2972,9 +2955,9 @@ int check_opt_wim(void)
     idx++;
   }
 
-  // only when there are no errors, wim_flags[] is changed
-  for (i = 0; i < 4; i++) {
-    wim_flags[i] = new_wim_flags[i];
+  // Only when there are no errors, the flags are changed.
+  if (flags != NULL) {
+    memcpy(flags, new_wim_flags, sizeof(new_wim_flags));
   }
   return OK;
 }
@@ -3321,14 +3304,11 @@ static bool color_cmdline(CmdlineInfo *colored_ccline)
     arg.vval.v_string = xmemdupz(colored_ccline->cmdbuff, (size_t)colored_ccline->cmdlen);
   }
   // msg_start() called by e.g. :echo may shift command-line to the first column
-  // even though msg_silent is here. Two ways to workaround this problem without
-  // altering message.c: use full_screen or save and restore msg_col.
+  // even though msg_silent is here. One way to workaround this problem without
+  // altering message.c: save and restore msg_col.
   //
-  // Saving and restoring full_screen does not work well with :redraw!. Saving
-  // and restoring msg_col is neither ideal, but while with full_screen it
-  // appears shifted one character to the right and cursor position is no longer
-  // correct, with msg_col it just misses leading `:`. Since `redraw!` in
-  // callback lags this is least of the user problems.
+  // Saving and restoring msg_col is not ideal, with msg_col it just misses leading `:`.
+  // Since `redraw!` in callback lags this is least of the user problems.
   //
   // Also using TRY_WRAP because error messages may overwrite typed
   // command-line which is not expected.
@@ -4421,19 +4401,23 @@ void cmdline_init(void)
   CLEAR_FIELD(ccline);
 }
 
-/// Check value of 'cedit' and set cedit_key.
-/// Returns NULL if value is OK, error message otherwise.
-const char *did_set_cedit(optset_T *args)
+/// Validate the 'cedit' option.
+const char *validate_cedit(optset_T *args)
 {
-  if (*p_cedit == NUL) {
-    cedit_key = -1;
-  } else {
-    int n = string_to_key(p_cedit);
+  char *value = args->os_newval.data.string.data;
+  if (*value != NUL) {
+    int n = string_to_key(value);
     if (n == 0 || vim_isprintc(n)) {
       return e_invarg;
     }
-    cedit_key = n;
   }
+  return NULL;
+}
+
+/// The 'cedit' option is changed.
+const char *did_set_cedit(optset_T *args FUNC_ATTR_UNUSED)
+{
+  cedit_key = *p_cedit == NUL ? -1 : string_to_key(p_cedit);
   return NULL;
 }
 
@@ -4481,8 +4465,8 @@ static int open_cmdwin(void)
     beep_flush();
     return K_IGNORE;
   }
-  // Already open (also guarded in `vim._core.cmdwin`, but check here to avoid scheduling).
-  if (cmdwin_buf != NULL) {
+  // Already open in curtab (guarded in `vim._core.cmdwin`, but check here to avoid scheduling).
+  if (cmdwin_in_curtab()) {
     beep_flush();
     return K_IGNORE;
   }
@@ -4513,6 +4497,21 @@ bool is_in_cmdwin(void)
   FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT
 {
   return bt_cmdwin(curbuf) && get_cmdline_type() == NUL;
+}
+
+/// @return true if the cmdwin is shown in the current tabpage.
+bool cmdwin_in_curtab(void)
+  FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT
+{
+  if (cmdwin_buf == NULL) {
+    return false;
+  }
+  FOR_ALL_WINDOWS_IN_TAB(wp, curtab) {
+    if (wp->w_buffer == cmdwin_buf) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /// Get script string

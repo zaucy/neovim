@@ -20,6 +20,14 @@ function vim.api.nvim__buf_debug_extmarks(buf, keys, dot) end
 
 --- WARNING: This feature is experimental/unstable.
 ---
+--- Enables (or disables) the `_on_conceal` decoration providers for `buf`: measuring a row runs
+--- them first, so rows not yet drawn are measured concealed. Each enable needs one disable.
+--- @param buf integer
+--- @param enabled boolean
+function vim.api.nvim__buf_set_conceal_provider(buf, enabled) end
+
+--- WARNING: This feature is experimental/unstable.
+---
 --- @param buf integer
 --- @return table<string,any>
 function vim.api.nvim__buf_stats(buf) end
@@ -40,9 +48,9 @@ function vim.api.nvim__cmdwin_set(type, buf) end
 --- @param index integer Completion candidate index
 --- @param opts vim.api.keyset.complete_set? Optional parameters.
 --- - info: (string) info text.
---- @return table<string,number> # Dict containing these keys:
---- - winid: (number) floating window id
---- - bufnr: (number) buffer id in floating window
+--- @return table<string,integer> # Dict containing these keys:
+--- - winid: (integer) floating window id
+--- - bufnr: (integer) buffer id in floating window
 function vim.api.nvim__complete_set(index, opts) end
 
 --- WARNING: This feature is experimental/unstable.
@@ -121,12 +129,6 @@ function vim.api.nvim__invalidate_glyph_cache() end
 
 --- WARNING: This feature is experimental/unstable.
 ---
---- Returns true if a multicursor cascade is in-progress.
---- @return boolean
-function vim.api.nvim__mcursor_cascading() end
-
---- WARNING: This feature is experimental/unstable.
----
 --- Get the properties for namespace
 ---
 --- @param ns_id integer Namespace
@@ -144,7 +146,14 @@ function vim.api.nvim__ns_set(ns_id, opts) end
 
 --- WARNING: This feature is experimental/unstable.
 ---
---- Instruct Nvim to redraw various components.
+--- @param name string
+--- @param value any
+--- @return any
+function vim.api.nvim__option_to_object(name, value) end
+
+--- WARNING: This feature is experimental/unstable.
+---
+--- Redraw various components. Unlike `:redraw`, doesn't dismiss messages.
 ---
 ---
 --- @see `:help :redraw`
@@ -197,6 +206,14 @@ function vim.api.nvim__stats() end
 --- @param str string
 --- @return any
 function vim.api.nvim__unpack(str) end
+
+--- WARNING: This feature is experimental/unstable.
+---
+--- Gets `win_is_bottom()`.
+---
+--- @param win integer
+--- @return boolean
+function vim.api.nvim__win_is_bottom(win) end
 
 --- @deprecated
 --- @param buffer integer
@@ -398,7 +415,7 @@ function vim.api.nvim_buf_get_changedtick(buf) end
 ---
 --- @param buf integer Buffer id, or 0 for current buffer
 --- @param opts vim.api.keyset.get_commands? Optional parameters. Currently not used.
---- @return vim.api.keyset.command_info # Map of maps describing commands.
+--- @return table<string,vim.api.keyset.command_info> # Map of maps describing commands.
 function vim.api.nvim_buf_get_commands(buf, opts) end
 
 --- Gets the position (0-indexed) of an `extmark`.
@@ -499,7 +516,7 @@ function vim.api.nvim_buf_get_keymap(buf, mode) end
 --- @param start integer First line index
 --- @param end_ integer Last line index, exclusive
 --- @param strict_indexing boolean Whether out-of-bounds should be an error.
---- @return string[] # Array of lines, or empty array for unloaded buffer.
+--- @return string[] # Lines, or empty array for unloaded buffer. |api-lines|
 function vim.api.nvim_buf_get_lines(buf, start, end_, strict_indexing) end
 
 --- Returns a `(row,col)` tuple representing the position of the named mark.
@@ -564,7 +581,7 @@ function vim.api.nvim_buf_get_option(buffer, name) end
 --- @param end_row integer Last line index, inclusive
 --- @param end_col integer Ending column (byte offset) on last line, exclusive
 --- @param opts vim.api.keyset.empty? Optional parameters. Currently unused.
---- @return string[] # Array of lines, or empty array for unloaded buffer.
+--- @return string[] # Lines (|api-lines| binary mode), or empty array for unloaded buffer.
 function vim.api.nvim_buf_get_text(buf, start_row, start_col, end_row, end_col, opts) end
 
 --- Gets a buffer-scoped (b:) variable.
@@ -619,11 +636,12 @@ function vim.api.nvim_buf_line_count(buf) end
 --- @param line integer Line where to place the mark, 0-based. `api-indexing`
 --- @param col integer Column where to place the mark, 0-based. `api-indexing`
 --- @param opts vim.api.keyset.set_extmark? Optional parameters:
---- - conceal: (boolean|string)
----     - string: Single char or empty string, enables conceal similar to `:syn-conceal`.
----       Non-empty char is used as `:syn-cchar`. Highlighted with "hl_group" if
----       defined, else defaults to `hl-Conceal`.
----     - boolean: true is equivalent to "", false removes any existing conceal.
+--- - conceal: (boolean|string) Conceals the range ("extmark-conceal") like
+---   `:syn-conceal`: a single char behaves like `:syn-cchar` (highlighted with
+---   "hl_group", default `hl-Conceal`); empty string or `true` conceals without
+---   cchar; `false` reveals text that lower-priority conceal hides. Lines 'wrap' at
+---   their (non-ephemeral) concealed width (takes precedence over legacy
+---   `:syn-conceal`, `matchadd()`).
 --- - conceal_lines: (string) Line-level conceal. When set to an empty string (other
 ---   values reserved for future use), the lines in the extmark range are not drawn;
 ---   the next non-concealed line is drawn in their place. Requires 'conceallevel' >=
@@ -655,7 +673,7 @@ function vim.api.nvim_buf_line_count(buf) end
 ---   false, the extmark is deleted instead.
 --- - line_hl_group: Highlight group used for the whole line.
 --- - number_hl_group: Highlight group used for the number column.
---- - priority: Priority of the highlight group, sign attribute or virtual text. For
+--- - priority: Priority of the highlight group(s), sign attribute or virtual text. For
 ---   virtual text, the highest-priority item is drawn last. For example treesitter
 ---   highlighting uses a value of 100.
 --- - right_gravity: (boolean, default: true) Indicates which direction the extmark
@@ -696,7 +714,8 @@ function vim.api.nvim_buf_line_count(buf) end
 ---   hidden because of scrolling with 'nowrap' or 'smoothscroll'. Currently only
 ---   affects "overlay" virt_text.
 --- - virt_text_pos: Position of virtual text:
----   - "eol": Right after EOL character (default).
+---   - "eol": One cell after the line text or its displayed 'listchars' EOL character
+---     (default).
 ---   - "eol_right_align": Display right-aligned in the window unless the virtual text
 ---     is longer than the space available. If the virtual text is too long, it is
 ---     truncated to fit in the window after the EOL character. If the line is
@@ -729,7 +748,7 @@ function vim.api.nvim_buf_set_keymap(buf, mode, lhs, rhs, opts) end
 --- or delete the last line use start=-2 and end=-1.
 ---
 --- To insert lines at a given index, set `start` and `end` to the same index.
---- To delete a range of lines, set `replacement` to an empty array.
+--- To delete a range of lines, set `lines` to an empty array.
 ---
 --- Out-of-bounds indices are clamped to the nearest valid value, unless
 --- `strict_indexing` is set.
@@ -740,8 +759,8 @@ function vim.api.nvim_buf_set_keymap(buf, mode, lhs, rhs, opts) end
 --- @param start integer First line index
 --- @param end_ integer Last line index, exclusive
 --- @param strict_indexing boolean Whether out-of-bounds should be an error.
---- @param replacement string[] Array of lines to use as replacement
-function vim.api.nvim_buf_set_lines(buf, start, end_, strict_indexing, replacement) end
+--- @param lines string|string[] List of lines `api-lines`, or a multiline String `api-string`: `"a\nb\n"` => `{ "a", "b" }`.
+function vim.api.nvim_buf_set_lines(buf, start, end_, strict_indexing, lines) end
 
 --- Sets a named mark in the given buffer, all marks are allowed
 --- file/uppercase, visual, last change, etc. See `mark-motions`.
@@ -785,7 +804,7 @@ function vim.api.nvim_buf_set_option(buffer, name, value) end
 ---
 --- To insert text at a given `(row, column)` location, use `start_row = end_row
 --- = row` and `start_col = end_col = col`. To delete the text in a range, use
---- `replacement = {}`.
+--- `text = {}`.
 ---
 --- Note:
 --- Prefer |nvim_buf_set_lines()| (for performance) to add or delete entire lines.
@@ -797,8 +816,9 @@ function vim.api.nvim_buf_set_option(buffer, name, value) end
 --- @param start_col integer Starting column (byte offset) on first line
 --- @param end_row integer Last line index, inclusive
 --- @param end_col integer Ending column (byte offset) on last line, exclusive
---- @param replacement string[] Array of lines to use as replacement
-function vim.api.nvim_buf_set_text(buf, start_row, start_col, end_row, end_col, replacement) end
+--- @param text string|string[] List of lines (`api-lines` binary mode), or a multiline String
+--- `api-string`: `"a\nb"` => `{ "a", "b" }`, `"a\n"` => `{ "a", "" }`.
+function vim.api.nvim_buf_set_text(buf, start_row, start_col, end_row, end_col, text) end
 
 --- Sets a buffer-scoped (b:) variable
 ---
@@ -846,8 +866,21 @@ function vim.api.nvim_call_function(fn, args) end
 --- To write data to the `TUI` host terminal, see `nvim_ui_send()`.
 ---
 --- @param chan integer Channel id
---- @param data string Data to write. 8-bit clean: may contain NUL bytes.
+--- @param data string Data to write. `api-string`
 function vim.api.nvim_chan_send(chan, data) end
+
+--- Sets channel properties.
+---
+--- @param chan integer Channel id, or 0 for current (RPC) channel.
+--- @param config vim.api.keyset.chan_set Properties:
+--- - addr: (string) Address the peer uses to reach this server. Client-side hint, for when the
+---   peer is on another system and can't directly reach `serverlist()` addresses (e.g.
+---   a `remote-ssh` tunnel). `:restart` emits this to reconnect remote UIs.
+--- - detach: (boolean, default: true) Closing the channel does not self-exit Nvim. Nvim
+---   self-exits when the last `detach=false` `RPC` channel closes. See also `:detach!`.
+--- - trust: (boolean, default: true) Trust the peer: allow its incoming `RPC` `API` calls. Set
+---   to false for untrusted (remote) peers.
+function vim.api.nvim_chan_set(chan, config) end
 
 --- Clears all autocommands matching the {opts} query. To delete autocmds see `nvim_del_autocmd()`.
 ---
@@ -1167,8 +1200,8 @@ function vim.api.nvim_eval(expr) end
 ---
 --- @param str string Statusline string (see 'statusline').
 --- @param opts vim.api.keyset.eval_statusline? Optional parameters.
---- - fillchar: (string) Character to fill blank spaces in the statusline (see
----                      'fillchars'). Treated as single-width even if it isn't.
+--- - fillchar: (string) Single-width character to fill blank spaces
+---                      in the statusline (see 'fillchars').
 --- - highlights: (boolean) Return highlight information.
 --- - maxwidth: (number) Maximum width of statusline.
 --- - use_statuscol_lnum: (number) Evaluate statuscolumn for this line number instead of statusline.
@@ -1301,17 +1334,20 @@ function vim.api.nvim_get_autocmds(opts) end
 
 --- Gets information about a channel.
 ---
---- See `nvim_list_uis()` for an example of how to get channel info.
+--- The docs for `nvim_list_uis()` show an example.
 ---
---- @param chan integer channel_id, or 0 for current channel
+--- @param chan integer Channel id, or 0 for current (RPC) channel
 --- @return table<string,any> # Channel info dict with these keys:
---- - "id"       Channel id.
+--- - "addr"     (optional) Address the peer/client uses to reach this server. |nvim_chan_set()|
 --- - "argv"     (optional) Job arguments list.
---- - "stream"   Stream underlying the channel.
----      - "stdio"      stdin and stdout of this Nvim instance
----      - "stderr"     stderr of this Nvim instance
----      - "socket"     TCP/IP socket or named pipe
----      - "job"        Job with communication over its stdio.
+--- - "buf"      (optional) Buffer connected to |terminal| instance.
+--- - "buffer"   (optional) Deprecated alias for `buf`.
+--- - "client"   (optional) Info about the peer (client on the other end of the channel), as set
+---              by |nvim_set_client_info()|.
+--- - "detach"   (optional) Closing the |RPC| channel does not exit Nvim. |nvim_chan_set()|
+--- - "exitcode" (optional) Exit code of the |terminal| process.
+--- - "id"       Channel id.
+--- - "internal" (optional) In-process channel (stream=socket).
 --- - "mode"     How data received on the channel is interpreted.
 ---      - "bytes"      Send and receive raw bytes.
 ---      - "terminal"   |terminal| instance interprets ASCII sequences.
@@ -1319,12 +1355,12 @@ function vim.api.nvim_get_autocmds(opts) end
 --- - "pty"      (optional) Name of pseudoterminal. On a POSIX system this is a device path like
 ---              "/dev/pts/1". If unknown, the key will still be present if a pty is used (e.g.
 ---              for conpty on Windows).
---- - "buf"      (optional) Buffer connected to |terminal| instance.
---- - "buffer"   (optional) Deprecated alias for `buf`.
---- - "client"   (optional) Info about the peer (client on the other end of the channel), as set
----              by |nvim_set_client_info()|.
---- - "exitcode" (optional) Exit code of the |terminal| process.
----
+--- - "stream"   Stream underlying the channel.
+---      - "stdio"      stdin and stdout of this Nvim instance
+---      - "stderr"     stderr of this Nvim instance
+---      - "socket"     TCP/IP socket or named pipe
+---      - "job"        Job with communication over its stdio.
+--- - "trust"    (optional) Trust the peer: allow its incoming |RPC| |API| calls. |nvim_chan_set()|
 function vim.api.nvim_get_chan_info(chan) end
 
 --- Returns the 24-bit RGB value of a `nvim_get_color_map()` color name or
@@ -1467,9 +1503,10 @@ function vim.api.nvim_get_keymap(mode) end
 --- not set.
 function vim.api.nvim_get_mark(name, opts) end
 
---- Gets the current mode. `mode()`
---- "blocking" is true if Nvim is waiting for input.
+--- Gets the current `mode()`. "blocking" is true if Nvim is waiting for input.
 ---
+---
+--- @see `:help state()`
 --- @return vim.api.keyset.get_mode # Dict { "mode": String, "blocking": Boolean }
 function vim.api.nvim_get_mode() end
 
@@ -1681,13 +1718,6 @@ function vim.api.nvim_list_wins() end
 --- @return any
 function vim.api.nvim_load_context(dict) end
 
---- Adds a multicursor in the given buffer.
----
---- @param buf integer Buffer handle, or 0 for current buffer
---- @param pos [integer, integer] (row, col) (1,0)-indexed cursor position (byte offset)
---- @return integer # Total number of extra cursors.
-function vim.api.nvim_mcursor(buf, pos) end
-
 --- @deprecated
 --- @param msg string
 --- @param log_level integer
@@ -1896,9 +1926,9 @@ function vim.api.nvim_out_write(str) end
 ---
 --- Doesn't check the validity of command arguments.
 ---
---- @param str string Command line string to parse. Cannot contain "\n".
+--- @param str string Command line string to parse. Cannot contain NL.
 --- @param opts vim.api.keyset.empty? Optional parameters. Reserved for future use.
---- @return vim.api.keyset.cmd # Dict containing command information, with these keys:
+--- @return vim.api.keyset.cmd_ret # Dict containing command information, with these keys:
 --- - cmd: (string) Command name.
 --- - range: (array) (optional) Command range ([<line1>] [<line2>]).
 ---                  Omitted if command doesn't accept a range.
@@ -2047,7 +2077,7 @@ function vim.api.nvim_parse_expression(expr, flags, hl) end
 --- end, { buf = 0 })
 --- ```
 ---
---- @param data string Multiline input. Lines break at LF ("\n"). May be binary (containing NUL bytes).
+--- @param data string Input text. `api-string`
 --- @param crlf boolean Also break lines at CR and CRLF.
 --- @param phase integer -1: paste in a single call (i.e. without streaming).
 --- To "stream" a paste, call `nvim_paste` sequentially with
@@ -2064,7 +2094,8 @@ function vim.api.nvim_paste(data, crlf, phase) end
 ---
 --- Compare `:put` and `p` which are always linewise.
 ---
---- @param lines string[] `readfile()`-style list of lines. `channel-lines`
+--- @param lines string|string[] Input text: List of lines (`api-lines` binary mode), or a multiline String `api-string`
+--- (split like `setreg()`).
 --- @param type string Edit behavior: any `getregtype()` result, or:
 --- - "b" `blockwise-visual` mode (may include width, e.g. "b3")
 --- - "c" `charwise` mode
@@ -2310,17 +2341,19 @@ function vim.api.nvim_set_option(name, value) end
 --- `:set`: for global-local options, both the global and local value are set
 --- unless otherwise specified with {scope}.
 ---
---- Note the options {win} and {buf} cannot be used together.
+--- Note that `win` and `buf` cannot be used together.
 ---
 --- @param name string Option name
---- @param value any New option value
+--- @param value any New option value. May be structured for dict/list options, e.g. 'formatoptions'
+--- accepts `{ 'c', 'r' }`, 'listchars' accepts `{ eol = '~' }`.
 --- @param opts vim.api.keyset.option? Optional parameters
 --- - buf: Buffer number. Used for setting buffer local option.
 --- - dry_run: (`boolean?`, default: false) If true, validates the
 ---   option value without setting it.
---- - operation: One of "set", "append", "prepend", or "remove".
----   Corresponds to `:set=`, `:set+=`, `:set^=`, and `:set-=`.
----   Default is "set".
+--- - operation: (`string?`, default: "set") One of "set", "append", "prepend", or
+---   "remove". Corresponds to `:set=`, `:set+=`, `:set^=`, and `:set-=`.
+---   With "remove", each item in a structured `value` is removed regardless of
+---   order/adjacency.
 --- - scope: One of "global" or "local". Analogous to
 --- `:setglobal` and `:setlocal`, respectively.
 --- - tab: `tab-ID` for tab-local options (currently only 'cmdheight'). Tabpage 0
@@ -2343,7 +2376,14 @@ function vim.api.nvim_set_var(name, value) end
 function vim.api.nvim_set_vvar(name, value) end
 
 --- Calculates the number of display cells occupied by `text`.
---- Control characters including [<Tab>] count as one cell.
+---
+--- The width of unprintable chars is the same as the replacement
+--- text generated by `strtrans()`, including for TAB characters.
+--- These are 2 or 4 cells for unprintable bytes, and up to 6 cells
+--- for unprintable unicode chars.
+---
+--- 'ambiwidth' option and 'display' `uhex` flag apply, as well
+--- as overrides set with `setcellwidths()`
 ---
 --- @param text string Some text
 --- @return integer # Number of cells
@@ -2405,7 +2445,7 @@ function vim.api.nvim_tabpage_set_win(tabpage, win) end
 --- Emits a "ui_send" event to all UIs with the "stdout_tty" `ui-option` set. UIs are expected to
 --- write the received data to a connected TTY if one exists.
 ---
---- @param content string Content to write to the TTY
+--- @param content string Content to write to the TTY. `api-string`
 function vim.api.nvim_ui_send(content) end
 
 --- Calls function `fn` in the context of window `win` and returns its result (may be multiple

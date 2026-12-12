@@ -209,7 +209,7 @@ static const struct nv_cmd {
   { '$',       nv_dollar,      NV_MOTION,              0 },
   { '%',       nv_percent,     NV_MOTION,              0 },
   { '&',       nv_optrans,     0,                      0 },
-  { '\'',      nv_gomark,      NV_NCH_ALW|NV_NCH_ARG|NV_JUMP, true },
+  { '\'',      nv_gomark,      NV_NCH_ALW|NV_NCH_ARG,  true },
   { '(',       nv_brace,       NV_MOTION,              BACKWARD },
   { ')',       nv_brace,       NV_MOTION,              FORWARD },
   { '*',       nv_ident,       NV_MOTION,              0 },
@@ -265,7 +265,7 @@ static const struct nv_cmd {
   { ']',       nv_brackets,    NV_NCH_ALW,             FORWARD },
   { '^',       nv_beginline,   NV_MOTION,              BL_WHITE | BL_FIX },
   { '_',       nv_lineop,      NV_MOTION,              0 },
-  { '`',       nv_gomark,      NV_NCH_ALW|NV_NCH_ARG|NV_JUMP, false },
+  { '`',       nv_gomark,      NV_NCH_ALW|NV_NCH_ARG,  false },
   { 'a',       nv_edit,        NV_NCH,                 0 },
   { 'b',       nv_bck_word,    NV_MOTION,              0 },
   { 'c',       nv_operator,    0,                      0 },
@@ -1002,6 +1002,11 @@ static void normal_finish_command(NormalState *s, CmdFrame *frame)
 
   // Finish up after executing a Normal mode command.
 normal_end:
+
+  if (Visual.need_end) {
+    Visual.need_end = false;
+    reset_VIsual();
+  }
 
   msg_nowait = false;
 
@@ -1766,6 +1771,9 @@ void clearop(oparg_T *oap)
 
 void clearopbeep(oparg_T *oap)
 {
+  if (oap->op_type == OP_MCURSOR && oap->motion_type != kMTUnknown) {
+    return;  // "zq": motion failing at primary, does not cancel the op.
+  }
   clearop(oap);
   beep_flush();
 }
@@ -2455,7 +2463,7 @@ bool find_decl(char *ptr, size_t len, bool locally, bool thisblock, int flags_ar
 /// @return  true if able to move cursor, false otherwise.
 bool nv_screengo(oparg_T *oap, int dir, int dist, bool skip_conceal)
 {
-  int linelen = linetabsize(curwin, curwin->w_cursor.lnum);
+  int linelen = linetabsize_disp(curwin, curwin->w_cursor.lnum);
   bool retval = true;
   bool atend = false;
   int col_off1;                 // margin offset for first screen line
@@ -2465,6 +2473,9 @@ bool nv_screengo(oparg_T *oap, int dir, int dist, bool skip_conceal)
 
   oap->motion_type = kMTCharWise;
   oap->inclusive = (curwin->w_curswant == MAXCOL);
+
+  // Desired column as a displayed vcol (see CharsizeArg.extconceal_off).
+  colnr_T want = vcol2disp_vcol(curwin, curwin->w_cursor.lnum, curwin->w_curswant);
 
   col_off1 = win_col_off(curwin);
   col_off2 = col_off1 - win_col_off2(curwin);
@@ -2479,17 +2490,16 @@ bool nv_screengo(oparg_T *oap, int dir, int dist, bool skip_conceal)
     int n;
     // Instead of sticking at the last character of the buffer line we
     // try to stick in the last column of the screen.
-    if (curwin->w_curswant == MAXCOL) {
+    if (want == MAXCOL) {
       atend = true;
       validate_virtcol(curwin);
+      colnr_T const virtcol = cursor_disp_vcol(curwin);
       if (width1 <= 0) {
-        curwin->w_curswant = 0;
+        want = 0;
       } else {
-        curwin->w_curswant = width1 - 1;
-        if (curwin->w_virtcol > curwin->w_curswant) {
-          curwin->w_curswant += ((curwin->w_virtcol
-                                  - curwin->w_curswant -
-                                  1) / width2 + 1) * width2;
+        want = width1 - 1;
+        if (virtcol > want) {
+          want += ((virtcol - want - 1) / width2 + 1) * width2;
         }
       }
     } else {
@@ -2498,17 +2508,17 @@ bool nv_screengo(oparg_T *oap, int dir, int dist, bool skip_conceal)
       } else {
         n = width1;
       }
-      curwin->w_curswant = MIN(curwin->w_curswant, n - 1);
+      want = MIN(want, n - 1);
     }
 
     while (dist--) {
       if (dir == BACKWARD) {
-        if (curwin->w_curswant >= width1
+        if (want >= width1
             && !hasFolding(curwin, curwin->w_cursor.lnum, NULL, NULL)) {
           // Move back within the line. This can give a negative value
-          // for w_curswant if width1 < width2 (with cpoptions+=n),
+          // for `want` if width1 < width2 (with cpoptions+=n),
           // which will get clipped to column 0.
-          curwin->w_curswant -= width2;
+          want -= width2;
         } else {
           // to previous line
           if (curwin->w_cursor.lnum <= 1) {
@@ -2517,11 +2527,11 @@ bool nv_screengo(oparg_T *oap, int dir, int dist, bool skip_conceal)
           }
           cursor_up_inner(curwin, 1, skip_conceal);
 
-          linelen = linetabsize(curwin, curwin->w_cursor.lnum);
+          linelen = linetabsize_disp(curwin, curwin->w_cursor.lnum);
           if (linelen > width1) {
             int w = (((linelen - width1 - 1) / width2) + 1) * width2;
-            assert(w <= 0 || curwin->w_curswant <= INT_MAX - w);
-            curwin->w_curswant += w;
+            assert(w <= 0 || want <= INT_MAX - w);
+            want += w;
           }
         }
       } else {  // dir == FORWARD
@@ -2530,10 +2540,10 @@ bool nv_screengo(oparg_T *oap, int dir, int dist, bool skip_conceal)
         } else {
           n = width1;
         }
-        if (curwin->w_curswant + width2 < (colnr_T)n
+        if (want + width2 < (colnr_T)n
             && !hasFolding(curwin, curwin->w_cursor.lnum, NULL, NULL)) {
           // move forward within line
-          curwin->w_curswant += width2;
+          want += width2;
         } else {
           // to next line
           if (curwin->w_cursor.lnum >= curwin->w_buffer->b_ml.ml_line_count) {
@@ -2541,56 +2551,53 @@ bool nv_screengo(oparg_T *oap, int dir, int dist, bool skip_conceal)
             break;
           }
           cursor_down_inner(curwin, 1, skip_conceal);
-          curwin->w_curswant %= width2;
+          want %= width2;
 
           // Check if the cursor has moved below the number display
           // when width1 < width2 (with cpoptions+=n). Subtract width2
-          // to get a negative value for w_curswant, which will get
+          // to get a negative value for `want`, which will get
           // clipped to column 0.
-          if (curwin->w_curswant >= width1) {
-            curwin->w_curswant -= width2;
+          if (want >= width1) {
+            want -= width2;
           }
-          linelen = linetabsize(curwin, curwin->w_cursor.lnum);
+          linelen = linetabsize_disp(curwin, curwin->w_cursor.lnum);
         }
       }
     }
   }
 
-  if (virtual_active(curwin) && atend) {
-    coladvance(curwin, MAXCOL);
-  } else {
-    coladvance(curwin, curwin->w_curswant);
-  }
+  colnr_T const want_vcol = virtual_active(curwin) && atend
+                            ? MAXCOL : disp_vcol2vcol(curwin, curwin->w_cursor.lnum, want);
+  coladvance(curwin, want_vcol);
 
   if (curwin->w_cursor.col > 0 && curwin->w_p_wrap) {
     // Check for landing on a character that got split at the end of the
     // last line.  We want to advance a screenline, not end up in the same
     // screenline or move two screenlines.
     validate_virtcol(curwin);
-    colnr_T virtcol = curwin->w_virtcol;
+    colnr_T virtcol = cursor_disp_vcol(curwin);
     if (virtcol > (colnr_T)width1 && *get_showbreak_value(curwin) != NUL) {
-      virtcol -= vim_strsize(get_showbreak_value(curwin));
+      virtcol -= mb_string2cells(get_showbreak_value(curwin));
     }
 
     int c = utf_ptr2char(get_cursor_pos_ptr());
-    if (dir == FORWARD && virtcol < curwin->w_curswant
-        && (curwin->w_curswant <= (colnr_T)width1)
+    if (dir == FORWARD && virtcol < want
+        && (want <= (colnr_T)width1)
         && !vim_isprintc(c) && c > 255) {
       oneright();
     }
 
-    if (virtcol > curwin->w_curswant
-        && (curwin->w_curswant < (colnr_T)width1
-            ? (curwin->w_curswant > (colnr_T)width1 / 2)
-            : ((curwin->w_curswant - width1) % width2
+    if (virtcol > want
+        && (want < (colnr_T)width1
+            ? (want > (colnr_T)width1 / 2)
+            : ((want - width1) % width2
                > (colnr_T)width2 / 2))) {
       curwin->w_cursor.col--;
     }
   }
 
-  if (atend) {
-    curwin->w_curswant = MAXCOL;            // stick in the last column
-  }
+  // Stick in the last column, or keep the raw desired column for j/k.
+  curwin->w_curswant = atend ? MAXCOL : want_vcol;
   adjust_skipcol();
 
   return retval;
@@ -2886,6 +2893,17 @@ static void nv_zet(cmdarg_T *cap)
     nv_operator(cap);
     break;
 
+  // "zq": place multicursor(s) at (repeated) motion.
+  case 'q':
+    if (reg_recording != 0 || reg_executing != 0) {
+      // Not allowed while recording/executing a macro. |mcursor-limitations|
+      clearopbeep(cap->oap);
+      break;
+    }
+    mc_zq_start(cap);
+    nv_operator(cap);
+    break;
+
   // "zF": create fold command
   // "zf": create fold operator
   case 'F':
@@ -3096,35 +3114,20 @@ static void nv_zet(cmdarg_T *cap)
   }
 }
 
-/// "Q" command: Toggles a multicursor at the cursor position.
-/// "[count]Q": Places a multicursor at every match of the last search pattern.
+/// "Q" command: Toggles a multicursor at the cursor position ("1Q": add, "2Q": remove).
 /// "{visual}Q": Places a multicursor on each selected line.
 static void nv_Q(cmdarg_T *cap)
 {
-  if (reg_recording != 0 || reg_executing != 0) {
+  if (reg_recording != 0 || reg_executing != 0 || (!Visual.active && cap->count0 > 2)) {
     // Not allowed while recording/executing a macro. |mcursor-limitations|
     vim_beep(0);
   } else if (!checkclearop(cap->oap)) {
-    if (Visual.active && cap->count0 == 0) {
-      // {Visual}Q: a cursor per selected line.
-      typval_T tv_args[] = { { .v_type = VAR_UNKNOWN } };
-      nlua_call_typval("vim._core.mcursor", "visual", tv_args, NULL);
-    } else if (cap->count0 > 0) {
-      // [count]Q / {Visual}[count]Q: a cursor at each match (limited to Visual lines, if any).
-      linenr_T first = 0;
-      linenr_T last = 0;
-      if (Visual.active) {
-        first = MIN(Visual.start.lnum, curwin->w_cursor.lnum);
-        last = MAX(Visual.start.lnum, curwin->w_cursor.lnum);
-      }
-      typval_T tv_args[] = {
-        { .v_type = VAR_NUMBER, .vval.v_number = first },  // 0: whole buffer.
-        { .v_type = VAR_NUMBER, .vval.v_number = last },
-        { .v_type = VAR_UNKNOWN },
-      };
-      nlua_call_typval("vim._core.mcursor", "matches", tv_args, NULL);
+    if (Visual.active) {
+      do_cmdline_cmd("normal! zqj");  // |v_zq|: each line at the cursor column.
+      mc_follow_set(kTrue);
     } else {
-      mc_toggle(curbuf, curwin->w_cursor, true);
+      mc_toggle(curbuf, curwin->w_cursor, true,
+                cap->count0 == 0 ? kNone : cap->count0 == 1 ? kTrue : kFalse);
     }
   }
 }
@@ -4309,8 +4312,8 @@ static void nv_brackets(cmdarg_T *cap)
     }
   } else if (cap->nchar == 'C') {
     // "[C" and "]C": jump to previous/next multicursor.
-    if (cap->oap->op_type != OP_NOP) {
-      // Not an operator motion: a cascaded "d]C" would consume its own targets.
+    if (cap->oap->op_type != OP_NOP && mc_buf_has_cursors(curbuf)) {
+      // Disallow "operator" behavior if multicursor is active ("d]C" cascade would consume all).
       clearopbeep(cap->oap);
     } else {
       typval_T tv_args[] = {
@@ -5258,9 +5261,10 @@ void nv_g_home_m_cmd(cmdarg_T *cap)
     int width2 = width1 + win_col_off2(curwin);
 
     validate_virtcol(curwin);
+    colnr_T const virtcol = cursor_disp_vcol(curwin);
     i = 0;
-    if (curwin->w_virtcol >= (colnr_T)width1 && width2 > 0) {
-      i = (curwin->w_virtcol - width1) / width2 * width2 + width1;
+    if (virtcol >= (colnr_T)width1 && width2 > 0) {
+      i = (virtcol - width1) / width2 * width2 + width1;
     }
 
     // When ending up below 'smoothscroll' marker, move just beyond it so
@@ -5281,11 +5285,19 @@ void nv_g_home_m_cmd(cmdarg_T *cap)
     i += (curwin->w_view_width - win_col_off(curwin)
           + ((curwin->w_p_wrap && i > 0) ? win_col_off2(curwin) : 0)) / 2;
   }
-  coladvance(curwin, (colnr_T)i);
+  coladvance(curwin, disp_vcol2vcol(curwin, curwin->w_cursor.lnum, (colnr_T)i));
   if (flag) {
+    CharsizeArg csarg;
+    ConcealSpans spans;
+    init_charsize_arg_extconceal(&csarg, curwin, curwin->w_cursor.lnum, &spans);
+    // Also skip text that extmark-conceal hides (displayed byte NUL).
     do {
       i = gchar_cursor();
-    } while (ascii_iswhite(i) && oneright() == OK);
+      // oneright() may run the conceal provider, which may free the line.
+      csarg.line = get_cursor_line_ptr();
+    } while (i != NUL && ascii_iswhite_or_nul(conceal_disp_byte(&csarg, curwin->w_cursor.col))
+             && oneright() == OK);
+    kv_destroy(spans);
     curwin->w_valid &= ~VALID_WCOL;
   }
   curwin->w_set_curswant = true;
@@ -5341,11 +5353,12 @@ static void nv_g_dollar_cmd(cmdarg_T *cap)
       int width2 = width1 + win_col_off2(curwin);
 
       validate_virtcol(curwin);
+      colnr_T const virtcol = cursor_disp_vcol(curwin);
       i = width1 - 1;
-      if (curwin->w_virtcol >= (colnr_T)width1) {
-        i += ((curwin->w_virtcol - width1) / width2 + 1) * width2;
+      if (virtcol >= (colnr_T)width1) {
+        i += ((virtcol - width1) / width2 + 1) * width2;
       }
-      coladvance(curwin, (colnr_T)i);
+      coladvance(curwin, disp_vcol2vcol(curwin, curwin->w_cursor.lnum, (colnr_T)i));
 
       // Make sure we stick in this column.
       update_curswant_force();
@@ -5353,7 +5366,7 @@ static void nv_g_dollar_cmd(cmdarg_T *cap)
         // Check for landing on a character that got split at
         // the end of the line.  We do not want to advance to
         // the next screen line.
-        if (curwin->w_virtcol > (colnr_T)i) {
+        if (cursor_disp_vcol(curwin) > (colnr_T)i) {
           curwin->w_cursor.col--;
         }
       }
@@ -6193,7 +6206,6 @@ static void nv_esc(cmdarg_T *cap)
   bool cmdwin_cancel = cap->arg && bt_cmdwin(curbuf);
 
   if (cmdwin_cancel) {
-    got_int = false;  // CTRL-C cancels cmdwin; don't interrupt autocmds etc.
     cmdwin_do_action("cancel");
   } else if (cap->arg) {        // true for CTRL-C
     if (restart_edit == 0 && !Visual.active && no_reason) {
@@ -6433,7 +6445,7 @@ static void nv_q(cmdarg_T *cap)
   } else if (cap->nchar == '=') {  // "1q=" on, "2q=" off.
     mc_follow_set(cap->count0 == 0 ? kNone : cap->count0 == 1 ? kTrue : kFalse);
   } else if (cap->nchar == ':' || cap->nchar == '/' || cap->nchar == '?') {
-    if (cmdwin_buf != NULL) {
+    if (cmdwin_in_curtab()) {  // Cannot _enter_ multiple different cmdwins.
       emsg(_(e_cmdline_window_already_open));
       return;
     }
@@ -6726,7 +6738,7 @@ static void nv_event(cmdarg_T *cap)
   // lists or dicts being used.
   may_garbage_collect = false;
   bool may_restart = (restart_edit != 0 || Visual.restart_select != 0);
-  state_handle_k_event();
+  state_handle_k_event(false);
   finish_op = false;
   if (may_restart) {
     // Tricky: if restart_edit was set before the handler we are in ctrl-o mode,
@@ -6763,6 +6775,7 @@ void exec_stuffed(cmdarg_T *cap)
 {
   if (cap != NULL) {
     atom_stuff_start(cap);  // Label as one atom.
+    opcount = 0;  // Stuffed keys hold the count: 2"ax => 2dl, not 4dl.
   }
   if (text_locked() || curbuf_locked()) {
     return;

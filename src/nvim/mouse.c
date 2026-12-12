@@ -58,9 +58,6 @@
 
 #include "mouse.c.generated.h"
 
-static linenr_T orig_topline = 0;
-static int orig_topfill = 0;
-
 /// Get class of a character for selection: same class means same word.
 /// 0: blank
 /// 1: punctuation groups
@@ -132,7 +129,8 @@ static void find_end_of_word(pos_T *pos)
 /// tabline if there is no tab there.
 static void move_tab_to_mouse(void)
 {
-  int tabnr = tab_page_click_defs[mouse_col].tabnr;
+  int col = MAX(0, MIN(mouse_col, Columns - 1));  // A drag may leave the screen.
+  int tabnr = tab_page_click_defs[col].tabnr;
   if (tabnr <= 0) {
     tabpage_move(9999);
   } else if (tabnr < tabpage_index(curtab)) {
@@ -227,6 +225,13 @@ static void call_click_def_func(StlClickDefinition *click_defs, int col, int whi
   got_click = false;
 }
 
+/// Whether the mouse is on the global statusline ('laststatus'=3).
+static bool mouse_in_global_stl(void)
+{
+  return mouse_grid <= 1 && mouse_row < Rows - p_ch
+         && mouse_row >= Rows - p_ch - global_stl_height();
+}
+
 /// Translate window coordinates to buffer position without any side effects.
 /// Returns IN_BUFFER and sets `mpos` (0-based column) when in buffer text.
 ///
@@ -252,10 +257,14 @@ static int get_fpos_of_mouse(pos_T *mpos, win_T **wpp)
   int winrow = row;
   int wincol = col;
 
+  // Columns outside the view are the vertical separator or a float border.
+  bool in_view_col = wincol >= 0 && wincol < wp->w_view_width;
+
   // compute the position in the buffer line from the posn on the screen
   bool below_buffer = mouse_comp_pos(wp, &row, &col, &mpos->lnum);
 
-  if (!below_buffer && *wp->w_p_stc != NUL
+  if (!below_buffer && in_view_col && winrow >= 0 && winrow < wp->w_view_height
+      && *wp->w_p_stc != NUL
       && (wp->w_p_rl
           ? wincol >= wp->w_view_width - win_col_off(wp)
           : wincol < win_col_off(wp))) {
@@ -264,8 +273,7 @@ static int get_fpos_of_mouse(pos_T *mpos, win_T **wpp)
 
   // winpos and height may change in win_enter()!
   if (winrow >= wp->w_view_height + wp->w_status_height) {  // Below window
-    if (mouse_grid <= 1 && mouse_row < Rows - p_ch
-        && mouse_row >= Rows - p_ch - global_stl_height()) {  // In global status line
+    if (mouse_in_global_stl()) {
       return IN_STATUS_LINE;
     }
     return IN_UNKNOWN;
@@ -273,7 +281,7 @@ static int get_fpos_of_mouse(pos_T *mpos, win_T **wpp)
     return IN_STATUS_LINE;
   }
 
-  if (winrow < 0 && winrow + wp->w_winbar_height >= 0) {  // In winbar
+  if (in_view_col && winrow < 0 && winrow + wp->w_winbar_height >= 0) {  // In winbar
     return MOUSE_WINBAR;
   }
 
@@ -529,7 +537,7 @@ bool do_mouse(oparg_T *oap, int c, int dir, int count, bool fixindent)
       }
 
       // click in a tab selects that tab page
-      if (is_click && mouse_col < Columns) {
+      if (is_click && mouse_col >= 0 && mouse_col < Columns) {
         int tabnr = tab_page_click_defs[mouse_col].tabnr;
         in_tab_line = true;
 
@@ -580,7 +588,7 @@ bool do_mouse(oparg_T *oap, int c, int dir, int count, bool fixindent)
       got_click = false;  // ignore drag&release now
       if ((State & MODE_INSERT) == 0) {
         pos.coladd = 0;
-        mc_toggle(wp->w_buffer, pos, false);
+        mc_toggle(wp->w_buffer, pos, false, kNone);
       }
       return false;
     }
@@ -684,7 +692,7 @@ bool do_mouse(oparg_T *oap, int c, int dir, int count, bool fixindent)
   bool in_winbar = (jump_flags & MOUSE_WINBAR);
   bool in_statuscol = (jump_flags & MOUSE_STATUSCOL);
   bool in_status_line = (jump_flags & IN_STATUS_LINE);
-  bool in_global_statusline = in_status_line && global_stl_height() > 0;
+  bool in_global_stl = in_status_line && mouse_in_global_stl();
   bool in_sep_line = (jump_flags & IN_SEP_LINE);
 
   if ((in_winbar || in_status_line || in_statuscol) && is_click) {
@@ -697,36 +705,37 @@ bool do_mouse(oparg_T *oap, int c, int dir, int count, bool fixindent)
       return false;
     }
 
-    StlClickDefinition *click_defs = in_status_line ? wp->w_status_click_defs
-                                                    : in_winbar ? wp->w_winbar_click_defs : NULL;
-    if (in_statuscol && wp->w_p_rl) {
-      click_col = wp->w_view_width - click_col - 1;
+    if (in_global_stl) {
+      // global statusline is displayed for the current window, and spans the whole screen.
+      wp = curwin;
+      click_col = mouse_col;
+    } else if (in_status_line
+               && (wp->w_status_height == 0 || click_row != wp->w_height - wp->w_winbar_height)) {
+      // Below the window but not on its statusline: cmdline or win separator (laststatus=3).
+      return false;
     }
 
-    if (in_statuscol) {
+    StlClickDefinition *click_defs = NULL;
+    size_t click_defs_size = 0;
+    if (in_status_line) {
+      click_defs = wp->w_status_click_defs;
+      click_defs_size = wp->w_status_click_defs_size;
+    } else if (in_winbar) {
+      click_defs = wp->w_winbar_click_defs;
+      click_defs_size = wp->w_winbar_click_defs_size;
+    } else if (in_statuscol) {
+      if (wp->w_p_rl) {
+        click_col = wp->w_view_width - click_col - 1;
+      }
       int lnum = (int)get_vim_var_nr(VV_LNUM);
       int virtnum = (int)get_vim_var_nr(VV_VIRTNUM);
       StcClicks lnum_click_defs = map_get(int, StcClicks)(wp->w_statuscol_click_defs, lnum);
       StcClick row_click_defs = map_get(int, StcClick)(&lnum_click_defs, virtnum);
-      if (click_col >= (int)row_click_defs.size) {
-        return false;
-      }
       click_defs = row_click_defs.def;
+      click_defs_size = row_click_defs.size;
     }
 
-    if (in_global_statusline) {
-      // global statusline is displayed for the current window,
-      // and spans the whole screen.
-      click_defs = curwin->w_status_click_defs;
-      click_col = mouse_col;
-    }
-
-    if (in_status_line && click_col >=
-        (int)(in_global_statusline ? curwin : wp)->w_status_click_defs_size) {
-      return false;
-    }
-
-    if (click_defs != NULL) {
+    if (click_col >= 0 && click_col < (int)click_defs_size) {
       switch (click_defs[click_col].type) {
       case kStlClickDisabled:
         // If there is no click definition, still open the popupmenu for a
@@ -1346,8 +1355,10 @@ retnomove:
   bool below_window = grid == DEFAULT_GRID_HANDLE && row + wp->w_winbar_height >= wp->w_height;
   on_status_line = below_window && row + wp->w_winbar_height - wp->w_height + 1 == 1;
   on_sep_line = grid == DEFAULT_GRID_HANDLE && col >= wp->w_width && col - wp->w_width + 1 == 1;
-  on_winbar = row < 0 && row + wp->w_winbar_height >= 0;
-  on_statuscol = !below_window && !on_status_line && !on_sep_line && !on_winbar
+  // Columns outside the view are e.g. the vertical separator or a float border.
+  bool in_view_col = col >= 0 && col < wp->w_view_width;
+  on_winbar = in_view_col && row < 0 && row + wp->w_winbar_height >= 0;
+  on_statuscol = in_view_col && row >= 0 && row < wp->w_view_height
                  && *wp->w_p_stc != NUL
                  && (wp->w_p_rl
                      ? col >= wp->w_view_width - win_col_off(wp)
@@ -1373,6 +1384,10 @@ retnomove:
 
   win_T *old_curwin = curwin;
   pos_T old_cursor = curwin->w_cursor;
+  win_T *resolved = NULL;  // Window the click was resolved in.
+  linenr_T lnum = 0;
+  colnr_T vcol = 0;
+  int mouse_fold_flags = 0;
   if (!keep_focus) {
     if (on_winbar) {
       return IN_OTHER_WIN | MOUSE_WINBAR;
@@ -1414,14 +1429,20 @@ retnomove:
 
     // Before jumping to another buffer, or moving the cursor for a left
     // click, stop Visual mode.
-    if (Visual.active
-        && (wp->w_buffer != curwin->w_buffer
-            || (!status_line_offset
-                && !sep_line_offset
-                && (wp->w_p_rl
-                    ? col < wp->w_view_width - fdc
-                    : col >= fdc)
-                && (flags & MOUSE_MAY_STOP_VIS)))) {
+    bool const stop_visual = Visual.active
+                             && (wp->w_buffer != curwin->w_buffer
+                                 || (!status_line_offset
+                                     && !sep_line_offset
+                                     && (wp->w_p_rl
+                                         ? col < wp->w_view_width - fdc
+                                         : col >= fdc)
+                                     && (flags & MOUSE_MAY_STOP_VIS)));
+    // Ending Visual mode or entering the window can change what is concealed.
+    if (!status_line_offset && !sep_line_offset) {
+      resolved = wp;
+      mouse_past_bottom = mouse_resolve(wp, row, col, &lnum, &vcol, &mouse_fold_flags);
+    }
+    if (stop_visual) {
       end_visual_mode();
       redraw_curbuf_later(UPD_INVERTED);  // delete the inversion
     }
@@ -1431,10 +1452,7 @@ retnomove:
     if (dragwin == NULL || (flags & MOUSE_RELEASED)) {
       win_enter(wp, true);                      // can make wp invalid!
     }
-    // set topline, to be able to check for double click ourselves
-    if (curwin != old_curwin) {
-      set_mouse_topline(curwin);
-    }
+
     if (status_line_offset) {                       // In (or below) status line
       // Don't use start_arrow() if we're in the same window
       if (curwin == old_curwin) {
@@ -1449,8 +1467,6 @@ retnomove:
       }
       return IN_SEP_LINE | CURSOR_MOVED;
     }
-
-    curwin->w_cursor.lnum = curwin->w_topline;
   } else if (status_line_offset) {
     if (which_button == MOUSE_LEFT && dragwin != NULL) {
       // Drag the status line
@@ -1564,14 +1580,13 @@ retnomove:
   }
 
 foldclick:;
-  colnr_T col_from_screen = -1;
-  int mouse_fold_flags = 0;
-  mouse_check_grid(&col_from_screen, &mouse_fold_flags);
-
-  // compute the position in the buffer line from the posn on the screen
-  if (mouse_comp_pos(curwin, &row, &col, &curwin->w_cursor.lnum)) {
-    mouse_past_bottom = true;
+  // Compute the position in the buffer line from the posn on the screen, if not resolved above or
+  // autocommands of entering the window switched windows or deleted the line.
+  if (resolved == NULL || resolved != curwin || lnum > curbuf->b_ml.ml_line_count) {
+    mouse_fold_flags = 0;
+    mouse_past_bottom = mouse_resolve(curwin, row, col, &lnum, &vcol, &mouse_fold_flags);
   }
+  curwin->w_cursor.lnum = lnum;
 
   // Start Visual mode before coladvance(), for when 'sel' != "old"
   if ((flags & MOUSE_MAY_VIS) && !Visual.active) {
@@ -1587,13 +1602,9 @@ foldclick:;
     }
   }
 
-  if (col_from_screen >= 0) {
-    col = col_from_screen;
-  }
-
-  curwin->w_curswant = col;
+  curwin->w_curswant = vcol;
   curwin->w_set_curswant = false;       // May still have been true
-  if (coladvance(curwin, col) == FAIL) {        // Mouse click beyond end of line
+  if (coladvance(curwin, vcol) == FAIL) {       // Mouse click beyond end of line
     if (inclusive != NULL) {
       *inclusive = true;
     }
@@ -1774,7 +1785,7 @@ bool mouse_comp_pos(win_T *win, int *rowp, int *colp, linenr_T *lnump)
   col -= win_col_off(win);
   col = MAX(col, 0);
 
-  *colp = col;
+  *colp = disp_vcol2vcol(win, lnum, col);
   *rowp = row;
   *lnump = lnum;
   return retval;
@@ -1917,14 +1928,6 @@ void setmouse(void)
   ui_check_mouse();
 }
 
-// Set orig_topline.  Used when jumping to another window, so that a double
-// click still works.
-static void set_mouse_topline(win_T *wp)
-{
-  orig_topline = wp->w_topline;
-  orig_topfill = wp->w_topfill;
-}
-
 /// Return length of line "lnum" for horizontal scrolling.
 static colnr_T scroll_line_len(linenr_T lnum)
 {
@@ -1979,7 +1982,7 @@ static linenr_T find_longest_lnum(void)
 }
 
 /// Check clicked cell on its grid
-static void mouse_check_grid(colnr_T *vcolp, int *flagsp)
+static void mouse_check_grid(win_T *wp, colnr_T *vcolp, int *flagsp)
   FUNC_ATTR_NONNULL_ALL
 {
   int click_grid = mouse_grid;
@@ -1987,15 +1990,15 @@ static void mouse_check_grid(colnr_T *vcolp, int *flagsp)
   int click_col = mouse_col;
 
   // XXX: this doesn't change click_grid if it is 1, even with multigrid
-  if (mouse_find_win_inner(&click_grid, &click_row, &click_col) != curwin
+  if (mouse_find_win_inner(&click_grid, &click_row, &click_col) != wp
       // Only use vcols[] after the window was redrawn.  Mainly matters
       // for tests, a user would not click before redrawing.
-      || curwin->w_redr_type != 0) {
+      || wp->w_redr_type != 0) {
     return;
   }
   int start_row = 0;
   int start_col = 0;
-  ScreenGrid *gp = grid_adjust(&curwin->w_grid, &start_row, &start_col);
+  ScreenGrid *gp = grid_adjust(&wp->w_grid, &start_row, &start_col);
   if (gp->handle != click_grid || gp->chars == NULL) {
     return;
   }
@@ -2020,6 +2023,18 @@ static void mouse_check_grid(colnr_T *vcolp, int *flagsp)
   } else if (col_from_screen == -3) {
     *flagsp |= MOUSE_FOLD_CLOSE;
   }
+}
+
+/// Resolves a click at `row`/`col` of `wp` to a buffer line and vcol, as `wp` is drawn.
+///
+/// @return  Whether the click is below the last line.
+static bool mouse_resolve(win_T *wp, int row, int col, linenr_T *lnump, colnr_T *vcolp, int *flagsp)
+{
+  colnr_T col_from_screen = -1;
+  mouse_check_grid(wp, &col_from_screen, flagsp);
+  bool const past_bottom = mouse_comp_pos(wp, &row, &col, lnump);
+  *vcolp = col_from_screen >= 0 ? disp_vcol2vcol(wp, *lnump, col_from_screen) : col;
+  return past_bottom;
 }
 
 /// "getmousepos()" function

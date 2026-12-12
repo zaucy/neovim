@@ -1117,6 +1117,8 @@ static int64_t gethexchrs(int maxinputlen)
 
 // Get and return the value of the decimal string immediately after the
 // current position. Return -1 for invalid.  Consumes all digits.
+// Return the value of the decimal string, or either INT_MAX + 1 or
+// INT_MAX + 2 if it is larger than INT_MAX.
 static int64_t getdecchrs(void)
 {
   int64_t nr = 0;
@@ -1128,8 +1130,12 @@ static int64_t getdecchrs(void)
     if (c < '0' || c > '9') {
       break;
     }
-    nr *= 10;
-    nr += c - '0';
+    if (nr <= INT_MAX / 10) {
+      nr *= 10;
+      nr += c - '0';
+    } else {
+      nr = (int64_t)INT_MAX + 1;
+    }
     regparse++;
     curchr = -1;     // no longer valid
   }
@@ -1138,6 +1144,13 @@ static int64_t getdecchrs(void)
     return -1;
   }
   return nr;
+}
+
+/// Read a \@ byte limit, saturating at INT_MAX to fit both regexp engines.
+static int get_at_limit(void)
+{
+  int64_t nr = getdecchrs();
+  return nr > INT_MAX ? INT_MAX : (int)nr;
 }
 
 // get and return the value of the octal string immediately after the current
@@ -1746,6 +1759,7 @@ static void mb_decompose(int c, int *c1, int *c2, int *c3)
 
 /// Compare two strings, ignore case if rex.reg_ic set.
 /// Return 0 if strings match, non-zero otherwise.
+/// "*n" is the byte length of s1 on entry and of the match in s2 on success.
 /// Correct the length "*n" when composing characters are ignored
 /// or when both utf codepoints are considered equal because of
 /// case-folding but have different length (e.g. 's' and 'ſ')
@@ -1759,22 +1773,27 @@ static int cstrncmp(char *s1, char *s2, int *n)
     char *p = s1;
     int n2 = 0;
     int n1 = *n;
-    // count the number of characters for byte-length of s1
+    // count the number of base characters for the byte length of s1.
+    // composing characters must not be included: they are handled by the
+    // RE_COMPOSING atom or the composing check after the match, same as
+    // without 'ignorecase'.
     while (n1 > 0 && *p != NUL) {
-      n1 -= utfc_ptr2len(p);
-      MB_PTR_ADV(p);
+      int l = utf_ptr2len(p);
+      n1 -= l;
+      p += l;
       n2++;
     }
-    // count the number of bytes to advance the same number of chars for s2
+    // advance s2 over the same number of base characters, leaving any
+    // composing characters unconsumed
     p = s2;
     while (n2-- > 0 && *p != NUL) {
-      MB_PTR_ADV(p);
+      p += utf_ptr2len(p);
     }
 
     n2 = (int)(p - s2);
 
     result = utf_strnicmp(s1, s2, (size_t)(*n), (size_t)n2);
-    if (result == 0 && n2 < *n) {
+    if (result == 0) {
       *n = n2;
     }
   }
@@ -2182,7 +2201,11 @@ static int vim_regsub_both(char *source, typval_T *expr, char *dest, int destlen
         funcexe_T funcexe = FUNCEXE_INIT;
         funcexe.fe_argv_func = fill_submatch_list;
         funcexe.fe_evaluate = true;
-        if (expr->v_type == VAR_FUNC) {
+        if ((expr->v_type == VAR_FUNC && expr->vval.v_string == NULL)
+            || (expr->v_type == VAR_PARTIAL && expr->vval.v_partial == NULL)) {
+          emsg(_(e_empty_function_name));
+          rettv.v_type = VAR_UNKNOWN;
+        } else if (expr->v_type == VAR_FUNC) {
           s = expr->vval.v_string;
           call_func(s, -1, &rettv, 1, argv, &funcexe);
         } else if (expr->v_type == VAR_PARTIAL) {
@@ -2663,6 +2686,94 @@ static void init_regexec_multi(regmmatch_T *rmp, win_T *win, buf_T *buf, linenr_
   rex.reg_maxcol = rmp->rmm_maxcol;
 }
 
+#define CLASS_not            0x80
+#define CLASS_af             0x40
+#define CLASS_AF             0x20
+#define CLASS_az             0x10
+#define CLASS_AZ             0x08
+#define CLASS_o7             0x04
+#define CLASS_o9             0x02
+#define CLASS_underscore     0x01
+
+/// Parse the "[...]" collection between "start" (the first character after the
+/// "[") and "end" (the "]") into a combination of CLASS_ bits, so that it can
+/// be turned into a faster character class like \d or \x.  Sets "*newl" to TRUE
+/// when the collection also matches a newline.  Returns -1 when the collection
+/// is not a plain combination of the recognized ranges.
+static int get_char_class_bits(const uint8_t *start, const uint8_t *end, bool *newl)
+{
+  int config = 0;
+
+  *newl = false;
+  if (*end != ']') {
+    return -1;
+  }
+  const uint8_t *p = start;
+  if (*p == '^') {
+    config |= CLASS_not;
+    p++;
+  }
+
+  while (p < end) {
+    if (p + 2 < end && *(p + 1) == '-') {
+      switch (*p) {
+      case '0':
+        if (*(p + 2) == '9') {
+          config |= CLASS_o9;
+          break;
+        } else if (*(p + 2) == '7') {
+          config |= CLASS_o7;
+          break;
+        }
+        return -1;
+      case 'a':
+        if (*(p + 2) == 'z') {
+          config |= CLASS_az;
+          break;
+        } else if (*(p + 2) == 'f') {
+          config |= CLASS_af;
+          break;
+        }
+        return -1;
+      case 'A':
+        if (*(p + 2) == 'Z') {
+          config |= CLASS_AZ;
+          break;
+        } else if (*(p + 2) == 'F') {
+          config |= CLASS_AF;
+          break;
+        }
+        return -1;
+      default:
+        return -1;
+      }
+      p += 3;
+    } else if (p + 1 < end && *p == '\\' && *(p + 1) == 'n') {
+      *newl = true;
+      p += 2;
+    } else if (*p == '_') {
+      config |= CLASS_underscore;
+      p++;
+    } else if (*p == '\n') {
+      *newl = true;
+      p++;
+    } else {
+      return -1;
+    }
+  }   // while (p < end)
+
+  if (p != end) {
+    return -1;
+  }
+
+  // U+017F and U+212A fold to ASCII 's' and 'k', missed by the class opcodes
+  if (config & (CLASS_az | CLASS_AZ)) {
+    return -1;
+  }
+
+  return config;
+}
+
 // regexp_bt.c {{{1
 
 // Backtracking regular expression implementation.
@@ -2915,6 +3026,50 @@ static const int classcodes[] = {
   ALPHA, NALPHA, LOWER, NLOWER,
   UPPER, NUPPER
 };
+
+/// Search between "start" (the first char of the range) and "end" (the closing
+/// "]") and try to recognize a character class in expanded form, for example
+/// [0-9].  On success, return the atom to be emitted, on failure 0.
+static int bt_recognize_char_class(const uint8_t *start, const uint8_t *end)
+{
+  bool newl;
+  int config = get_char_class_bits(start, end, &newl);
+
+  // A newline would need the ADD_NL variant, don't bother with it here.
+  if (config < 0 || newl) {
+    return 0;
+  }
+
+  // The old engine has no case-insensitive class opcode, so [a-z] and [A-Z]
+  // are left as collections.  The classes below are case-independent.
+  switch (config) {
+  case CLASS_o9:
+    return DIGIT;
+  case CLASS_not | CLASS_o9:
+    return NDIGIT;
+  case CLASS_af | CLASS_AF | CLASS_o9:
+    return HEX;
+  case CLASS_not | CLASS_af | CLASS_AF | CLASS_o9:
+    return NHEX;
+  case CLASS_o7:
+    return OCTAL;
+  case CLASS_not | CLASS_o7:
+    return NOCTAL;
+  case CLASS_az | CLASS_AZ | CLASS_o9 | CLASS_underscore:
+    return WORD;
+  case CLASS_not | CLASS_az | CLASS_AZ | CLASS_o9 | CLASS_underscore:
+    return NWORD;
+  case CLASS_az | CLASS_AZ | CLASS_underscore:
+    return HEAD;
+  case CLASS_not | CLASS_az | CLASS_AZ | CLASS_underscore:
+    return NHEAD;
+  case CLASS_az | CLASS_AZ:
+    return ALPHA;
+  case CLASS_not | CLASS_az | CLASS_AZ:
+    return NALPHA;
+  }
+  return 0;
+}
 
 // When regcode is set to this value, code is not emitted and size is computed
 // instead.
@@ -4724,6 +4879,18 @@ collection:
         int startc = -1;                // > 0 when next '-' is a range
         int endc;
 
+        if (extra == 0) {
+          int cl = bt_recognize_char_class((uint8_t *)regparse, lp);
+
+          if (cl != 0) {
+            ret = regnode(cl);
+            regparse = (char *)lp;
+            skipchr();
+            *flagp |= HASWIDTH | SIMPLE;
+            break;
+          }
+        }
+
         // In a character class, different parsing rules apply.
         // Not even \ is special anymore, nothing is.
         if (*regparse == '^') {             // Complement of range.
@@ -5110,7 +5277,7 @@ static uint8_t *regpiece(int *flagp)
 
   case Magic('@'): {
     int lop = END;
-    int64_t nr = getdecchrs();
+    int nr = get_at_limit();
 
     switch (no_Magic(getchr())) {
     case '=':
@@ -7337,7 +7504,7 @@ static bool regmatch(uint8_t *scan, const proftime_T *tm, int *timed_out)
             if (limit > 0
                 && ((rp->rs_un.regsave.rs_u.pos.lnum
                      < behind_pos.rs_u.pos.lnum
-                     ? (colnr_T)strlen((char *)rex.line)
+                     ? reg_getline_len(rex.lnum)
                      : behind_pos.rs_u.pos.col)
                     - rp->rs_un.regsave.rs_u.pos.col >= limit)) {
               no = FAIL;
@@ -7349,8 +7516,7 @@ static bool regmatch(uint8_t *scan, const proftime_T *tm, int *timed_out)
                 no = FAIL;
               } else {
                 reg_restore(&rp->rs_un.regsave, &backpos);
-                rp->rs_un.regsave.rs_u.pos.col =
-                  (colnr_T)strlen((char *)rex.line);
+                rp->rs_un.regsave.rs_u.pos.col = reg_getline_len(rex.lnum);
               }
             } else {
               const uint8_t *const line =
@@ -7662,14 +7828,16 @@ static int bt_regexec_both(uint8_t *line, colnr_T startcol, proftime_T *tm, int 
     // the loop to avoid overhead of conditions.
     if (!rex.reg_ic) {
       while ((s = (uint8_t *)vim_strchr((char *)s, c)) != NULL) {
-        if (cstrncmp((char *)s, (char *)prog->regmust, &prog->regmlen) == 0) {
+        int len = prog->regmlen;
+        if (cstrncmp((char *)s, (char *)prog->regmust, &len) == 0) {
           break;  // Found it.
         }
         MB_PTR_ADV(s);
       }
     } else {
       while ((s = (uint8_t *)cstrchr((char *)s, c)) != NULL) {
-        if (cstrncmp((char *)s, (char *)prog->regmust, &prog->regmlen) == 0) {
+        int len = prog->regmlen;
+        if (cstrncmp((char *)s, (char *)prog->regmust, &len) == 0) {
           break;  // Found it.
         }
         MB_PTR_ADV(s);
@@ -8832,79 +9000,15 @@ static void realloc_post_list(void)
 // need to be interpreted as [a-zA-Z].
 static int nfa_recognize_char_class(uint8_t *start, const uint8_t *end, int extra_newl)
 {
-#define CLASS_not            0x80
-#define CLASS_af             0x40
-#define CLASS_AF             0x20
-#define CLASS_az             0x10
-#define CLASS_AZ             0x08
-#define CLASS_o7             0x04
-#define CLASS_o9             0x02
-#define CLASS_underscore     0x01
+  bool newl;
+  int config = get_char_class_bits(start, end, &newl);
 
-  uint8_t *p;
-  int config = 0;
-
-  bool newl = extra_newl == true;
-
-  if (*end != ']') {
+  if (config < 0) {
     return FAIL;
   }
-  p = start;
-  if (*p == '^') {
-    config |= CLASS_not;
-    p++;
-  }
 
-  while (p < end) {
-    if (p + 2 < end && *(p + 1) == '-') {
-      switch (*p) {
-      case '0':
-        if (*(p + 2) == '9') {
-          config |= CLASS_o9;
-          break;
-        } else if (*(p + 2) == '7') {
-          config |= CLASS_o7;
-          break;
-        }
-        return FAIL;
-      case 'a':
-        if (*(p + 2) == 'z') {
-          config |= CLASS_az;
-          break;
-        } else if (*(p + 2) == 'f') {
-          config |= CLASS_af;
-          break;
-        }
-        return FAIL;
-      case 'A':
-        if (*(p + 2) == 'Z') {
-          config |= CLASS_AZ;
-          break;
-        } else if (*(p + 2) == 'F') {
-          config |= CLASS_AF;
-          break;
-        }
-        return FAIL;
-      default:
-        return FAIL;
-      }
-      p += 3;
-    } else if (p + 1 < end && *p == '\\' && *(p + 1) == 'n') {
-      newl = true;
-      p += 2;
-    } else if (*p == '_') {
-      config |= CLASS_underscore;
-      p++;
-    } else if (*p == '\n') {
-      newl = true;
-      p++;
-    } else {
-      return FAIL;
-    }
-  }   // while (p < end)
-
-  if (p != end) {
-    return FAIL;
+  if (extra_newl == true) {
+    newl = true;
   }
 
   if (newl == true) {
@@ -10845,7 +10949,7 @@ static int nfa_regpiece(void)
   bool greedy = true;  // Braces are prefixed with '-' ?
   parse_state_T old_state;
   parse_state_T new_state;
-  int64_t c2;
+  int c2;
   int old_post_pos;
   int my_post_start;
   int quest;
@@ -10893,7 +10997,7 @@ static int nfa_regpiece(void)
     break;
 
   case Magic('@'):
-    c2 = getdecchrs();
+    c2 = get_at_limit();
     op = no_Magic(getchr());
     i = 0;
     switch (op) {
@@ -12204,7 +12308,7 @@ static nfa_state_T *post2nfa(int *postfix, int *end, int nfa_calc_size)
       if (s == NULL) {
         goto theend;
       }
-      PUSH(frag(s, append(e.out, list1(&s->out1))));
+      PUSH(frag(s, append(list1(&s->out1), e.out)));
       break;
 
     case NFA_QUEST_NONGREEDY:
@@ -12218,7 +12322,7 @@ static nfa_state_T *post2nfa(int *postfix, int *end, int nfa_calc_size)
       if (s == NULL) {
         goto theend;
       }
-      PUSH(frag(s, append(e.out, list1(&s->out))));
+      PUSH(frag(s, append(list1(&s->out), e.out)));
       break;
 
     case NFA_END_COLL:
@@ -12302,7 +12406,7 @@ static nfa_state_T *post2nfa(int *postfix, int *end, int nfa_calc_size)
           e1 = e;
         }
         patch(e.out, s1);
-        append(e1.out, list1(&s->out1));
+        e1.out = append(list1(&s->out1), e1.out);
         s1 = s;
       }
       PUSH(frag(s, e1.out));
@@ -14126,18 +14230,12 @@ static int skip_to_start(int c, colnr_T *colp)
 static int find_match_text(colnr_T *startcol, int regstart, uint8_t *match_text)
 {
   colnr_T col = *startcol;
-  const int regstart_len = utf_char2len(regstart);
 
   while (true) {
     bool match = true;
     uint8_t *s1 = match_text;
-    // skip regstart
-    int regstart_len2 = regstart_len;
-    if (regstart_len2 > 1 && utf_ptr2len((char *)rex.line + col) != regstart_len2) {
-      // because of case-folding of the previously matched text, we may need
-      // to skip fewer bytes than utf_char2len(regstart)
-      regstart_len2 = utf_char2len(utf_fold(regstart));
-    }
+    // Skip the input character: case-folding can change its byte length.
+    const int regstart_len2 = utf_ptr2len((char *)rex.line + col);
     uint8_t *s2 = rex.line + col + regstart_len2;
     while (*s1) {
       int c1_len = utf_ptr2len((char *)s1);
@@ -14169,7 +14267,7 @@ static int find_match_text(colnr_T *startcol, int regstart, uint8_t *match_text)
     }
 
     // Try finding regstart after the current match.
-    col += regstart_len;  // skip regstart
+    col += regstart_len2;  // skip the input character
     if (skip_to_start(regstart, &col) == FAIL) {
       break;
     }
@@ -14946,13 +15044,12 @@ static int nfa_regmatch(nfa_regprog_T *prog, nfa_state_T *start, regsubs_T *subm
         break;
 
       case NFA_KWORD:           //  \k
-        result = vim_iswordp_buf((char *)rex.input, rex.reg_buf);
+        result = vim_iswordc_buf(curc, rex.reg_buf);
         ADD_STATE_IF_MATCH(t->state);
         break;
 
       case NFA_SKWORD:          //  \K
-        result = !ascii_isdigit(curc)
-                 && vim_iswordp_buf((char *)rex.input, rex.reg_buf);
+        result = !ascii_isdigit(curc) && vim_iswordc_buf(curc, rex.reg_buf);
         ADD_STATE_IF_MATCH(t->state);
         break;
 
@@ -14967,12 +15064,12 @@ static int nfa_regmatch(nfa_regprog_T *prog, nfa_state_T *start, regsubs_T *subm
         break;
 
       case NFA_PRINT:           //  \p
-        result = vim_isprintc(utf_ptr2char((char *)rex.input));
+        result = vim_isprintc(curc);
         ADD_STATE_IF_MATCH(t->state);
         break;
 
       case NFA_SPRINT:          //  \P
-        result = !ascii_isdigit(curc) && vim_isprintc(utf_ptr2char((char *)rex.input));
+        result = !ascii_isdigit(curc) && vim_isprintc(curc);
         ADD_STATE_IF_MATCH(t->state);
         break;
 

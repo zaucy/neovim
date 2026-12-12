@@ -59,7 +59,7 @@
 
 local nvim_on = require('vim._core.util').nvim_on
 
---- @type table<string,fun(bufnr: integer, val: string, opts: table)>
+--- @type table<string,fun(bufnr: integer, val: string, opts: table<string,string>)>
 local properties = {}
 
 --- Modified version of the builtin assert that does not include error position information
@@ -82,8 +82,9 @@ end
 --- If "true", then stop searching for `.editorconfig` files in parent
 --- directories. This property must be at the top-level of the
 --- `.editorconfig` file (i.e. it must not be within a glob section).
+--- It only controls the search and is excluded from property callbacks and [b:editorconfig].
 function properties.root()
-  -- Unused
+  -- Documentation only. The parser handles root separately.
 end
 
 --- One of `"utf-8"`, `"utf-8-bom"`, `"latin1"`, `"utf-16be"`, or `"utf-16le"`.
@@ -221,25 +222,33 @@ function properties.spelling_language(bufnr, val)
   end
 end
 
---- Modified version of [glob2regpat()] that does not match path separators on `*`.
+--- Modified version of [glob2regpat()] that does not match path separators on `*` or `?`.
 ---
 --- This function replaces single instances of `*` with the regex pattern `[^/]*`.
 --- However, the star in the replacement pattern also gets interpreted by glob2regpat,
 --- so we insert a placeholder, pass it through glob2regpat, then replace the
---- placeholder with the actual regex pattern.
+--- placeholder with the actual regex pattern. `?` becomes `[^/]` the same way.
 ---
 --- @param glob string Glob to convert into a regular expression
 --- @return string regex Regular expression
 local function glob2regpat(glob)
   local placeholder = '@@PLACEHOLDER@@'
+  local qplaceholder = '@@QUESTION@@'
+  glob = glob:gsub([=[(\?)%?]=], function(esc)
+    return esc == '' and qplaceholder or nil
+  end)
   local glob1 = vim.fn.substitute(
     glob:gsub('{(%d+)%.%.(%d+)}', '[%1-%2]'),
     '\\*\\@<!\\*\\*\\@!',
     placeholder,
     'g'
   )
+  -- EditorConfig negates a character class with "[!seq]", Vim with "[^seq]".
+  glob1 = glob1:gsub([=[(\?)%[!]=], function(esc)
+    return esc == '' and '[^' or nil
+  end)
   local regpat = vim.fn.glob2regpat(glob1)
-  return (regpat:gsub(placeholder, '[^/]*'))
+  return (regpat:gsub(placeholder, '[^/]*'):gsub(qplaceholder, '[^/]'))
 end
 
 --- Parse a single line in an EditorConfig file
@@ -267,27 +276,32 @@ end
 --- Parse options from an `.editorconfig` file
 --- @param filepath string File path of the file to apply EditorConfig settings to
 --- @param dir string Current directory
---- @return table<string,string|boolean> Table of options to apply to the given file
+--- @return table<string,string> options to apply to the given file
+--- @return boolean is_root Whether to stop searching parent directories
 local function parse(filepath, dir)
   local pat --- @type vim.regex?
-  local opts = {} --- @type table<string,string|boolean>
+  local opts = {} --- @type table<string,string>
+  local is_root = false
   local f = io.open(dir .. '/.editorconfig')
   if f then
     for line in f:lines() do
+      --- @cast line string
       local glob, key, val = parse_line(line)
       if glob then
         glob = glob:find('/') and (dir .. '/' .. glob:gsub('^/', '')) or ('**/' .. glob)
-        local ok, regpat = pcall(glob2regpat, glob)
+        local ok, regex = pcall(function()
+          return vim.regex(glob2regpat(glob))
+        end)
         if ok then
-          pat = vim.regex(regpat)
+          pat = regex
         else
           pat = nil
-          warn('editorconfig: Error occurred while parsing glob pattern "%s": %s', glob, regpat)
+          warn('editorconfig: Error occurred while parsing glob pattern "%s": %s', glob, regex)
         end
       elseif key ~= nil and val ~= nil then
         if key == 'root' then
           assert(val == 'true' or val == 'false', 'root must be either "true" or "false"')
-          opts.root = val == 'true'
+          is_root = val == 'true'
         elseif pat and pat:match_str(filepath) then
           opts[key] = val
         end
@@ -295,7 +309,7 @@ local function parse(filepath, dir)
     end
     f:close()
   end
-  return opts
+  return opts, is_root
 end
 
 local M = {}
@@ -317,20 +331,21 @@ function M.config(buf)
     return
   end
 
-  local opts = {} --- @type table<string,string|boolean>
+  local opts = {} --- @type table<string,string>
   for parent in vim.fs.parents(path) do
-    for k, v in pairs(parse(path, parent)) do
+    local parent_opts, is_root = parse(path, parent)
+    for k, v in pairs(parent_opts) do
       if opts[k] == nil then
         opts[k] = v
       end
     end
 
-    if opts.root then
+    if is_root then
       break
     end
   end
 
-  local applied = {} --- @type table<string,string|boolean>
+  local applied = {} --- @type table<string,string>
   for opt, val in pairs(opts) do
     if val ~= 'unset' then
       local func = M.properties[opt]

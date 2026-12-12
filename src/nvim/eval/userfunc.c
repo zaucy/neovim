@@ -83,6 +83,8 @@ static const char *e_funcref = N_("E718: Funcref required");
 static const char *e_nofunc = N_("E130: Unknown function: %s");
 static const char e_function_list_was_modified[]
   = N_("E454: Function list was modified");
+static const char e_too_many_arguments_for_function_str_2[]
+  = N_("E740: Too many arguments for function %s");
 static const char e_function_nesting_too_deep[]
   = N_("E1058: Function nesting too deep");
 static const char e_no_white_space_allowed_before_str_str[]
@@ -582,7 +584,7 @@ int get_func_tv(const char *name, int len, typval_T *rettv, char **arg, evalarg_
     funcargs.ga_len -= i;
   } else if (!aborting() && evaluate) {
     if (argcount == MAX_FUNC_ARGS) {
-      emsg_funcname(N_("E740: Too many arguments for function %s"), name);
+      emsg_funcname(e_too_many_arguments_for_function_str_2, name);
     } else {
       emsg_funcname(N_("E116: Invalid arguments for function %s"), name);
     }
@@ -1204,7 +1206,7 @@ void call_user_func(ufunc_T *fp, int argcount, typval_T *argvars, typval_T *rett
           if (tofree != NULL) {
             char *s = tofree;
             char buf[MSG_BUF_LEN];
-            if (vim_strsize(s) > MSG_BUF_CLEN) {
+            if (mb_string2cells(s) > MSG_BUF_CLEN) {
               trunc_string(s, buf, MSG_BUF_CLEN, sizeof(buf));
               s = buf;
             }
@@ -1320,7 +1322,7 @@ void call_user_func(ufunc_T *fp, int argcount, typval_T *argvars, typval_T *rett
       char *tofree = s;
       emsg_off--;
       if (s != NULL) {
-        if (vim_strsize(s) > MSG_BUF_CLEN) {
+        if (mb_string2cells(s) > MSG_BUF_CLEN) {
           trunc_string(s, buf, MSG_BUF_CLEN, MSG_BUF_LEN);
           s = buf;
         }
@@ -2510,15 +2512,14 @@ static int get_function_body(exarg_T *eap, garray_T *newlines, char *line_arg_in
         }
       }
 
+      p = skip_range(p, NULL);
+
       // Check for ":append", ":change", ":insert".
-      char *const tp = p = skip_range(p, NULL);
-      if ((checkforcmd(&p, "append", 1)
-           || checkforcmd(&p, "change", 1)
-           || checkforcmd(&p, "insert", 1))
-          && (*p == '!' || *p == '|' || ascii_iswhite_nl_or_nul(*p))) {
+      arg = p;
+      if ((checkforcmd(&arg, "append", 1)
+           || checkforcmd(&arg, "change", 1)
+           || checkforcmd(&arg, "insert", 1))) {
         skip_until = xmemdupz(".", 1);
-      } else {
-        p = tp;
       }
 
       // heredoc: Check for ":python <<EOF", ":lua <<EOF", etc.
@@ -3278,7 +3279,7 @@ static inline bool fc_referenced(const funccall_T *const fc)
 
 /// @return true if items in "fc" do not have "copyID".  That means they are not
 /// referenced from anywhere that is in use.
-static bool can_free_funccal(funccall_T *fc, int copyID)
+static bool can_free_funccal(funccall_T *fc, int64_t copyID)
 {
   return fc->fc_l_varlist.lv_copyID != copyID
          && fc->fc_l_vars.dv_copyID != copyID
@@ -3417,7 +3418,11 @@ static int ex_defer_inner(char *name, char **arg, const partial_T *const partial
       }
     }
   }
-  int r = get_func_arguments(arg, evalarg, false, argvars + partial_argc, &argcount);
+  int r = get_func_arguments(arg, evalarg, partial_argc,
+                             argvars + partial_argc, &argcount);
+  if (r == FAIL && argcount == MAX_FUNC_ARGS - partial_argc && !aborting()) {
+    emsg_funcname(e_too_many_arguments_for_function_str_2, name);
+  }
   argcount += partial_argc;
 
   if (r == OK) {
@@ -3901,7 +3906,7 @@ int current_func_returned(void)
   return current_funccal->fc_returned;
 }
 
-bool free_unref_funccal(int copyID, int testing)
+bool free_unref_funccal(int64_t copyID, int testing)
 {
   bool did_free = false;
   bool did_free_funccal = false;
@@ -4094,7 +4099,7 @@ dictitem_T *find_var_in_scoped_ht(const char *name, const size_t namelen, int no
 }
 
 /// Set "copyID + 1" in previous_funccal and callers.
-bool set_ref_in_previous_funccal(int copyID)
+bool set_ref_in_previous_funccal(int64_t copyID)
 {
   for (funccall_T *fc = previous_funccal; fc != NULL;
        fc = fc->fc_caller) {
@@ -4108,13 +4113,29 @@ bool set_ref_in_previous_funccal(int copyID)
   return false;
 }
 
-static bool set_ref_in_funccal(funccall_T *fc, int copyID)
+/// Set "copyID" in the arguments of the deferred functions of "fc".
+/// Returns true if setting references failed somehow.
+static bool set_ref_in_defer(funccall_T *fc, int64_t copyID)
+{
+  for (int idx = 0; idx < fc->fc_defer.ga_len; idx++) {
+    defer_T *dr = ((defer_T *)fc->fc_defer.ga_data) + idx;
+    for (int i = 0; i < dr->dr_argcount; i++) {
+      if (set_ref_in_item(&dr->dr_argvars[i], copyID, NULL, NULL)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool set_ref_in_funccal(funccall_T *fc, int64_t copyID)
 {
   if (fc->fc_copyID != copyID) {
     fc->fc_copyID = copyID;
     if (set_ref_in_ht(&fc->fc_l_vars.dv_hashtab, copyID, NULL)
         || set_ref_in_ht(&fc->fc_l_avars.dv_hashtab, copyID, NULL)
         || set_ref_in_list_items(&fc->fc_l_varlist, copyID, NULL)
+        || set_ref_in_defer(fc, copyID)
         || set_ref_in_func(NULL, fc->fc_func, copyID)) {
       return true;
     }
@@ -4123,7 +4144,7 @@ static bool set_ref_in_funccal(funccall_T *fc, int copyID)
 }
 
 /// Set "copyID" in all local vars and arguments in the call stack.
-bool set_ref_in_call_stack(int copyID)
+bool set_ref_in_call_stack(int64_t copyID)
 {
   for (funccall_T *fc = current_funccal; fc != NULL;
        fc = fc->fc_caller) {
@@ -4147,7 +4168,7 @@ bool set_ref_in_call_stack(int copyID)
 }
 
 /// Set "copyID" in all functions available by name.
-bool set_ref_in_functions(int copyID)
+bool set_ref_in_functions(int64_t copyID)
 {
   int todo = (int)func_hashtab.ht_used;
   for (hashitem_T *hi = func_hashtab.ht_array; todo > 0 && !got_int; hi++) {
@@ -4164,7 +4185,7 @@ bool set_ref_in_functions(int copyID)
 }
 
 /// Set "copyID" in all function arguments.
-bool set_ref_in_func_args(int copyID)
+bool set_ref_in_func_args(int64_t copyID)
 {
   for (int i = 0; i < funcargs.ga_len; i++) {
     if (set_ref_in_item(((typval_T **)funcargs.ga_data)[i],
@@ -4180,7 +4201,7 @@ bool set_ref_in_func_args(int copyID)
 /// "ht_stack" is used to add hashtabs to be marked.  Can be NULL.
 ///
 /// @return  true if setting references failed somehow.
-bool set_ref_in_func(char *name, ufunc_T *fp_in, int copyID)
+bool set_ref_in_func(char *name, ufunc_T *fp_in, int64_t copyID)
 {
   ufunc_T *fp = fp_in;
   int error = FCERR_NONE;

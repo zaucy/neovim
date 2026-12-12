@@ -41,6 +41,14 @@
 --- ```
 
 local uv = vim.uv
+local uri_parse = require('vim.uri').parse
+
+--- @param path string
+--- @return boolean
+local function is_url(path)
+  -- XXX: always false in nlua0 (build-time generators), which has no C bindings.
+  return vim._core ~= nil and vim._core.path_is_url(path)
+end
 
 local M = {}
 
@@ -94,6 +102,7 @@ function M.dirname(file)
     return nil
   end
   vim.validate('file', file, 'string')
+  --- @cast file string
   local dir = vim.fn.fnamemodify(file, ':h')
   if iswin then
     return (dir:gsub(os_sep, '/'))
@@ -112,6 +121,7 @@ function M.basename(file)
     return nil
   end
   vim.validate('file', file, 'string')
+  --- @cast file string
   local name = vim.fn.fnamemodify(file, ':t')
   if iswin then
     return (name:gsub(os_sep, '/'))
@@ -122,6 +132,8 @@ end
 --- Concatenates partial paths (one absolute or relative path followed by zero or more relative
 --- paths). Slashes are normalized: redundant slashes are removed, and (on Windows) backslashes are
 --- replaced with forward-slashes. Empty segments are removed. Paths are not expanded/resolved.
+---
+--- To join URI paths, see |vim.uri.join()|.
 ---
 --- Examples:
 --- - "foo/", "/bar" => "foo/bar"
@@ -185,7 +197,8 @@ function M.slug(path, opts)
   local maxlen = opts.maxlen or 180
 
   -- Capture URI scheme before normalize() collapses "://" to ":/" (which looks like "C:/")
-  local uri_scheme = path:match('^([a-zA-Z][a-zA-Z0-9.+-]*)://') ---@type string?
+  local uri = uri_parse(path)
+  local uri_scheme = uri and uri.host and uri.scheme
 
   -- Normalize before computing the hash so equivalent paths produce the same result
   path = vim.fs.normalize(path, { plain = true })
@@ -415,7 +428,8 @@ end
 --- Stop searching when this directory is reached. The directory itself is not searched.
 --- @field stop? string
 ---
---- Find only items of the given type. If omitted, all items that match {names} are included.
+--- Find only items of the given type. If omitted, all items that match `names` are included.
+--- With `follow`, a symlink has the type of its target.
 --- @field type? string
 ---
 --- Stop searching after this many matches. Use `math.huge` for "unlimited".
@@ -458,7 +472,7 @@ end
 ---             Must be base names, paths and globs are not supported when {names} is a string or a table.
 ---             If {names} is a function, it is called for each traversed item with args:
 ---             - name: base name of the current item
----             - path: full path of the current item
+---             - path: full path of the directory containing the current item
 ---
 ---             The function should return `true` if the given item is considered a match.
 ---
@@ -506,6 +520,9 @@ function M.find(names, opts)
       test = function(p)
         local t = {}
         for name, type, err in M.dir(p, { err = true }) do
+          if type == 'link' and opts.follow then
+            type = (uv.fs_stat(M.joinpath(p, name)) or {}).type or type
+          end
           if err ~= nil then
             table.insert(errors, err)
           elseif (not opts.type or opts.type == type) and names(name, p) then
@@ -525,7 +542,10 @@ function M.find(names, opts)
         end
         for _, name in ipairs(names) do
           local f = M.joinpath(p, name)
-          local stat = uv.fs_stat(f)
+          local stat = uv.fs_lstat(f)
+          if stat and stat.type == 'link' and opts.follow then
+            stat = uv.fs_stat(f) or stat
+          end
           if stat and (not opts.type or opts.type == stat.type) then
             t[#t + 1] = f
           end
@@ -561,6 +581,9 @@ function M.find(names, opts)
       end
 
       for other, type_, err in M.dir(dir, { err = true }) do
+        if type_ == 'link' and opts.follow then
+          type_ = (uv.fs_stat(M.joinpath(dir, other)) or {}).type or type_
+        end
         if err ~= nil then
           table.insert(errors, err)
         else
@@ -582,11 +605,8 @@ function M.find(names, opts)
             end
           end
 
-          if type_ == 'directory' or (type_ == 'link' and opts.follow) then
-            local f = M.joinpath(dir, other)
-            if type_ == 'directory' or (uv.fs_stat(f) or {}).type == 'directory' then
-              dirs[#dirs + 1] = f
-            end
+          if type_ == 'directory' then
+            dirs[#dirs + 1] = M.joinpath(dir, other)
           end
         end
       end
@@ -622,8 +642,8 @@ end
 --- ```
 ---
 --- @since 12
---- @param source integer|string Buffer number (0 for current buffer) or file path (absolute or
----               relative, expanded via `abspath()`) to begin the search from.
+--- @param source integer|string Buffer number (0 for current buffer), file path (absolute or
+---               relative, expanded via `abspath()`), or "file://" URI to begin the search from.
 --- @param marker (string|string[]|fun(name: string, path: string): boolean)[]|string|fun(name: string, path: string): boolean
 ---               Filename, function, or list thereof, that decides how to find the root. To
 ---               indicate "equal priority", specify items in a nested list `{ { 'a.txt', 'b.lua' }, … }`.
@@ -633,8 +653,8 @@ end
 --- @return string? # Directory path containing one of the given markers, or nil if no directory was
 ---                   found.
 function M.root(source, marker)
-  assert(source, 'missing required argument: source')
-  assert(marker, 'missing required argument: marker')
+  vim.validate('source', source, { 'number', 'string' })
+  vim.validate('marker', marker, { 'string', 'table', 'function' })
 
   local path ---@type string
   if type(source) == 'string' then
@@ -647,6 +667,12 @@ function M.root(source, marker)
     end
   else
     error('invalid type for argument "source": expected string or buffer number')
+  end
+  local uri = uri_parse(path)
+  if uri and uri.scheme == 'file' then
+    path = vim.uri.to_fname(path)
+  elseif is_url(path) then
+    path = assert(uv.cwd())
   end
 
   local markers = type(marker) == 'table' and marker or { marker }
@@ -936,7 +962,7 @@ function M.mkdir(path, opts)
 end
 
 --- @param path string Path to remove
---- @param ty string type of path
+--- @param ty string? type of path
 --- @param recursive? boolean
 --- @param force? boolean
 local function rm(path, ty, recursive, force)
@@ -1006,7 +1032,8 @@ end
 --- Converts `path` to an absolute path. Expands tilde (~) at the beginning of the path (unless
 --- plain=true). Does not check if the path exists, normalize the path, resolve symlinks or
 --- hardlinks (including "." and ".."), or expand environment variables. If the path is already
---- absolute, it is returned unchanged. Converts `\` path separators to `/`.
+--- absolute, it is returned unchanged. Converts `\` path separators to `/`. URLs (e.g.
+--- "fugitive:///a") are returned as-is.
 ---
 --- @since 13
 --- @param path string Path
@@ -1020,6 +1047,10 @@ function M.abspath(path, opts)
   vim.validate('path', path, 'string')
   vim.validate('cwd', opts.cwd, 'string', true)
   vim.validate('plain', opts.plain, 'boolean', true)
+
+  if is_url(path) then
+    return path
+  end
 
   -- Expand ~ to user's home directory
   if not opts.plain then

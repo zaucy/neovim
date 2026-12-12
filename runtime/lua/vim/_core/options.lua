@@ -125,6 +125,7 @@ local function new_buf_opt_accessor(bufnr)
   return setmetatable({}, {
     __index = function(_, k)
       if bufnr == nil and type(k) == 'number' then
+        --- @cast k integer
         return new_buf_opt_accessor(k)
       end
       return api.nvim_get_option_value(k, { buf = bufnr or 0 })
@@ -148,6 +149,7 @@ local function new_win_opt_accessor(winid, bufnr)
   return setmetatable({}, {
     __index = function(_, k)
       if bufnr == nil and type(k) == 'number' then
+        --- @cast k integer
         if winid == nil then
           return new_win_opt_accessor(k)
         else
@@ -299,12 +301,7 @@ local function create_option_accessor(scope)
 
   option_mt = {
     get = function(self)
-      -- `nvim_set_option_value(dry_run)` returns the value in its structured form.
-      return api.nvim_set_option_value(
-        self._name,
-        self._value,
-        { operation = 'set', scope = scope, dry_run = true }
-      )
+      return api.nvim__option_to_object(self._name, self._value)
     end,
 
     append = function(self, right)

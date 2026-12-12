@@ -2,19 +2,19 @@
 ---
 --- Implements cmdwin as a normal window+buffer, instead of the legacy nested `state_enter` loop.
 --- - On confirm, curline is fed back through the cmdline via |nvim_feedkeys()|.
---- - On cancel, curline is pre-filled in the ":" cmdline.
+--- - On cancel, curline and cursor are restored in the cmdline.
 
 local M = {}
 
 --- @class vim._core.cmdwin.State
---- @field type string   ':', '/', '?'
---- @field win integer   cmdwin window id
+--- @field type ':'|'/'|'?'
 --- @field buf integer   cmdwin buffer id
 --- @field caller_win integer  Window to return-to on close
 
 --- @type vim._core.cmdwin.State?
 local state = nil
 
+--- @type table<string, boolean>
 local cmdwin_types = { [':'] = true, ['/'] = true, ['?'] = true }
 
 --- Fills the cmdwin buffer with the cmdline history.
@@ -22,8 +22,7 @@ local cmdwin_types = { [':'] = true, ['/'] = true, ['?'] = true }
 --- @param buf integer
 --- @param type ':'|'/'|'?'
 local function fill_history(buf, type)
-  local histname = type == ':' and 'cmd' or (type == '/' or type == '?') and 'search' or nil
-  assert(histname, 'cmdwin: unknown type: ' .. tostring(type))
+  local histname = type == ':' and 'cmd' or 'search'
   local n = vim.fn.histnr(histname)
   if n <= 0 then -- May be -1 if history is empty.
     return false
@@ -45,19 +44,24 @@ end
 
 --- Open the command-line window.
 ---
---- @param type? string  ':', '/', '?'. Default ':'.
+--- @param type? ':'|'/'|'?' Default ':'.
 --- @param init_line? string  Pre-fill the last line (the "live" cmdline).
 --- @param init_col? integer  1-based cursor column in the last line.
 function M.open(type, init_line, init_col)
   type = type or ':'
   assert(cmdwin_types[type], 'cmdwin: unknown type: ' .. tostring(type))
   if state ~= nil then
-    vim.api.nvim_echo(
-      { { 'E1292: Command-line window is already open', 'ErrorMsg' } },
-      true,
-      { err = true }
-    )
-    return
+    if vim.list_contains(vim.fn.tabpagebuflist(), state.buf) then
+      vim.api.nvim_echo(
+        { { 'E1292: Command-line window is already open', 'ErrorMsg' } },
+        true,
+        { err = true }
+      )
+      return
+    end
+    -- Replace the cmdwin in another tabpage, staying in this window.
+    state.caller_win = vim.api.nvim_get_current_win()
+    M._cleanup()
   end
 
   local caller = vim.api.nvim_get_current_win()
@@ -104,7 +108,6 @@ function M.open(type, init_line, init_col)
 
   state = {
     type = type,
-    win = win,
     buf = buf,
     caller_win = caller,
   }
@@ -168,14 +171,29 @@ function M._cleanup(opts)
   end
 end
 
---- cmdwin window, or nil if not open.
+--- Windows showing the cmdwin buffer (also after `:split`), or empty if not open.
+--- @return integer[]
+function M.wins()
+  return state and vim.fn.win_findbuf(state.buf) or {}
+end
+
+--- Rows covered by cmdwin at bottom of `tab`. 0 if not at the bottom, nil if no cmdwin in `tab`.
+--- @param tab integer
 --- @return integer?
-function M.win()
-  return state and vim.api.nvim_win_is_valid(state.win) and state.win or nil
+function M.bottom_rows(tab)
+  local rows = nil ---@type integer?
+  for _, win in ipairs(M.wins()) do
+    if vim.api.nvim_win_get_tabpage(win) == tab then
+      local info = assert(vim.fn.getwininfo(win)[1])
+      local bottom = vim.api.nvim__win_is_bottom(win)
+      rows = bottom and info.winbar + info.height or rows or 0
+    end
+  end
+  return rows
 end
 
 --- Closes the cmdwin and returns its current line and type.
---- @return string line, string type
+--- @return string line, ':'|'/'|'?' type
 local function _close()
   local line = vim.api.nvim_get_current_line()
   local type = assert(state).type
@@ -198,9 +216,21 @@ function M.cancel()
   if state == nil then -- Not in cmdwin (closed already?).
     return
   end
+  local col = vim.api.nvim_win_get_cursor(0)[2]
+  local insert = vim.api.nvim_get_mode().mode:find('^[iR]') ~= nil
   local line, type = _close()
-  line = line:gsub('%z', '\n'):gsub('(%c)', '\022%1') -- Escape control characters.
-  vim.api.nvim_feedkeys(type .. line, 'nt', true)
+  line = line:gsub('%z', '\n')
+  -- Special case: for non-Insert mode, treat cursor at last char as "after".
+  if not insert and vim.fn.strcharlen(line:sub(col + 1)) <= 1 then
+    col = #line
+  end
+  -- Escape control chars, quotes and bytes >= 0x80 (K_SPECIAL) for a "string" literal.
+  local str = line:gsub('[%c"\\\128-\255]', function(c)
+    return ('\\x%02x'):format(c:byte())
+  end)
+  -- TODO(justinmk): `setcmdline()` is "fed" for scheduling purposes. Use #40419 when it lands.
+  local keys = ('%s%scall setcmdline("%s", %d)\r'):format(type, vim.keycode('<Cmd>'), str, col + 1)
+  vim.api.nvim_feedkeys(keys, 'nt', false)
 end
 
 return M

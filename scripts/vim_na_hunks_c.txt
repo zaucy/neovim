@@ -1,5 +1,7 @@
+^barline_[_a-zA-Z0-9]\+(
 ^build_argv_from_[a-zA-Z0-9_]\+(
 ^change_compatible(
+^clear_chartabsize_arg(
 ^check_restricted(
 ^compatible_set(void)
 ^did_set_compatible(
@@ -16,10 +18,12 @@
 ^did_set_swapsync(
 ^did_set_toolbar[a-zA-Z0-9_]\+(
 ^did_set_ttymouse(
+^did_set_wl[a-z]\+(
 ^do_fixdel(
 ^dynamic_feature(
 ^ex_behave(
 ^ex_open(
+^ex_redrawtabpanel(
 ^ex_scriptversion(
 ^ex_shell(
 ^ex_smile(
@@ -43,17 +47,23 @@
 ^f_test_settime(
 ^f_test_srand_seed(
 ^f_test_void(
+^handle_tabmenu(
 ^init_longVersion(
 ^l\?alloc(size_t
 ^l\?alloc[a-zA-Z0-9_]\+(size_t
+^list_features(
 ^mch_create_pty_channel(
+^mch_fopen(
 ^mch_job_[a-z]\+(
+^mch_libcall(
 ^mch_[_a-z]\+_job(job_T
 ^mem_[a-zA-Z0-9_]\+(
 ^parse_argument_types(
 ^parse_queued_messages(
+^ret_[_a-z]\+(
 ^restore_buffer(bufref_T
 ^shortpath_[_a-zA-Z0-9]\+(
+^static char \*(features\[\]) =
 ^static convertStruct [a-zA-Z]\+\[\] =
 ^static int included_patches\[\] =
 ^static struct interval emoji_all\[\] =

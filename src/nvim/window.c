@@ -397,7 +397,7 @@ newwindow:
       if (Prenum) {  // go to specified window
         win_T *last_focusable = firstwin;
         for (wp = firstwin; --Prenum > 0;) {
-          if (!wp->w_floating || (!wp->w_config.hide && wp->w_config.focusable)) {
+          if (!wp->w_floating || win_is_focusable(wp)) {
             last_focusable = wp;
           }
           if (wp->w_next == NULL) {
@@ -405,8 +405,7 @@ newwindow:
           }
           wp = wp->w_next;
         }
-        while (wp != NULL && wp->w_floating
-               && (wp->w_config.hide || !wp->w_config.focusable)) {
+        while (wp != NULL && wp->w_floating && !win_is_focusable(wp)) {
           wp = wp->w_next;
         }
         if (wp == NULL) {  // went past the last focusable window
@@ -418,14 +417,12 @@ newwindow:
           if (wp == NULL) {
             wp = lastwin;  // wrap around
           }
-          while (wp != NULL && wp->w_floating
-                 && (wp->w_config.hide || !wp->w_config.focusable)) {
+          while (wp != NULL && wp->w_floating && !win_is_focusable(wp)) {
             wp = wp->w_prev;
           }
         } else {  // go to next window
           wp = curwin->w_next;
-          while (wp != NULL && wp->w_floating
-                 && (wp->w_config.hide || !wp->w_config.focusable)) {
+          while (wp != NULL && wp->w_floating && !win_is_focusable(wp)) {
             wp = wp->w_next;
           }
           if (wp == NULL) {
@@ -441,14 +438,14 @@ newwindow:
   case 'j':
   case K_DOWN:
   case Ctrl_J:
-    win_goto_ver(false, Prenum1);
+    win_goto_neighbor('j', Prenum1);
     break;
 
   // cursor to window above
   case 'k':
   case K_UP:
   case Ctrl_K:
-    win_goto_ver(true, Prenum1);
+    win_goto_neighbor('k', Prenum1);
     break;
 
   // cursor to left window
@@ -456,14 +453,14 @@ newwindow:
   case K_LEFT:
   case Ctrl_H:
   case K_BS:
-    win_goto_hor(true, Prenum1);
+    win_goto_neighbor('h', Prenum1);
     break;
 
   // cursor to right window
   case 'l':
   case K_RIGHT:
   case Ctrl_L:
-    win_goto_hor(false, Prenum1);
+    win_goto_neighbor('l', Prenum1);
     break;
 
   // move window to new tab page
@@ -505,7 +502,7 @@ newwindow:
   // cursor to last accessed (previous) window
   case 'p':
   case Ctrl_P:
-    if (!win_valid(prevwin) || prevwin->w_config.hide || !prevwin->w_config.focusable) {
+    if (!win_valid(prevwin) || !win_is_focusable(prevwin)) {
       beep_flush();
     } else {
       win_goto(prevwin);
@@ -945,10 +942,9 @@ void ui_ext_win_position(win_T *wp, bool validate)
 
     int comp_row = (int)row - (south ? wp->w_height_outer : 0);
     int comp_col = (int)col - (east ? wp->w_width_outer : 0);
-    int above_ch = wp->w_config.zindex < kZIndexMessages ? (int)p_ch : 0;
     comp_row += grid->comp_row;
     comp_col += grid->comp_col;
-    comp_row = MAX(MIN(comp_row, Rows - wp->w_height_outer - above_ch), 0);
+    comp_row = MAX(MIN(comp_row, Rows - wp->w_height_outer - win_float_above_ch(wp)), 0);
     if (!c.fixed || east) {
       comp_col = MAX(MIN(comp_col, Columns - wp->w_width_outer), 0);
     }
@@ -958,6 +954,9 @@ void ui_ext_win_position(win_T *wp, bool validate)
     if (!c.hide) {
       ui_comp_put_grid(&wp->w_grid_alloc, comp_row, comp_col,
                        wp->w_height_outer, wp->w_width_outer, valid, false);
+      if (resort) {
+        ui_comp_compose_grid(&wp->w_grid_alloc);
+      }
       if (ui_has(kUIMultigrid)) {
         String anchor = cstr_as_string(float_anchor_str[c.anchor]);
         ui_call_win_float_pos(wp->w_grid_alloc.handle, wp->handle, anchor,
@@ -983,52 +982,65 @@ void ui_ext_win_position(win_T *wp, bool validate)
   }
 }
 
+/// Gets the |ui-event-win_viewport| "scroll_delta": the rows wp.w_topline moved since the last
+/// event. PERF: Beyond the viewport it counts buffer-lines, to limit the cost of win_text_height().
+static int64_t win_viewport_scroll_delta(win_T *wp, linenr_T line_count)
+{
+  // Avoid ml_get errors.
+  const linenr_T cur_topline = MIN(wp->w_topline, line_count);
+  const linenr_T cur_botline = MIN(wp->w_botline, line_count);
+  int64_t const max = wp->w_view_height;  // Measure within viewport; beyond it, only count lines.
+  int64_t delta = 0;
+  linenr_T last_topline = wp->w_viewport_last_topline;
+  linenr_T last_botline = wp->w_viewport_last_botline;
+  int last_topfill = wp->w_viewport_last_topfill;
+  int64_t last_skipcol = wp->w_viewport_last_skipcol;
+  if (last_topline > line_count) {
+    delta -= last_topline - line_count;
+    last_topline = line_count;
+    last_topfill = 0;
+    last_skipcol = MAXCOL;
+  }
+  last_botline = MIN(last_botline, line_count);
+  if (cur_topline < last_topline
+      || (cur_topline == last_topline && wp->w_skipcol < last_skipcol)) {
+    int64_t vcole = last_skipcol;
+    linenr_T lnume = last_topline;
+    if (last_topline > 0 && cur_botline < last_topline) {
+      // Scrolling too many lines: only give an approximate "scroll_delta".
+      delta -= last_topline - cur_botline;
+      lnume = cur_botline;
+      vcole = 0;
+    }
+    linenr_T const lnum_end = lnume;
+    int64_t const height = win_text_height(wp, cur_topline, wp->w_skipcol, &lnume, &vcole, NULL,
+                                           max, true);
+    delta -= height + (height >= max ? MAX(lnum_end - lnume - 1, 0) : 0);
+  } else if (cur_topline > last_topline
+             || (cur_topline == last_topline && wp->w_skipcol > last_skipcol)) {
+    int64_t vcole = wp->w_skipcol;
+    linenr_T lnume = cur_topline;
+    if (last_botline > 0 && cur_topline > last_botline) {
+      // Scrolling too many lines: only give an approximate "scroll_delta".
+      delta += cur_topline - last_botline;
+      lnume = last_botline;
+      vcole = 0;
+    }
+    linenr_T const lnum_end = lnume;
+    int64_t const height = win_text_height(wp, last_topline, last_skipcol, &lnume, &vcole, NULL,
+                                           max, true);
+    delta += height + (height >= max ? MAX(lnum_end - lnume - 1, 0) : 0);
+  }
+  return delta + last_topfill - wp->w_topfill;
+}
+
 void ui_ext_win_viewport(win_T *wp)
 {
   // NOTE: The win_viewport command is delayed until the next flush when there are pending updates.
   // This ensures that the updates and the viewport are sent together.
   if ((wp == curwin || ui_has(kUIMultigrid)) && wp->w_viewport_invalid && wp->w_redr_type == 0) {
     const linenr_T line_count = wp->w_buffer->b_ml.ml_line_count;
-    // Avoid ml_get errors when producing "scroll_delta".
-    const linenr_T cur_topline = MIN(wp->w_topline, line_count);
-    const linenr_T cur_botline = MIN(wp->w_botline, line_count);
-    int64_t delta = 0;
-    linenr_T last_topline = wp->w_viewport_last_topline;
-    linenr_T last_botline = wp->w_viewport_last_botline;
-    int last_topfill = wp->w_viewport_last_topfill;
-    int64_t last_skipcol = wp->w_viewport_last_skipcol;
-    if (last_topline > line_count) {
-      delta -= last_topline - line_count;
-      last_topline = line_count;
-      last_topfill = 0;
-      last_skipcol = MAXCOL;
-    }
-    last_botline = MIN(last_botline, line_count);
-    if (cur_topline < last_topline
-        || (cur_topline == last_topline && wp->w_skipcol < last_skipcol)) {
-      int64_t vcole = last_skipcol;
-      linenr_T lnume = last_topline;
-      if (last_topline > 0 && cur_botline < last_topline) {
-        // Scrolling too many lines: only give an approximate "scroll_delta".
-        delta -= last_topline - cur_botline;
-        lnume = cur_botline;
-        vcole = 0;
-      }
-      delta -= win_text_height(wp, cur_topline, wp->w_skipcol, &lnume, &vcole, NULL, INT64_MAX);
-    } else if (cur_topline > last_topline
-               || (cur_topline == last_topline && wp->w_skipcol > last_skipcol)) {
-      int64_t vcole = wp->w_skipcol;
-      linenr_T lnume = cur_topline;
-      if (last_botline > 0 && cur_topline > last_botline) {
-        // Scrolling too many lines: only give an approximate "scroll_delta".
-        delta += cur_topline - last_botline;
-        lnume = last_botline;
-        vcole = 0;
-      }
-      delta += win_text_height(wp, last_topline, last_skipcol, &lnume, &vcole, NULL, INT64_MAX);
-    }
-    delta += last_topfill;
-    delta -= wp->w_topfill;
+    int64_t const delta = win_viewport_scroll_delta(wp, line_count);
     linenr_T ev_botline = wp->w_botline;
     if (ev_botline == line_count + 1 && wp->w_empty_rows == 0) {
       // TODO(bfredl): The might be more cases to consider, like how does this
@@ -1763,8 +1775,8 @@ bool tabpage_win_valid(const tabpage_T *tp, const win_T *win)
   return false;
 }
 
-// Find window "handle" in the current tab page.
-// Return NULL if not found.
+/// Finds window `handle` in the current tabpage, or NULL.
+/// Note: use handle_get_window() to search all tabpages.
 win_T *win_find_by_handle(handle_T handle)
   FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT
 {
@@ -3019,7 +3031,7 @@ int win_close(win_T *win, bool free_buf, bool force)
           break;
         }
         if (!wp->w_p_pvw && !bt_quickfix(wp->w_buffer)
-            && !(wp->w_floating && (wp->w_config.hide || !wp->w_config.focusable))) {
+            && !(wp->w_floating && !win_is_focusable(wp))) {
           curwin = wp;
           break;
         }
@@ -3438,16 +3450,17 @@ win_T *winframe_remove(win_T *win, int *dirp, tabpage_T *tp, frame_T **unflat_al
 
   if (*dirp == 'v') {
     frame_new_height(altfr, altfr->fr_height + frp_close->fr_height,
-                     altfr == frp_close->fr_next, false, false);
+                     altfr == frp_close->fr_next, !frame_fixed_height(altfr), false);
   } else {
     assert(*dirp == 'h');
     frame_new_width(altfr, altfr->fr_width + frp_close->fr_width,
-                    altfr == frp_close->fr_next, false);
+                    altfr == frp_close->fr_next, !frame_fixed_height(altfr));
   }
 
-  // If the altframe wasn't adjacent and left/above, resizing it will have
-  // changed window positions within the parent frame.  Recompute them.
-  if (altfr != frp_close->fr_prev) {
+  // If the altframe wasn't adjacent and left/above, or if it contains nested
+  // frames, resizing it may have changed window positions within the parent
+  // frame.  Recompute them.
+  if (altfr != frp_close->fr_prev || altfr->fr_layout != FR_LEAF) {
     frame_comp_pos(frp_close->fr_parent, &row, &col);
   }
 
@@ -3650,8 +3663,9 @@ void winframe_restore(win_T *wp, int dir, frame_T *unflat_altfr)
   }
 
   // Recompute window positions within the parent frame to restore them.
-  // Positions were unchanged if the altframe was adjacent and left/above.
-  if (unflat_altfr != frp->fr_prev) {
+  // Positions were unchanged if the altframe was a single window adjacent
+  // and left/above.
+  if (unflat_altfr != frp->fr_prev || unflat_altfr->fr_layout != FR_LEAF) {
     const win_T *const topleft = frame2win(frp->fr_parent);
     int row = topleft->w_winrow;
     int col = topleft->w_wincol;
@@ -3774,11 +3788,13 @@ static bool frame_has_win(const frame_T *frp, const win_T *wp)
   return false;
 }
 
-/// Check if current window is at the bottom
-/// Returns true if there are no windows below current window
-static bool is_bottom_win(win_T *wp)
+/// Checks if no window is below `wp` in its tabpage. False for a float.
+bool win_is_bottom(win_T *wp)
   FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT FUNC_ATTR_NONNULL_ALL
 {
+  if (wp->w_floating) {
+    return false;  // Not in the frame tree (`w_frame` is NULL).
+  }
   for (frame_T *frp = wp->w_frame; frp->fr_parent != NULL; frp = frp->fr_parent) {
     if (frp->fr_parent->fr_layout == FR_COL && frp->fr_next != NULL) {
       return false;
@@ -3810,7 +3826,7 @@ void frame_new_height(frame_T *topfrp, int height, bool topfirst, bool wfh, bool
   if (topfrp->fr_win != NULL) {
     // Simple case: just one window.
     win_T *wp = topfrp->fr_win;
-    if (is_bottom_win(wp)) {
+    if (win_is_bottom(wp)) {
       wp->w_hsep_height = 0;
     }
     win_new_height(wp, height - wp->w_hsep_height - wp->w_status_height);
@@ -4042,13 +4058,13 @@ static void frame_new_width(frame_T *topfrp, int width, bool leftfirst, bool wfw
     if (extra_cols < 0) {
       // reduce frame width, rightmost frame first
       while (frp != NULL) {
-        int w = frame_minwidth(frp, NULL);
-        if (frp->fr_width + extra_cols < w) {
-          extra_cols += frp->fr_width - w;
-          frame_new_width(frp, w, leftfirst, wfw);
-        } else {
-          frame_new_width(frp, frp->fr_width + extra_cols,
-                          leftfirst, wfw);
+        int old_width = frp->fr_width;
+        frame_new_width(frp, MAX(old_width + extra_cols, frame_minwidth(frp, NULL)),
+                        leftfirst, wfw);
+        // Take the rest from the next frame. Count the width actually taken: a frame may stay wider
+        // than requested, e.g. if it contains a 'winfixwidth' window.
+        extra_cols += old_width - frp->fr_width;
+        if (extra_cols >= 0) {
           break;
         }
         if (leftfirst) {
@@ -5040,8 +5056,6 @@ void tabpage_move(int nr)
 /// position to keep the same Visual area.
 void win_goto(win_T *wp)
 {
-  win_T *owp = curwin;
-
   if (text_or_buf_locked()) {
     beep_flush();
     return;
@@ -5060,14 +5074,6 @@ void win_goto(win_T *wp)
   }
 
   win_enter(wp, true);
-
-  // Conceal cursor line in previous window, unconceal in current window.
-  if (win_valid(owp) && owp->w_p_cole > 0 && !msg_scrolled) {
-    redrawWinline(owp, owp->w_cursor.lnum);
-  }
-  if (curwin->w_p_cole > 0 && !msg_scrolled) {
-    redrawWinline(curwin, curwin->w_cursor.lnum);
-  }
 }
 
 // Find the tabpage for window "win".
@@ -5081,59 +5087,67 @@ tabpage_T *win_find_tabpage(win_T *win)
   return NULL;
 }
 
-/// Get the above or below neighbor window of the specified window.
+// Floats have no neighbors, so use prevwin (or firstwin) of "tp".
+static win_T *win_float_neighbor(tabpage_T *tp)
+{
+  win_T *wp = tp == curtab ? prevwin : tp->tp_prevwin;
+  return tabpage_win_valid(tp, wp) && !wp->w_floating
+         ? wp : (tp == curtab ? firstwin : tp->tp_firstwin);
+}
+
+/// Get the above/below or left/right neighbor window of the specified window.
 ///
 /// Returns the specified window if the neighbor is not found.
-/// Returns the previous window if the specifiecied window is a floating window.
+/// Returns the previous window if the specified window is a floating window.
 ///
-/// @param up     true for the above neighbor
+/// @param dir    'h', 'j', 'k' or 'l'
 /// @param count  nth neighbor window
 ///
 /// @return       found window
-win_T *win_vert_neighbor(tabpage_T *tp, win_T *wp, bool up, int count)
+win_T *win_neighbor(tabpage_T *tp, win_T *wp, int dir, int count)
 {
+  bool vert = dir == 'j' || dir == 'k';
+  bool back = dir == 'k' || dir == 'h';
+  int layout = vert ? FR_COL : FR_ROW;
+  int pos = vert ? wp->w_wincol + wp->w_wcol : wp->w_winrow + wp->w_wrow;
   frame_T *foundfr = wp->w_frame;
 
   if (wp->w_floating) {
-    return win_valid(prevwin) && !prevwin->w_floating ? prevwin : firstwin;
+    return win_float_neighbor(tp);
   }
 
   while (count--) {
     frame_T *nfr;
-    // First go upwards in the tree of frames until we find an upwards or
-    // downwards neighbor.
+    // First go upwards in the tree of frames until we find a neighbor.
     frame_T *fr = foundfr;
     while (true) {
       if (fr == tp->tp_topframe) {
         goto end;
       }
-      if (up) {
-        nfr = fr->fr_prev;
-      } else {
-        nfr = fr->fr_next;
-      }
-      if (fr->fr_parent->fr_layout == FR_COL && nfr != NULL) {
+      nfr = back ? fr->fr_prev : fr->fr_next;
+      if (fr->fr_parent->fr_layout == layout && nfr != NULL) {
         break;
       }
       fr = fr->fr_parent;
     }
 
-    // Now go downwards to find the bottom or top frame in it.
+    // Now go downwards to find the first or last frame in it.
     while (true) {
       if (nfr->fr_layout == FR_LEAF) {
         foundfr = nfr;
         break;
       }
       fr = nfr->fr_child;
-      if (nfr->fr_layout == FR_ROW) {
-        // Find the frame at the cursor row.
-        while (fr->fr_next != NULL
-               && frame2win(fr)->w_wincol + fr->fr_width
-               <= wp->w_wincol + wp->w_wcol) {
-          fr = fr->fr_next;
+      if (nfr->fr_layout != layout) {
+        // Find the frame at the cursor position.
+        for (; fr->fr_next != NULL; fr = fr->fr_next) {
+          int edge = vert ? frame2win(fr)->w_wincol + fr->fr_width
+                          : frame2win(fr)->w_winrow + fr->fr_height;
+          if (edge > pos) {
+            break;
+          }
         }
-      }
-      if (nfr->fr_layout == FR_COL && up) {
+      } else if (back) {
         while (fr->fr_next != NULL) {
           fr = fr->fr_next;
         }
@@ -5145,89 +5159,13 @@ end:
   return foundfr != NULL ? foundfr->fr_win : NULL;
 }
 
-/// Move to window above or below "count" times.
+/// Move to window above/below or left/right "count" times.
 ///
-/// @param up     true to go to win above
+/// @param dir    'h', 'j', 'k' or 'l'
 /// @param count  go count times into direction
-static void win_goto_ver(bool up, int count)
+static void win_goto_neighbor(int dir, int count)
 {
-  win_T *win = win_vert_neighbor(curtab, curwin, up, count);
-  if (win != NULL) {
-    win_goto(win);
-  }
-}
-
-/// Get the left or right neighbor window of the specified window.
-///
-/// Returns the specified window if the neighbor is not found.
-/// Returns the previous window if the specifiecied window is a floating window.
-///
-/// @param left  true for the left neighbor
-/// @param count nth neighbor window
-///
-/// @return      found window
-win_T *win_horz_neighbor(tabpage_T *tp, win_T *wp, bool left, int count)
-{
-  frame_T *foundfr = wp->w_frame;
-
-  if (wp->w_floating) {
-    return win_valid(prevwin) && !prevwin->w_floating ? prevwin : firstwin;
-  }
-
-  while (count--) {
-    frame_T *nfr;
-    // First go upwards in the tree of frames until we find a left or
-    // right neighbor.
-    frame_T *fr = foundfr;
-    while (true) {
-      if (fr == tp->tp_topframe) {
-        goto end;
-      }
-      if (left) {
-        nfr = fr->fr_prev;
-      } else {
-        nfr = fr->fr_next;
-      }
-      if (fr->fr_parent->fr_layout == FR_ROW && nfr != NULL) {
-        break;
-      }
-      fr = fr->fr_parent;
-    }
-
-    // Now go downwards to find the leftmost or rightmost frame in it.
-    while (true) {
-      if (nfr->fr_layout == FR_LEAF) {
-        foundfr = nfr;
-        break;
-      }
-      fr = nfr->fr_child;
-      if (nfr->fr_layout == FR_COL) {
-        // Find the frame at the cursor row.
-        while (fr->fr_next != NULL
-               && frame2win(fr)->w_winrow + fr->fr_height
-               <= wp->w_winrow + wp->w_wrow) {
-          fr = fr->fr_next;
-        }
-      }
-      if (nfr->fr_layout == FR_ROW && left) {
-        while (fr->fr_next != NULL) {
-          fr = fr->fr_next;
-        }
-      }
-      nfr = fr;
-    }
-  }
-end:
-  return foundfr != NULL ? foundfr->fr_win : NULL;
-}
-
-/// Move to left or right window.
-///
-/// @param left   true to go to left window
-/// @param count  go count times into direction
-static void win_goto_hor(bool left, int count)
-{
-  win_T *win = win_horz_neighbor(curtab, curwin, left, count);
+  win_T *win = win_neighbor(curtab, curwin, dir, count);
   if (win != NULL) {
     win_goto(win);
   }
@@ -5281,7 +5219,7 @@ static void win_enter_ext(win_T *const wp, const int flags)
 
   // sync undo before leaving the current buffer
   if ((flags & WEE_UNDO_SYNC) && curbuf != wp->w_buffer) {
-    u_sync(false);
+    u_sync(curbuf, false);
   }
 
   // Might need to scroll the old window before switching, e.g., when the
@@ -5359,76 +5297,89 @@ static void win_enter_ext(win_T *const wp, const int flags)
     win_setwidth((int)p_wiw);
   }
 
+  // Conceal cursor line in previous window, unconceal in current window.
+  if (!curwin_invalid && win_valid(prevwin) && prevwin->w_p_cole > 0
+      && !conceal_cursor_line(prevwin)) {
+    conceal_redraw_cursor_line(prevwin);
+  }
+  if (curwin->w_p_cole > 0 && !conceal_cursor_line(curwin)) {
+    conceal_redraw_cursor_line(curwin);
+  }
+
   setmouse();                   // in case jumped to/from help buffer
 
   // Change directories when the 'acd' option is set.
   do_autochdir();
 }
 
-/// Applies the effective current-directory of the current window (its window-local, buffer-local,
-/// tab-local or the global directory). Called after setting curbuf/curwin.
+/// Gets CWD, and repairs `globaldir` and buffer names (shorten_fnames()) in case the
+/// process-global CWD changed without Nvim's knowledge (e.g. "raw" vim.uv.chdir()).
 ///
-/// @param cause What caused the switch, reported by the DirChanged event.
+/// @param[out] cwd  Gets the CWD. Error message on FAIL.
+/// @return  OK, or FAIL if CWD is unknown (e.g. deleted).
+int refresh_cwd(char cwd[MAXPATHL])
+{
+  if (os_dirname(cwd, MAXPATHL) != OK) {
+    return FAIL;
+  }
+  if (!fnames_relative_to(cwd)) {
+    xfree(globaldir);
+    globaldir = xstrdup(cwd);
+    shorten_fnames(true);
+  }
+  return OK;
+}
+
+/// Changes CWD to the effective dir of curwin (or `cwd_win`). Reformats buffer names
+/// (shorten_fnames).
+///
+/// @param cause  What caused the change, reported by DirChanged. kCdCauseOther: no DirChanged,
+///               `cwd_win` decides CWD. If entering a win/buf, 'autochdir' decides instead (see do_autochdir()).
 void update_cwd(CdCause cause)
 {
-  // New directory is either the local directory of the window, buffer, tab or NULL.
-  char *new_dir;
-  CdScope scope;
-
-  if (curbuf->b_localdir) {
-    new_dir = curbuf->b_localdir;
-    scope = kCdScopeBuffer;
-  } else if (curwin->w_localdir) {
-    new_dir = curwin->w_localdir;
-    scope = kCdScopeWindow;
-  } else if (curtab->tp_localdir) {
-    new_dir = curtab->tp_localdir;
-    scope = kCdScopeTabpage;
-  } else {
-    new_dir = NULL;
-    scope = kCdScopeGlobal;
+  if (cause != kCdCauseOther) {
+    cwd_win = 0;  // Entered a window or changed its dirs: CWD follows it.
+  }
+  if ((cause == kCdCauseWindow || cause == kCdCauseBuffer) && is_autochdir()) {
+    return;
   }
 
   char cwd[MAXPATHL];
-  if (os_dirname(cwd, MAXPATHL) != OK) {
-    cwd[0] = NUL;
+  bool known = refresh_cwd(cwd) == OK;  // Before reading `globaldir`, which it may replace.
+
+  win_T *wp = cwd_win == 0 ? NULL : handle_get_window(cwd_win);
+  wp = wp != NULL ? wp : curwin;
+  buf_T *buf = wp == curwin ? curbuf : wp->w_buffer;
+  tabpage_T *tp = wp == curwin ? curtab : win_find_tabpage(wp);
+  char *new_dir = globaldir;
+  CdScope scope = kCdScopeGlobal;
+  if (buf->b_localdir) {
+    new_dir = buf->b_localdir;
+    scope = kCdScopeBuffer;
+  } else if (wp->w_localdir) {
+    new_dir = wp->w_localdir;
+    scope = kCdScopeWindow;
+  } else if (tp != NULL && tp->tp_localdir) {
+    new_dir = tp->tp_localdir;
+    scope = kCdScopeTabpage;
   }
 
-  if (new_dir) {
-    // Window/buffer/tab has a local directory: Save current directory as global
-    // (unless that was done already) and change to the local directory.
-    if (globaldir == NULL) {
-      if (cwd[0] != NUL) {
-        globaldir = xstrdup(cwd);
-      }
-    }
-    bool dir_differs = !path_equal(new_dir, cwd, kPathCmpLiteral);
-    if (!p_acd && dir_differs) {
+  if (new_dir != NULL && (!known || strcmp(new_dir, cwd) != 0)) {
+    new_dir = xstrdup(new_dir);  // DirChangedPre may free it (e.g. `:cd` replaces `globaldir`).
+    bool events = !p_acd && cause != kCdCauseOther;
+    if (events) {
       do_autocmd_dirchanged(new_dir, scope, cause, true);
     }
-    if (os_chdir(new_dir) == 0) {
-      if (!p_acd && dir_differs) {
-        do_autocmd_dirchanged(new_dir, scope, cause, false);
-      }
-    }
-    last_chdir_reason = NULL;
+    bool ok = os_chdir(new_dir) == 0;
+    // Buffer names are relative to CWD, so must follow it. #41424
+    // Before DirChanged, else its handlers mistake this for a raw chdir (see refresh_cwd()).
     shorten_fnames(true);
-  } else if (globaldir != NULL) {
-    // Window nor buffer have a local directory and we are not in the global
-    // directory: Change to the global directory.
-    bool dir_differs = !path_equal(globaldir, cwd, kPathCmpLiteral);
-    if (!p_acd && dir_differs) {
-      do_autocmd_dirchanged(globaldir, kCdScopeGlobal, cause, true);
+    if (ok && events) {
+      do_autocmd_dirchanged(new_dir, scope, cause, false);
     }
-    if (os_chdir(globaldir) == 0) {
-      if (!p_acd && dir_differs) {
-        do_autocmd_dirchanged(globaldir, kCdScopeGlobal, cause, false);
-      }
-    }
-    XFREE_CLEAR(globaldir);
-    last_chdir_reason = NULL;
-    shorten_fnames(true);
+    xfree(new_dir);
   }
+  last_chdir_reason = NULL;
 }
 
 /// Jump to the first open window that contains buffer "buf", if one exists.
@@ -6889,7 +6840,9 @@ static void win_fix_cursor(bool normal)
   win_T *wp = curwin;
 
   if (!wp->w_do_win_fix_cursor
-      || wp->w_buffer->b_ml.ml_line_count < wp->w_view_height) {
+      || wp->w_buffer->b_ml.ml_line_count < wp->w_view_height
+      // In cmdline: defer until next resize, so temp 'cmdheight' does not move cursor. #42386
+      || (get_real_state() & MODE_CMDLINE)) {
     return;
   }
 
@@ -7186,7 +7139,7 @@ void command_height(void)
   redraw_cmdline = true;
 
   // Clear the cmdheight area.
-  if (msg_scrolled == 0 && full_screen) {
+  if (msg_scrolled == 0 && starting != NO_SCREEN) {
     GridView *grid = &default_gridview;
     if (!ui_has(kUIMessages)) {
       msg_grid_validate();
@@ -7313,7 +7266,7 @@ static void last_status_rec(frame_T *fr, bool statusline, bool is_stl_global)
 {
   if (fr->fr_layout == FR_LEAF) {
     win_T *wp = fr->fr_win;
-    bool is_last = is_bottom_win(wp);
+    bool is_last = win_is_bottom(wp);
 
     if (is_last) {
       if (wp->w_status_height != 0 && (!statusline || is_stl_global)) {
@@ -7482,8 +7435,7 @@ int min_rows(tabpage_T *tp) FUNC_ATTR_NONNULL_ALL
   return total;
 }
 
-/// Return the minimal number of rows that is needed on the screen to display
-/// the current number of windows for all tab pages.
+/// Minimum number of screen-rows needed to display the current windows for all tabpages.
 int min_rows_for_all_tabpages(void)
 {
   if (firstwin == NULL) {       // not initialized yet
@@ -7499,6 +7451,20 @@ int min_rows_for_all_tabpages(void)
     total = MAX(total, n);
   }
   total += tabline_height() + global_stl_height();
+  return total;
+}
+
+/// Minimum number of screen-columns needed to display the current windows for all tabpages.
+int min_cols_for_all_tabpages(void)
+{
+  if (firstwin == NULL) {       // not initialized yet
+    return MIN_COLUMNS;
+  }
+
+  int total = 0;
+  FOR_ALL_TABS(tp) {
+    total = MAX(total, frame_minwidth(tp->tp_topframe, NULL));
+  }
   return total;
 }
 
@@ -7951,4 +7917,9 @@ win_T *lastwin_nofloating(tabpage_T *tp)
     res = res->w_prev;
   }
   return res;
+}
+
+bool win_is_focusable(const win_T *wp)
+{
+  return wp->w_config.focusable && !wp->w_config.hide;
 }

@@ -479,7 +479,6 @@ static garray_T dbg_breakp = { 0, 0, sizeof(struct debuggy), 4, NULL };
 #define BREAKP(idx)             (((struct debuggy *)dbg_breakp.ga_data)[idx])
 #define DEBUGGY(gap, idx)       (((struct debuggy *)(gap)->ga_data)[idx])
 static int last_breakp = 0;     // nr of last defined breakpoint
-static bool has_expr_breakpoint = false;
 
 // Profiling uses file and func names similar to breakpoints.
 static garray_T prof_ga = { 0, 0, sizeof(struct debuggy), 4, NULL };
@@ -624,9 +623,6 @@ void ex_breakadd(exarg_T *eap)
     // DBG_EXPR
     DEBUGGY(gap, gap->ga_len++).dbg_nr = ++last_breakp;
     debug_tick++;
-    if (gap == &dbg_breakp) {
-      has_expr_breakpoint = true;
-    }
   }
 }
 
@@ -637,17 +633,6 @@ void ex_debuggreedy(exarg_T *eap)
     debug_greedy = true;
   } else {
     debug_greedy = false;
-  }
-}
-
-static void update_has_expr_breakpoint(void)
-{
-  has_expr_breakpoint = false;
-  for (int i = 0; i < dbg_breakp.ga_len; i++) {
-    if (BREAKP(i).dbg_type == DBG_EXPR) {
-      has_expr_breakpoint = true;
-      break;
-    }
   }
 }
 
@@ -694,6 +679,9 @@ void ex_breakdel(exarg_T *eap)
       }
     }
     xfree(bp->dbg_name);
+    if (bp->dbg_type == DBG_EXPR) {
+      tv_free(bp->dbg_val);
+    }
   }
 
   if (todel < 0) {
@@ -703,8 +691,7 @@ void ex_breakdel(exarg_T *eap)
 
   while (!GA_EMPTY(gap)) {
     xfree(DEBUGGY(gap, todel).dbg_name);
-    if (DEBUGGY(gap, todel).dbg_type == DBG_EXPR
-        && DEBUGGY(gap, todel).dbg_val != NULL) {
+    if (DEBUGGY(gap, todel).dbg_type == DBG_EXPR) {
       tv_free(DEBUGGY(gap, todel).dbg_val);
     }
     vim_regfree(DEBUGGY(gap, todel).dbg_prog);
@@ -724,9 +711,6 @@ void ex_breakdel(exarg_T *eap)
   // If all breakpoints were removed clear the array.
   if (GA_EMPTY(gap)) {
     ga_clear(gap);
-  }
-  if (gap == &dbg_breakp) {
-    update_has_expr_breakpoint();
   }
 }
 

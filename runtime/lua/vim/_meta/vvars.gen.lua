@@ -30,6 +30,11 @@ vim.v.argf = ...
 --- @type string[]
 vim.v.argv = ...
 
+--- `v:true` during `multicursor` cascade, `v:false` otherwise.
+--- Read-only.
+--- @type boolean
+vim.v.cascading = ...
+
 --- Argument for evaluating 'formatexpr' and used for the typed
 --- character when using <expr> in an abbreviation `:map-<expr>`.
 --- It is also used by the `InsertCharPre`, `InsertEnter`,
@@ -669,9 +674,10 @@ vim.v.shell_error = ...
 vim.v.stacktrace = ...
 
 --- The reason Nvim started. Possible values:
---- - "normal"    Normal startup, yearning for life, etc.
---- - "restart"   Started by `:restart`.
---- - "restart!"  Started by `:restart!`.
+--- - "normal"      Normal startup, yearning for life, etc.
+--- - "restart"     Started by `:restart`.
+--- - "restart!"    Started by `:restart!`.
+--- - "remote-ssh"  Started by `remote-ssh`.
 ---
 --- Read-only.
 --- @type string

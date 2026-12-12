@@ -93,6 +93,7 @@
 #include "nvim/spell.h"
 #include "nvim/state_defs.h"
 #include "nvim/strings.h"
+#include "nvim/syntax.h"
 #include "nvim/terminal.h"
 #include "nvim/types_defs.h"
 #include "nvim/ui.h"
@@ -347,10 +348,11 @@ static int linelen(int *has_tab)
   return len;
 }
 
-// Buffer for two lines used during sorting.  They are allocated to
-// contain the longest line being sorted.
+// Buffer for a line used during sorting.  It is allocated to contain the
+// longest line being sorted.
 static char *sortbuf1;
-static char *sortbuf2;
+// NUL-terminated sort keys of all lines.
+static char *sort_keys;
 
 static bool sort_lc;      ///< sort using locale
 static bool sort_ic;      ///< ignore case
@@ -364,10 +366,7 @@ static bool sort_abort;   ///< flag to indicate if sorting has been interrupted
 typedef struct {
   linenr_T lnum;          ///< line number
   union {
-    struct {
-      varnumber_T start_col_nr;  ///< starting column number
-      varnumber_T end_col_nr;    ///< ending column number
-    } line;
+    size_t key_off;       ///< offset of the key in "sort_keys"
     struct {
       varnumber_T value;         ///< value if sorting by integer
       bool is_number;            ///< true when line contains a number
@@ -401,8 +400,6 @@ static int sort_compare(const void *s1, const void *s2)
     sort_abort = true;
   }
 
-  // When sorting numbers "start_col_nr" is the number, not the column
-  // number.
   if (sort_nr) {
     if (l1.st_u.num.is_number != l2.st_u.num.is_number) {
       result = l1.st_u.num.is_number > l2.st_u.num.is_number ? 1 : -1;
@@ -416,17 +413,7 @@ static int sort_compare(const void *s1, const void *s2)
              ? 0
              : l1.st_u.value_flt > l2.st_u.value_flt ? 1 : -1;
   } else {
-    // We need to copy one line into "sortbuf1", because there is no
-    // guarantee that the first pointer becomes invalid when obtaining the
-    // second one.
-    memcpy(sortbuf1, ml_get(l1.lnum) + l1.st_u.line.start_col_nr,
-           (size_t)(l1.st_u.line.end_col_nr - l1.st_u.line.start_col_nr + 1));
-    sortbuf1[l1.st_u.line.end_col_nr - l1.st_u.line.start_col_nr] = NUL;
-    memcpy(sortbuf2, ml_get(l2.lnum) + l2.st_u.line.start_col_nr,
-           (size_t)(l2.st_u.line.end_col_nr - l2.st_u.line.start_col_nr + 1));
-    sortbuf2[l2.st_u.line.end_col_nr - l2.st_u.line.start_col_nr] = NUL;
-
-    result = string_compare(sortbuf1, sortbuf2);
+    result = string_compare(sort_keys + l1.st_u.key_off, sort_keys + l2.st_u.key_off);
   }
 
   // If two lines have the same value, preserve the original line order.
@@ -464,7 +451,7 @@ void ex_sort(exarg_T *eap)
     return;
   }
   sortbuf1 = NULL;
-  sortbuf2 = NULL;
+  sort_keys = NULL;
   regmatch.regprog = NULL;
   sorti_T *nrs = xmalloc(count * sizeof(sorti_T));
 
@@ -540,12 +527,22 @@ void ex_sort(exarg_T *eap)
   // sorting.
   sort_nr |= sort_what;
 
-  // Make an array with all line numbers.  This avoids having to copy all
-  // the lines into allocated memory.
-  // When sorting on strings "start_col_nr" is the offset in the line, for
-  // numbers sorting it's the number to sort on.  This means the pattern
-  // matching and number conversion only has to be done once per line.
-  // Also get the longest line length for allocating "sortbuf".
+  // Make an array with all line numbers and what to sort them on: a copy of
+  // the key for strings, the number itself for numbers.  This means the
+  // pattern matching and number conversion only has to be done once per line.
+  // Also get the longest line length for allocating "sortbuf1".
+  bool sort_str = !sort_nr && !sort_flt;
+  size_t keys_len = 0;
+  if (sort_str) {
+    size_t keys_size = 0;
+    for (linenr_T lnum = eap->line1; lnum <= eap->line2; lnum++) {
+      keys_size += (size_t)ml_get_len(lnum) + 1;
+    }
+    sort_keys = verbose_try_malloc(keys_size);
+    if (sort_keys == NULL) {
+      goto sortend;
+    }
+  }
   for (linenr_T lnum = eap->line1; lnum <= eap->line2; lnum++) {
     char *s = ml_get(lnum);
     int len = ml_get_len(lnum);
@@ -607,9 +604,10 @@ void ex_sort(exarg_T *eap)
       }
       *s2 = c;
     } else {
-      // Store the column to sort at.
-      nrs[lnum - eap->line1].st_u.line.start_col_nr = start_col;
-      nrs[lnum - eap->line1].st_u.line.end_col_nr = end_col;
+      nrs[lnum - eap->line1].st_u.key_off = keys_len;
+      memcpy(sort_keys + keys_len, s + start_col, (size_t)(end_col - start_col));
+      keys_len += (size_t)(end_col - start_col);
+      sort_keys[keys_len++] = NUL;
     }
 
     nrs[lnum - eap->line1].lnum = lnum;
@@ -624,7 +622,6 @@ void ex_sort(exarg_T *eap)
 
   // Allocate a buffer that can hold the longest line.
   sortbuf1 = xmalloc((size_t)maxlen + 1);
-  sortbuf2 = xmalloc((size_t)maxlen + 1);
 
   // Sort the array of line numbers.  Note: can't be interrupted!
   qsort((void *)nrs, count, sizeof(sorti_T), sort_compare);
@@ -637,9 +634,12 @@ void ex_sort(exarg_T *eap)
   bcount_t new_count = 0;
 
   // Insert the lines in the sorted order below the last one.
+  const bool keys_are_lines = sort_str && regmatch.regprog == NULL;
+  char *prev = sortbuf1;
   linenr_T lnum = eap->line2;
   for (i = 0; i < count; i++) {
-    const linenr_T get_lnum = nrs[eap->forceit ? count - i - 1 : i].lnum;
+    const sorti_T *const nr = &nrs[eap->forceit ? count - i - 1 : i];
+    const linenr_T get_lnum = nr->lnum;
 
     // If the original line number of the line being placed is not the same
     // as "lnum" (accounting for offset), we know that the buffer changed.
@@ -647,14 +647,19 @@ void ex_sort(exarg_T *eap)
       change_occurred = true;
     }
 
-    char *s = ml_get(get_lnum);
-    colnr_T bytelen = ml_get_len(get_lnum) + 1;  // include EOL in bytelen
+    char *s = keys_are_lines ? sort_keys + nr->st_u.key_off : ml_get(get_lnum);
+    colnr_T bytelen = (keys_are_lines ? (colnr_T)strlen(s) : ml_get_len(get_lnum))
+                      + 1;  // include EOL in bytelen
     old_count += bytelen;
-    if (!unique || i == 0 || string_compare(s, sortbuf1) != 0) {
+    if (!unique || i == 0 || string_compare(s, prev) != 0) {
       // Copy the line into a buffer, it may become invalid in
       // ml_append(). And it's needed for "unique".
-      STRCPY(sortbuf1, s);
-      if (ml_append(lnum++, sortbuf1, 0, false) == FAIL) {
+      if (!keys_are_lines) {
+        STRCPY(sortbuf1, s);
+        s = sortbuf1;
+      }
+      prev = s;
+      if (ml_append(lnum++, s, 0, false) == FAIL) {
         break;
       }
       new_count += bytelen;
@@ -696,7 +701,7 @@ void ex_sort(exarg_T *eap)
 sortend:
   xfree(nrs);
   xfree(sortbuf1);
-  xfree(sortbuf2);
+  XFREE_CLEAR(sort_keys);
   vim_regfree(regmatch.regprog);
   if (got_int) {
     emsg(_(e_interr));
@@ -2641,9 +2646,12 @@ int do_ecmd(int fnum, char *ffname, char *sfname, exarg_T *eap, linenr_T newlnum
           buf_copy_options(buf, BCO_ENTER);
         }
 
+        // The window-local syntax does not apply to the new buffer.
+        reset_synblock(curwin);
+
         // Close the link to the current buffer. This may set
         // curwin->w_buffer to NULL.
-        u_sync(false);
+        u_sync(curbuf, false);
         close_buffer(curwin, curbuf,
                      (flags & ECMD_HIDE)
                      || (curbuf->terminal && terminal_running(curbuf->terminal))
@@ -2772,7 +2780,7 @@ int do_ecmd(int fnum, char *ffname, char *sfname, exarg_T *eap, linenr_T newlnum
     if (!(curbuf->b_flags & BF_NEVERLOADED)
         && (p_ur < 0 || curbuf->b_ml.ml_line_count <= p_ur)) {
       // Sync first so that this is a separate undo-able action.
-      u_sync(false);
+      u_sync(curbuf, false);
       if (u_savecommon(curbuf, 0, curbuf->b_ml.ml_line_count + 1, 0, true)
           == FAIL) {
         xfree(new_name);
@@ -3021,6 +3029,47 @@ static void delbuf_msg(char *name)
 
 static int append_indent = 0;       // autoindent for first line
 
+/// Get the next line of text for ":append", ":insert" and ":change": the text
+/// after the bar, the next line of the command, or a line from the script or
+/// the user.  Returns NULL when there is no more.
+static char *get_append_line(exarg_T *eap, int indent)
+{
+  char *theline;
+  char *p;
+
+  if (*eap->arg == '|') {
+    // Get the text after the trailing bar.
+    theline = xstrdup(eap->arg + 1);
+    *eap->arg = NUL;
+  } else if (eap->ea_getline == NULL) {
+    // No getline() function, use the lines that follow. This ends
+    // when there is no more.
+    if (eap->nextcmd == NULL) {
+      return NULL;
+    }
+    p = vim_strchr(eap->nextcmd, NL);
+    if (p == NULL) {
+      p = eap->nextcmd + strlen(eap->nextcmd);
+    }
+    theline = xmemdupz(eap->nextcmd, (size_t)(p - eap->nextcmd));
+    if (*p != NUL) {
+      p++;
+    } else {
+      p = NULL;
+    }
+    eap->nextcmd = p;
+  } else {
+    int getline_State = State;
+    // Set State to avoid the cursor shape to be set to MODE_INSERT
+    // state when getline() returns.
+    State = MODE_CMDLINE;
+    theline = eap->ea_getline(eap->cstack->cs_looplevel > 0 ? -1 : NUL,
+                              eap->cookie, indent, true);
+    State = getline_State;
+  }
+  return theline;
+}
+
 /// ":insert" and ":append", also used by ":change"
 void ex_append(exarg_T *eap)
 {
@@ -3030,6 +3079,18 @@ void ex_append(exarg_T *eap)
   int indent = 0;
   char *p;
   bool empty = (curbuf->b_ml.ml_flags & ML_EMPTY);
+
+  if (eap->skip) {
+    // Not executing the command, only read the lines up to the ".".
+    while ((theline = get_append_line(eap, 0)) != NULL) {
+      bool end = theline[0] == '.' && theline[1] == NUL;
+      xfree(theline);
+      if (end) {
+        break;
+      }
+    }
+    return;
+  }
 
   // the ! flag toggles autoindent
   if (eap->forceit) {
@@ -3067,36 +3128,7 @@ void ex_append(exarg_T *eap)
         indent = get_indent_lnum(lnum);
       }
     }
-    if (*eap->arg == '|') {
-      // Get the text after the trailing bar.
-      theline = xstrdup(eap->arg + 1);
-      *eap->arg = NUL;
-    } else if (eap->ea_getline == NULL) {
-      // No getline() function, use the lines that follow. This ends
-      // when there is no more.
-      if (eap->nextcmd == NULL) {
-        break;
-      }
-      p = vim_strchr(eap->nextcmd, NL);
-      if (p == NULL) {
-        p = eap->nextcmd + strlen(eap->nextcmd);
-      }
-      theline = xmemdupz(eap->nextcmd, (size_t)(p - eap->nextcmd));
-      if (*p != NUL) {
-        p++;
-      } else {
-        p = NULL;
-      }
-      eap->nextcmd = p;
-    } else {
-      int getline_State = State;
-      // Set State to avoid the cursor shape to be set to MODE_INSERT
-      // state when getline() returns.
-      State = MODE_CMDLINE;
-      theline = eap->ea_getline(eap->cstack->cs_looplevel > 0 ? -1 : NUL,
-                                eap->cookie, indent, true);
-      State = getline_State;
-    }
+    theline = get_append_line(eap, indent);
     lines_left = Rows - 1;
     if (theline == NULL) {
       break;
@@ -3174,6 +3206,10 @@ void ex_change(exarg_T *eap)
 {
   linenr_T lnum;
 
+  if (eap->skip) {
+    ex_append(eap);
+    return;
+  }
   if (eap->line2 >= eap->line1
       && u_save(eap->line1 - 1, eap->line2 + 1) == FAIL) {
     return;
@@ -4010,6 +4046,11 @@ static int do_sub(exarg_T *eap, proftime_T tm, const int cmdpreview_ns,
             // avoid calling update_screen() in vgetorpeek()
             p_lz = false;
 
+            // Start from the match each time: a key that is
+            // not an answer comes back here, and the change
+            // below must not be added to the cursor again.
+            curwin->w_cursor.col = regmatch.startpos[0].col;
+
             if (new_start.data != NULL) {
               // There already was a substitution, we would
               // like to show this to the user.  We cannot
@@ -4480,7 +4521,7 @@ skip:
       kv_destroy(line_matches);         // clean up match data
     }
 
-    line_breakcheck();
+    fast_breakcheck();
 
     if (timed_out || profile_passed_limit(tm)) {
       got_quit = true;
@@ -4740,7 +4781,7 @@ void ex_global(exarg_T *eap)
         ml_setmarked(lnum);
         ndone++;
       }
-      line_breakcheck();
+      fast_breakcheck();
     }
 
     // pass 2: execute the command for each line that has been marked
@@ -4784,7 +4825,7 @@ void global_exe(char *cmd)
 
   while (!got_int && (lnum = ml_firstmarked()) != 0 && global_busy == 1) {
     global_exe_one(cmd, lnum);
-    os_breakcheck();
+    line_breakcheck();
   }
 
   global_busy = 0;

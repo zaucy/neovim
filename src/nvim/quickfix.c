@@ -2346,8 +2346,12 @@ static int qf_get_fnum(qf_list_T *qfl, char *directory, char *fname)
     buf = qf_last_bufref.br_buf;
     xfree(ptr.data);
   } else {
-    xfree(qf_last_bufname);
+    // buflist_new() may trigger autocommands that run a quickfix command,
+    // don't leave a pointer to freed memory.
+    XFREE_CLEAR(qf_last_bufname);
     buf = buflist_new(bufname.data, NULL, 0, BLN_NOOPT);
+    // An autocommand may have set the cached name.
+    xfree(qf_last_bufname);
     qf_last_bufname = (bufname.data == ptr.data)
                       ? bufname.data : xmemdupz(bufname.data, bufname.size);
     set_bufref(&qf_last_bufref, buf);
@@ -2680,7 +2684,7 @@ static win_T *qf_find_help_win(void)
   FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT
 {
   FOR_ALL_WINDOWS_IN_TAB(wp, curtab) {
-    if (bt_help(wp->w_buffer) && !wp->w_config.hide && wp->w_config.focusable) {
+    if (bt_help(wp->w_buffer) && win_is_focusable(wp)) {
       return wp;
     }
   }
@@ -2966,6 +2970,13 @@ static int qf_jump_edit_buffer(qf_info_T *qi, qfline_T *qf_ptr, int forceit, int
       no_write_message();
       return FAIL;
     }
+
+    // Set the previous context mark when going to another buffer, like
+    // buflist_getfile() does for a normal file.
+    if (qf_ptr->qf_fnum != curbuf->b_fnum) {
+      setpcmark();
+    }
+
     retval = do_ecmd(qf_ptr->qf_fnum, NULL, NULL, NULL, 1,
                      ECMD_HIDE + ECMD_SET_HELP,
                      prev_winid == curwin->handle ? curwin : NULL);
@@ -3025,6 +3036,10 @@ static int qf_jump_edit_buffer(qf_info_T *qi, qfline_T *qf_ptr, int forceit, int
     return QF_ABORT;
   }
 
+  // Check if the list was changed.  The pointers may happen to be identical,
+  // thus also check qf_changedtick.  Autocommands may have moved the lists
+  // in the stack, get the current list again.
+  qfl = qf_get_curlist(qi);
   if (old_qf_curlist != qi->qf_curlist
       || old_changetick != qfl->qf_changedtick
       || !is_qf_entry_present(qfl, qf_ptr)) {
@@ -3156,6 +3171,8 @@ static int qf_jump_open_window(qf_info_T *qi, qfline_T *qf_ptr, bool newwin, boo
       return FAIL;
     }
   }
+  // Autocommands may have moved the lists in the stack.
+  qfl = qf_get_curlist(qi);
   if (old_qf_curlist != qi->qf_curlist
       || old_changetick != qfl->qf_changedtick
       || !is_qf_entry_present(qfl, qf_ptr)) {
@@ -3181,6 +3198,8 @@ static int qf_jump_open_window(qf_info_T *qi, qfline_T *qf_ptr, bool newwin, boo
       return FAIL;
     }
   }
+  // Autocommands may have moved the lists in the stack.
+  qfl = qf_get_curlist(qi);
   if (old_qf_curlist != qi->qf_curlist
       || old_changetick != qfl->qf_changedtick
       || !is_qf_entry_present(qfl, qf_ptr)) {
@@ -3326,6 +3345,8 @@ failed:
   }
 theend:
   if (qi != NULL) {
+    // Autocommands may have moved the lists in the stack.
+    qfl = qf_get_curlist(qi);
     qfl->qf_ptr = qf_ptr;
     qfl->qf_index = qf_index;
   }
@@ -3469,6 +3490,8 @@ void qf_list(exarg_T *eap)
   }
 
   // Shorten all the file names, so that it is easy to read.
+  char cwd[MAXPATHL];
+  refresh_cwd(cwd);
   shorten_fnames(false);
 
   // Get the attributes for the different quickfix highlight items.  Note
@@ -4473,6 +4496,7 @@ static void qf_fill_buffer(qf_list_T *qfl, buf_T *buf, qfline_T *old_last, int q
       ml_delete(lnum + 1);
     }
 
+    tv_list_unref(qftf_list);
     qfga_clear();
   }
 
@@ -5615,7 +5639,7 @@ static bool vgr_match_buflines(qf_list_T *qfl, char *fname, buf_T *buf, char *sp
         }
       }
     }
-    line_breakcheck();
+    fast_breakcheck();
     if (got_int) {
       break;
     }
@@ -7163,7 +7187,7 @@ int set_errorlist(win_T *wp, list_T *list, int action, char *title, dict_T *what
   return retval;
 }
 
-static bool mark_quickfix_user_data(qf_info_T *qi, int copyID)
+static bool mark_quickfix_user_data(qf_info_T *qi, int64_t copyID)
 {
   bool abort = false;
   for (int i = 0; i < qi->qf_maxcount && !abort; i++) {
@@ -7186,7 +7210,7 @@ static bool mark_quickfix_user_data(qf_info_T *qi, int copyID)
 
 /// Mark the quickfix context and callback function as in use for all the lists
 /// in a quickfix stack.
-static bool mark_quickfix_ctx(qf_info_T *qi, int copyID)
+static bool mark_quickfix_ctx(qf_info_T *qi, int64_t copyID)
 {
   bool abort = false;
 
@@ -7206,7 +7230,7 @@ static bool mark_quickfix_ctx(qf_info_T *qi, int copyID)
 
 /// Mark the context of the quickfix list and the location lists (if present) as
 /// "in use". So that garbage collection doesn't free the context.
-bool set_ref_in_quickfix(int copyID)
+bool set_ref_in_quickfix(int64_t copyID)
 {
   assert(ql_info != NULL);
   if (mark_quickfix_ctx(ql_info, copyID)
@@ -7532,7 +7556,7 @@ static void hgr_search_file(qf_list_T *qfl, char *fname, regmatch_T *p_regmatch)
       xfree(line);
     }
     lnum++;
-    line_breakcheck();
+    fast_breakcheck();
   }
   fclose(fd);
 }

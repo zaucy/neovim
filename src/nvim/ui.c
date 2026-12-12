@@ -14,6 +14,7 @@
 #include "nvim/autocmd.h"
 #include "nvim/buffer.h"
 #include "nvim/buffer_defs.h"
+#include "nvim/context.h"
 #include "nvim/cursor_shape.h"
 #include "nvim/drawscreen.h"
 #include "nvim/event/multiqueue.h"
@@ -32,6 +33,7 @@
 #include "nvim/option.h"
 #include "nvim/option_defs.h"
 #include "nvim/option_vars.h"
+#include "nvim/os/fs.h"
 #include "nvim/os/os_defs.h"
 #include "nvim/os/time.h"
 #include "nvim/state_defs.h"
@@ -69,6 +71,7 @@ static bool ui_cb_ext[kUIExtCount];  ///< Internalized UI capabilities.
 static bool has_mouse = false;
 static int pending_has_mouse = -1;
 static bool pending_default_colors = false;
+static char *ui_cwd = NULL;  ///< CWD last sent to UIs ("chdir" event).
 
 #ifdef NVIM_LOG_DEBUG
 static size_t uilog_seen = 0;
@@ -135,6 +138,7 @@ void ui_free_all_mem(void)
   map_destroy(uint32_t, &ui_event_cbs);
 
   multiqueue_free(resize_events);
+  xfree(ui_cwd);
 }
 #endif
 
@@ -327,11 +331,11 @@ void ui_busy_stop(void)
 /// val is one of the OptBoFlags values, e.g., kOptBoFlagOperator
 void vim_beep(unsigned val)
 {
-  did_beep++;
-
   if (emsg_silent != 0 || in_assert_fails) {
+    did_beep_silent++;
     return;
   }
+  did_beep++;
 
   if (!((bo_flags & val) || (bo_flags & kOptBoFlagAll))) {
     static int beeps = 0;
@@ -390,11 +394,7 @@ void ui_attach_impl(RemoteUI *ui, uint64_t chanid)
   ui_refresh_options();
   resettitle();
 
-  char cwd[MAXPATHL];
-  size_t cwdlen = sizeof(cwd);
-  if (uv_cwd(cwd, &cwdlen) == 0) {
-    ui_call_chdir((String){ .data = cwd, .size = cwdlen });
-  }
+  XFREE_CLEAR(ui_cwd);  // The new UI needs the CWD.
 
   for (UIExtension i = kUIGlobalCount; (int)i < kUIExtCount; i++) {
     ui_set_ext_option(ui, i, ui->ui_ext[i]);
@@ -406,6 +406,13 @@ void ui_attach_impl(RemoteUI *ui, uint64_t chanid)
   }
   if (!sent) {
     ui_send_all_hls(ui);
+  }
+
+  // Resend window grids; the new UI has never seen their contents.
+  if (ui->ui_ext[kUIMultigrid]) {
+    FOR_ALL_TAB_WINDOWS(tp, wp) {
+      wp->w_grid_alloc.valid = false;
+    }
   }
   ui_refresh();
 
@@ -582,6 +589,14 @@ void ui_flush(void)
     arena_mem_free(arena_finish(&arena));
     pending_mode_info_update = false;
   }
+  // Send CWD if it changed since last flush. Avoid noisy "chdir" ui-events during ctx_switch()
+  // where :bcd is applied-and-unapplied potentially 100s of times.
+  char cwd[MAXPATHL];
+  if (os_dirname(cwd, MAXPATHL) == OK && !strequal(cwd, ui_cwd)) {
+    xfree(ui_cwd);
+    ui_cwd = xstrdup(cwd);
+    ui_call_chdir(cstr_as_string(ui_cwd));
+  }
 
   static bool cursor_was_obscured = false;
   bool cursor_obscured = ui_cursor_is_behind_floatwin();
@@ -675,9 +690,6 @@ bool ui_mouse_has(int mode)
 /// May update the shape of the cursor.
 void ui_cursor_shape_no_check_conceal(void)
 {
-  if (!full_screen) {
-    return;
-  }
   int new_mode_idx = cursor_get_mode_idx();
 
   if (new_mode_idx != ui_mode_idx) {
@@ -789,11 +801,16 @@ static void ui_attach_error(uint32_t ns_id, const char *name, const char *msg)
 
 void ui_call_event(char *name, Array args)
 {
+  Context ctx = CONTEXT_INIT;
+  ctx_save(&ctx, kCtxCount);
   // Don't impose textlock restrictions upon UI event handlers.
   int save_expr_map_lock = expr_map_lock;
   int save_textlock = textlock;
   expr_map_lock = 0;
   textlock = 0;
+  // Caller may still be using `IObuff`, e.g. as the message being shown.
+  char save_iobuff[IOSIZE];
+  memcpy(save_iobuff, IObuff, IOSIZE);
 
   bool handled = false;
   bool fast = msg_ext_fast && strcmp("msg_show", name) == 0;
@@ -812,8 +829,12 @@ void ui_call_event(char *name, Array args)
     }
     api_clear_error(&err);
   })
+
   expr_map_lock = save_expr_map_lock;
   textlock = save_textlock;
+  memcpy(IObuff, save_iobuff, IOSIZE);
+  ctx_load(&ctx, kCtxCount, 0);
+  ctx_free(&ctx);
 
   if (!handled) {
     UI_CALL(true, event, ui, name, args);

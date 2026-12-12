@@ -14,7 +14,7 @@ local M = {}
 
 --- Apply the `:filter[!] /pattern/` modifier to a single message. See also `message_filtered()`.
 ---
---- @param filter vim.api.keyset.cmd_mods_filter ":filter" mod.
+--- @param filter { pattern: string, force: boolean }? ":filter" mod.
 --- @param msg string Message to test.
 --- @return boolean # True if `msg` should be skipped (not displayed).
 function M.filter(filter, msg)
@@ -28,7 +28,7 @@ end
 --- @return string[]
 local function get_client_names()
   return vim
-    .iter(vim.lsp.get_clients())
+    .iter(vim.lsp.get_clients({ _uninitialized = true }))
     :map(function(client)
       return client.name
     end)
@@ -97,7 +97,7 @@ local function ex_lsp_disable(config_names)
   -- Default to disabling all clients attached to the current buffer.
   if #config_names == 0 then
     config_names = vim
-      .iter(vim.lsp.get_clients { bufnr = api.nvim_get_current_buf() })
+      .iter(vim.lsp.get_clients { bufnr = api.nvim_get_current_buf(), _uninitialized = true })
       :map(function(client)
         return client.name
       end)
@@ -119,7 +119,8 @@ end
 local function get_clients_from_names(client_names)
   -- Default to all active clients attached to the current buffer.
   if #client_names == 0 then
-    local clients = vim.lsp.get_clients { bufnr = api.nvim_get_current_buf() }
+    local clients =
+      vim.lsp.get_clients { bufnr = api.nvim_get_current_buf(), _uninitialized = true }
     if #clients == 0 then
       util.echo_err(N_('E5805: No clients attached to current buffer'))
     end
@@ -128,7 +129,7 @@ local function get_clients_from_names(client_names)
     return vim
       .iter(client_names)
       :map(function(name)
-        local clients = vim.lsp.get_clients { name = name }
+        local clients = vim.lsp.get_clients { name = name, _uninitialized = true }
         if #clients == 0 then
           util.echo_err(N_('E5806: No active clients matching name: %s'):format(name))
         end
@@ -181,7 +182,7 @@ end
 --- Completion logic for `:lsp` command
 --- @param line string content of the current command line
 --- @return string[] list of completions
-function M.lsp_complete(_, line)
+function M.complete_lsp(_, line)
   local split = vim.split(line, '%s+')
   if #split == 2 then
     return available_subcmds
@@ -189,7 +190,6 @@ function M.lsp_complete(_, line)
     local subcmd = split[2]
     return vim
       .iter(complete_args[subcmd]())
-      --- @param n string
       :map(function(n)
         return vim.fn.escape(n, ' \t')
       end)
@@ -227,9 +227,9 @@ end
 
 --- Completion logic for `:log` command
 --- @return string[] completions
-function M.log_complete()
+function M.complete_log()
   local names = { 'nvim' } --- @type string[]
-  for file, type in fs.dir(log_dir, { depth = math.huge }) do
+  for file, type in fs.dir(log_dir, { depth = vim._maxint }) do
     local name, matches = file:gsub('%.log$', '')
     if matches ~= 0 and type == 'file' and name ~= 'nvim' then
       names[#names + 1] = name
@@ -290,7 +290,7 @@ function M.ex_oldfiles(eap)
       if idx then
         api.nvim_cmd({
           cmd = 'edit',
-          args = { vim.fn.expand(files[idx]) },
+          args = { vim.fn.expand(assert(files[idx])) },
           magic = { file = false, bar = true }, -- May contain '%' (e.g. swapfiles), don't expand.
         }, {})
       end
@@ -356,7 +356,7 @@ end
 
 --- @param pattern string
 --- @return string[] completions
-function M.packupdate_complete(pattern)
+function M.complete_packupdate(pattern)
   if vim.startswith(pattern, '++') then
     return { '++lockfile', '++offline' }
   end
@@ -392,12 +392,12 @@ end
 --- @param pattern string
 --- @param line string content of the current command line
 --- @return string[] completions
-function M.packdel_complete(pattern, line)
+function M.complete_packdel(pattern, line)
   local cmd = api.nvim_parse_cmd(line)
   if #cmd.args == 1 and vim.startswith(pattern, '++') then
     return { '++all' }
   end
-  if vim.list_contains(cmd.args, '++all') then
+  if vim.list_contains(assert(cmd.args), '++all') then
     return {}
   end
   return vim.pack._get_names(not cmd.bang)

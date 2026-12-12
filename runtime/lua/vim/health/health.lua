@@ -1,6 +1,8 @@
 local nvim_on = require('vim._core.util').nvim_on
 
 local M = {}
+--- For tests: skip the update check, which queries the network (SLOW).
+M._skip_update_check = false
 local async = require('vim.async') --- @type vim.async._core
 local health = require('vim.health')
 
@@ -135,7 +137,7 @@ local function check_config()
     )
   end
 
-  if vim.o.paste == 1 then
+  if vim.o.paste then
     ok = false
     health.error(
       "'paste' is enabled. This option is only for pasting text.\nIt should not be set in your config.",
@@ -261,7 +263,7 @@ local function check_limits()
   end
 
   -- Linux inotify limits filewatchers (LSP, vim._watch). Exhausting them reports ENOSPC ("no space on device").
-  if vim.uv.os_uname().sysname == 'Linux' then
+  if assert(vim.uv.os_uname()).sysname == 'Linux' then
     local watches = read_int('/proc/sys/fs/inotify/max_user_watches')
     local instances = read_int('/proc/sys/fs/inotify/max_user_instances')
     if watches and watches < 8192 then
@@ -285,16 +287,14 @@ local function check_performance()
   local buildtype = vim.fn.matchstr(vim.fn.execute('version'), [[\v\cbuild type:?\s*[^\n\r\t]+]])
   if buildtype == '' then
     health.error('failed to get build type from :version')
-  elseif
-    vim.regex([[\v(MinSizeRel|RelWithDebInfo|Release(Fast|Safe|Small)?)]]):match_str(buildtype)
-  then
-    health.ok(buildtype)
-  else
+  elseif vim.regex([[\v(debug|Debug?)]]):match_str(buildtype) then
     health.info(buildtype)
     health.warn('Non-optimized debug build. Nvim will be slower.', {
-      'Install a different Nvim package, or rebuild with `CMAKE_BUILD_TYPE=RelWithDebInfo` (CMake) or `-Doptimize=ReleaseFast` (Zig).',
+      'Install a different Nvim package, or rebuild with `CMAKE_BUILD_TYPE=RelWithDebInfo` (CMake) or `-Doptimize=fast` (Zig).',
       suggest_faq,
     })
+  else
+    health.ok(buildtype)
   end
 
   -- check for slow shell invocation
@@ -333,7 +333,7 @@ local function check_rplugin_manifest()
       return
     end
 
-    local python_dir = python_glob[1]
+    local python_dir = assert(python_glob[1])
     local python_version = vim.fs.basename(python_dir)
 
     --- @type string[]
@@ -463,7 +463,7 @@ local function check_tmux()
       { '$TERM may have been set by some rc (.bashrc, .zshrc, ...).' }
     )
   elseif
-    not vim.regex([[\v(tmux-256color|tmux-direct|screen-256color)]]):match_str(vim.env.TERM)
+    not vim.regex([[\v(tmux-256color|tmux-direct|screen-256color)]]):match_str(assert(vim.env.TERM))
   then
     health.error(
       '$TERM should be "screen-256color", "tmux-256color", or "tmux-direct" in tmux. Colors might look wrong.',
@@ -574,7 +574,7 @@ local function check_external_tools()
     local rg_path = vim.fn.exepath('rg')
     local rg_job = run_system({ rg_path, '-V' })
     if rg_job.code == 0 then
-      health.ok(('%s (%s)'):format(vim.trim(rg_job.stdout), rg_path))
+      health.ok(('%s (%s)'):format(vim.trim(assert(rg_job.stdout)), rg_path))
     else
       health.warn('found `rg` but failed to run `rg -V`', { rg_job.stderr })
     end
@@ -617,11 +617,13 @@ local function check_external_tools()
         health.warn('Unable to parse curl version from `curl --version`')
         return
       end
-      if vim.version.le(curl_version, { 7, 12, 3 }) then
-        health.warn(('curl version %s not compatible'):format(curl_version))
+      if vim.version.lt(curl_version, { 7, 83, 0 }) then
+        health.warn(
+          ('curl %s is too old: vim.net.request() requires 7.83+'):format(tostring(curl_version))
+        )
         return
       end
-      local lines = { string.format('curl %s (%s)', curl_version, curl_path) }
+      local lines = { ('curl %s (%s)'):format(tostring(curl_version), curl_path) }
 
       for line in vim.gsplit(curl_out, '\n', { plain = true }) do
         if line ~= '' then
@@ -664,6 +666,42 @@ local function check_external_tools()
     health.error('curl not found', {
       'Required for vim.net.request() to function.',
       'Install curl using your package manager.',
+    })
+  end
+
+  if vim.fn.executable('ssh') == 1 then
+    local ssh_path = vim.fn.exepath('ssh')
+    local ssh_job = vim.system({ ssh_path, '-V' }, { text = true }):wait()
+    -- ssh -V prints version to stderr
+    local ssh_out = vim.trim(ssh_job.stderr or '')
+    if ssh_job.code == 0 then
+      health.ok(('%s (%s)'):format(ssh_out, ssh_path))
+
+      if vim.fn.has('win32') == 1 then
+        health.warn(
+          'Win32-OpenSSH lacks ControlMaster (multiplexing), so :connect ssh:// is not supported.'
+        )
+      else
+        -- Asks `ssh` itself (ignoring ssh_config): `-G` fails on an option it does not support.
+        -- `accept-new` (OpenSSH 7.6) is the newest option that :connect ssh:// uses.
+        local cmd = { ssh_path, '-F', 'none', '-G', '-o', 'StrictHostKeyChecking=accept-new', 'x' }
+        local check = vim.system(cmd, { text = true }):wait()
+        if check.code == 0 then
+          health.ok('ssh supports :connect ssh://')
+        else
+          health.warn(
+            'ssh lacks StrictHostKeyChecking=accept-new (OpenSSH 7.6+), needed by :connect ssh://',
+            { vim.trim(check.stderr or '') }
+          )
+        end
+      end
+    else
+      health.warn('ssh is installed but failed to run `ssh -V`', { ssh_job.stderr })
+    end
+  else
+    health.warn('ssh not found', {
+      'Required for remote SSH connections (:connect ssh://).',
+      'Install ssh using your package manager.',
     })
   end
 end
@@ -731,7 +769,7 @@ local function check_head_hash(commit)
     return
   end
 
-  local refs = {} ---@type table<string, string>
+  local refs = {} ---@type table<string, string?>
   for line in output:gmatch('[^\n]+') do
     local sha, ref = line:match('^(%x+)%s+(%S+)$')
     if sha and ref then
@@ -762,11 +800,13 @@ local function check_sysinfo()
   vim.health.start('System Info')
 
   -- Use :version because `vim.version().build` returns "Homebrew" for brew installs.
-  local version_out = vim.api.nvim_exec2('version', { output = true }).output
+  local version_out = vim.api.nvim_exec2('version', { output = true }).output --[[@as string]]
   local nvim_version = version_out:match('NVIM (v[^\n]+)') or 'unknown'
-  local commit --[[@type string]] = (version_out:match('%+g(%x+)') or ''):sub(1, 12)
+  local commit = (version_out:match('%+g(%x+)') or ''):sub(1, 12)
 
-  if vim.fn.executable('git') ~= 1 then
+  if M._skip_update_check then
+    vim.health.info('Skipped update check.')
+  elseif vim.fn.executable('git') ~= 1 then
     vim.health.warn('Cannot check for updates: git not found')
   elseif vim.trim(commit) ~= '' then
     check_head_hash(commit)
@@ -774,7 +814,7 @@ local function check_sysinfo()
     check_stable_version(nvim_version)
   end
 
-  local os_info = vim.uv.os_uname()
+  local os_info = assert(vim.uv.os_uname())
   local os_string = os_info.sysname .. ' ' .. os_info.release
   local terminal = detect_terminal()
   local term_env = vim.env.TERM or 'unknown'
@@ -824,8 +864,9 @@ local function check_sysinfo()
     if win == -1 then
       return
     end
-    local encoded_body = vim.uri_encode(body) --- @type string
-    local issue_url = 'https://github.com/neovim/neovim/issues/new?type=Bug&body=' .. encoded_body
+    local issue_url = ('https://github.com/neovim/neovim/issues/new?%s'):format(
+      vim.uri.encode_query({ type = 'Bug', body = body })
+    )
 
     --- Opens the prefilled issue from the checkhealth winbar.
     ---@diagnostic disable-next-line: global-in-non-module
@@ -835,11 +876,9 @@ local function check_sysinfo()
     vim.wo[win].winbar =
       '%#WarningMsg#%@v:lua.nvim_health_bugreport_open@▶ Create Bug Report on GitHub%X%*'
 
-    vim.api.nvim_create_autocmd('BufDelete', {
-      buf = buf,
-      once = true,
-      command = 'lua _G.nvim_health_bugreport_open = nil',
-    })
+    nvim_on('BufDelete', nil, { buf = buf, once = true }, function()
+      _G.nvim_health_bugreport_open = nil
+    end)
   end)
 end
 

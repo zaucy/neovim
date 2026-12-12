@@ -108,7 +108,7 @@ int parse_isopt(const char *var, uint64_t *chartab)
 
     int c;
     if (ascii_isdigit(*p)) {
-      c = getdigits_int((char **)&p, true, 0);
+      c = getdigits_int((char **)&p, false, 0);
     } else {
       c = mb_ptr2char_adv(&p);
     }
@@ -118,7 +118,7 @@ int parse_isopt(const char *var, uint64_t *chartab)
       p++;
 
       if (ascii_isdigit(*p)) {
-        c2 = getdigits_int((char **)&p, true, 0);
+        c2 = getdigits_int((char **)&p, false, 0);
       } else {
         c2 = mb_ptr2char_adv(&p);
       }
@@ -602,43 +602,8 @@ int char2cells(int c)
   return ascii2cells(c);
 }
 
-/// Return the number of character cells string "s" will take on the screen,
-/// counting TABs as two characters: "^I".
-///
-/// 's' must be non-null.
-///
-/// @param s
-///
-/// @return number of character cells.
-int vim_strsize(const char *s)
-{
-  return vim_strnsize(s, MAXCOL);
-}
-
-/// Return the number of character cells string "s[len]" will take on the
-/// screen, counting TABs as two characters: "^I".
-///
-/// 's' must be non-null.
-///
-/// @param s
-/// @param len
-///
-/// @return Number of character cells.
-int vim_strnsize(const char *s, int len)
-{
-  assert(s != NULL);
-  int size = 0;
-  while (*s != NUL && --len >= 0) {
-    int l = utfc_ptr2len(s);
-    size += ptr2cells(s);
-    s += l;
-    len -= l - 1;
-  }
-  return size;
-}
-
-/// Check that "c" is a normal identifier character:
-/// Letters and characters from the 'isident' option.
+/// Checks that `c` is an identifier character, as decided by the 'isident' option.
+/// Chars >= 256 never are.
 ///
 /// @param  c  character to check
 bool vim_isIDc(int c)

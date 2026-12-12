@@ -86,7 +86,6 @@
 #include "nvim/menu_defs.h"
 #include "nvim/message.h"
 #include "nvim/move.h"
-#include "nvim/msgpack_rpc/channel.h"
 #include "nvim/msgpack_rpc/channel_defs.h"
 #include "nvim/msgpack_rpc/packer.h"
 #include "nvim/msgpack_rpc/packer_defs.h"
@@ -158,6 +157,8 @@ PRAGMA_DIAG_PUSH_IGNORE_IMPLICIT_FALLTHROUGH
 PRAGMA_DIAG_POP
 PRAGMA_DIAG_POP
 
+static const char e_start_past_end[]
+  = N_("E727: Start past end");
 static const char e_invalid_submatch_number_nr[]
   = N_("E935: Invalid submatch number: %d");
 static const char e_string_list_or_blob_required[]
@@ -1141,22 +1142,24 @@ static void f_eventhandler(typval_T *argvars, typval_T *rettv, EvalFuncData fptr
   rettv->vval.v_number = vgetc_busy;
 }
 
+/// Cookie for get_list_line(): the List and the index of the next line.
 typedef struct {
-  const list_T *const l;
-  const listitem_T *li;
-} GetListLineCookie;
+  list_T *const ll_list;
+  int ll_idx;
+} listline_T;
 
 char *get_list_line(int c, void *cookie, int indent, bool do_concat)
 {
-  GetListLineCookie *const p = (GetListLineCookie *)cookie;
+  listline_T *const ll = (listline_T *)cookie;
 
-  const listitem_T *const item = p->li;
+  // A command may have changed the List, find the item by its index.
+  listitem_T *item = tv_list_find(ll->ll_list, ll->ll_idx);
   if (item == NULL) {
     return NULL;
   }
   char buf[NUMBUFLEN];
   const char *const s = tv_get_string_buf_chk(TV_LIST_ITEM_TV(item), buf);
-  p->li = TV_LIST_ITEM_NEXT(p->l, item);
+  ll->ll_idx++;
   return s == NULL ? NULL : xstrdup(s);
 }
 
@@ -1208,11 +1211,11 @@ void execute_common(typval_T *argvars, typval_T *rettv, int arg_off)
   } else if (argvars[arg_off].vval.v_list != NULL) {
     list_T *const list = argvars[arg_off].vval.v_list;
     tv_list_ref(list);
-    GetListLineCookie cookie = {
-      .l = list,
-      .li = tv_list_first(list),
+    listline_T ll = {
+      .ll_list = list,
+      .ll_idx = 0,
     };
-    do_cmdline(NULL, get_list_line, (void *)&cookie,
+    do_cmdline(NULL, get_list_line, (void *)&ll,
                DOCMD_NOWAIT|DOCMD_VERBOSE|DOCMD_REPEAT|DOCMD_KEYTYPED);
     tv_list_unref(list);
   }
@@ -1426,24 +1429,30 @@ static void flatten_common(typval_T *argvars, typval_T *rettv, bool make_copy)
   }
 
   list_T *list = argvars[0].vval.v_list;
-  rettv->v_type = VAR_LIST;
-  rettv->vval.v_list = list;
   if (list == NULL) {
+    rettv->v_type = VAR_LIST;
+    rettv->vval.v_list = NULL;
     return;
   }
 
   if (make_copy) {
     list = tv_list_copy(NULL, list, false, get_copyID());
-    rettv->vval.v_list = list;
     if (list == NULL) {
       return;
     }
   } else {
+    // Do not touch "rettv" before the lock check: on failure "rettv"
+    // must stay VAR_UNKNOWN, since the caller unconditionally calls
+    // clear_tv() on it, which must not drop a reference to "l" that
+    // was never taken.
     if (value_check_lock(tv_list_locked(list), N_("flatten() argument"), TV_TRANSLATE)) {
       return;
     }
     tv_list_ref(list);
   }
+
+  rettv->v_type = VAR_LIST;
+  rettv->vval.v_list = list;
 
   tv_list_flatten(list, NULL, tv_list_len(list), maxdepth);
 }
@@ -2408,7 +2417,8 @@ static void f_wait(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
   ui_flush();
 
   LOOP_PROCESS_EVENTS_UNTIL(&main_loop, main_loop.events, timeout,
-                            eval_expr_typval(&expr, false, &argv, 0, &exprval) != OK
+                            (tv_clear(&exprval),
+                             eval_expr_typval(&expr, false, &argv, 0, &exprval) != OK)
                             || tv_get_number_chk(&exprval, &error)
                             || called_emsg > called_emsg_before || error || got_int);
 
@@ -2416,11 +2426,11 @@ static void f_wait(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
     rettv->vval.v_number = -3;
   } else if (got_int) {
     got_int = false;
-    vgetc();
     rettv->vval.v_number = -2;
   } else if (tv_get_number_chk(&exprval, &error)) {
     rettv->vval.v_number = 0;
   }
+  tv_clear(&exprval);
 
   // Stop dummy timer
   time_watcher_stop(tw);
@@ -2850,6 +2860,12 @@ static varnumber_T indexof_list(list_T *l, varnumber_T startidx, typval_T *expr)
 
   set_vim_var_type(VV_KEY, VAR_NUMBER);
 
+  // Disallow changing the List while "expr" is evaluated, it could free
+  // the current item.  VAR_FIXED, so that :unlockvar can't undo it.
+  const VarLockStatus prev_lock = tv_list_locked(l);
+  varnumber_T ret = -1;
+  tv_list_set_lock(l, VAR_FIXED);
+
   const int called_emsg_start = called_emsg;
   for (; item != NULL; item = TV_LIST_ITEM_NEXT(l, item), idx++) {
     set_vim_var_nr(VV_KEY, idx);
@@ -2859,15 +2875,17 @@ static varnumber_T indexof_list(list_T *l, varnumber_T startidx, typval_T *expr)
     tv_clear(get_vim_var_tv(VV_VAL));
 
     if (found) {
-      return idx;
+      ret = idx;
+      break;
     }
 
     if (called_emsg != called_emsg_start) {
-      return -1;
+      break;
     }
   }
 
-  return -1;
+  tv_list_set_lock(l, prev_lock);
+  return ret;
 }
 
 /// "indexof()" function
@@ -3579,12 +3597,13 @@ static void f_jobwait(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
     i++;
   });
 
-  int remaining = -1;
-  uint64_t before = 0;
+  int timeout = -1;
+  uint64_t start = 0;
   if (argvars[1].v_type == VAR_NUMBER && argvars[1].vval.v_number >= 0) {
-    remaining = (int)argvars[1].vval.v_number;
-    before = os_hrtime();
+    timeout = (int)argvars[1].vval.v_number;
+    start = os_hrtime();
   }
+  int remaining = timeout;
 
   // Only mark the UI as busy when jobwait() blocks
   const bool busy = remaining != 0;
@@ -3606,9 +3625,7 @@ static void f_jobwait(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
       break;  // Interrupted (CTRL-C) or timeout, skip remaining jobs.
     }
     if (remaining > 0) {
-      uint64_t now = os_hrtime();
-      remaining = MIN(0, remaining - (int)((now - before) / 1000000));
-      before = now;
+      remaining = MAX(0, timeout - (int)((os_hrtime() - start) / 1000000));
     }
   }
 
@@ -4777,16 +4794,13 @@ static void f_rand(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
     typval_T *const tvy = TV_LIST_ITEM_TV(tv_list_find(l, 1));
     typval_T *const tvz = TV_LIST_ITEM_TV(tv_list_find(l, 2));
     typval_T *const tvw = TV_LIST_ITEM_TV(tv_list_find(l, 3));
-    if (tvx->v_type != VAR_NUMBER) {
+    if (tvx == NULL || tvy == NULL || tvz == NULL || tvw == NULL) {
       goto theend;
     }
-    if (tvy->v_type != VAR_NUMBER) {
-      goto theend;
-    }
-    if (tvz->v_type != VAR_NUMBER) {
-      goto theend;
-    }
-    if (tvw->v_type != VAR_NUMBER) {
+    if (tvx->v_type != VAR_NUMBER
+        || tvy->v_type != VAR_NUMBER
+        || tvz->v_type != VAR_NUMBER
+        || tvw->v_type != VAR_NUMBER) {
       goto theend;
     }
     uint32_t x = (uint32_t)tvx->vval.v_number;
@@ -4873,12 +4887,46 @@ static void f_range(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
     emsg(_("E726: Stride is zero"));
     return;
   }
-  if (stride > 0 ? end + 1 < start : end - 1 > start) {
-    emsg(_("E727: Start past end"));
+
+  if (stride < INT_MIN || stride > INT_MAX) {
+    char buf[NUMBUFLEN];
+    vim_snprintf(buf, sizeof(buf), "%" PRIdVARNUMBER, stride);
+    semsg(_(e_val_too_large), buf);
     return;
   }
 
-  tv_list_alloc_ret(rettv, (end - start) / stride);
+  uvarnumber_T len;
+
+  if (stride > 0 ? end < start : end > start) {
+    // One step before the start gives an empty list, further away is
+    // an error.  Subtract unsigned to avoid an overflow.
+    uvarnumber_T back = stride > 0
+                        ? (uvarnumber_T)start - (uvarnumber_T)end
+                        : (uvarnumber_T)end - (uvarnumber_T)start;
+    if (back > 1) {
+      emsg(_(e_start_past_end));
+      return;
+    }
+    len = 0;
+  } else {
+    varnumber_T astride = stride > 0 ? stride : -stride;
+    uvarnumber_T span = stride > 0
+                        ? (uvarnumber_T)end - (uvarnumber_T)start
+                        : (uvarnumber_T)start - (uvarnumber_T)end;
+    uvarnumber_T count = span / (uvarnumber_T)astride;
+    // The number of items is "count" + 1 and must fit in an int.
+    if (count >= (uvarnumber_T)INT_MAX) {
+      char buf[NUMBUFLEN];
+      // "count + 1" can wrap around.
+      vim_snprintf(buf, sizeof(buf), "%" PRIu64,
+                   count < UVARNUMBER_MAX ? count + 1 : UVARNUMBER_MAX);
+      semsg(_(e_val_too_large), buf);
+      return;
+    }
+    len = count + 1;
+  }
+
+  tv_list_alloc_ret(rettv, (ptrdiff_t)len);
   for (varnumber_T i = start; stride > 0 ? i <= end : i >= end; i += stride) {
     tv_list_append_number(rettv->vval.v_list, i);
   }
@@ -5057,7 +5105,17 @@ static void f_reltimestr(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
 /// Repeat the list "l" "n" times and set "rettv" to the new list.
 static void repeat_list(list_T *l, varnumber_T n, typval_T *rettv)
 {
-  tv_list_alloc_ret(rettv, (n > 0) * n * tv_list_len(l));
+  const int slen = tv_list_len(l);
+
+  tv_list_alloc_ret(rettv, kListLenMayKnow);
+  if (l == NULL || n <= 0 || slen == 0) {
+    return;
+  }
+
+  if (check_repeat_count(slen, n) == FAIL) {
+    return;
+  }
+
   while (n-- > 0) {
     tv_list_extend(rettv->vval.v_list, l, NULL);
   }
@@ -5074,10 +5132,13 @@ static void repeat_blob(typval_T *blob_tv, varnumber_T n, typval_T *rettv)
   }
 
   const int slen = blob->bv_ga.ga_len;
-  const int len = (int)(slen * n);
-  if (len <= 0) {
+  if (slen <= 0) {
     return;
   }
+  if (check_repeat_count(slen, n) == FAIL) {
+    return;
+  }
+  const int len = slen * (int)n;
 
   ga_grow(&rettv->vval.v_blob->bv_ga, len);
 
@@ -5095,7 +5156,7 @@ static void repeat_blob(typval_T *blob_tv, varnumber_T n, typval_T *rettv)
     return;
   }
 
-  for (i = 0; i < n; i++) {
+  for (i = 0; i < (int)n; i++) {
     tv_blob_set_range(rettv->vval.v_blob, i * slen, (i + 1) * slen - 1, blob_tv);
   }
 }
@@ -5112,14 +5173,13 @@ static void repeat_string(typval_T *str_tv, varnumber_T n, typval_T *rettv)
   const char *const p = tv_get_string(str_tv);
 
   const size_t slen = strlen(p);
-  if (slen == 0) {
+  if (slen == 0 || n <= 0) {
+    return;
+  }
+  if (check_repeat_count((varnumber_T)slen, n) == FAIL) {
     return;
   }
   const size_t len = slen * (size_t)n;
-  // Detect overflow.
-  if (len / (size_t)n != slen) {
-    return;
-  }
 
   char *const r = xmallocz(len);
 
@@ -5533,142 +5593,6 @@ theend:
   p_ws = save_p_ws;
 
   return retval;
-}
-
-/// "rpcnotify()" function
-static void f_rpcnotify(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
-{
-  rettv->v_type = VAR_NUMBER;
-  rettv->vval.v_number = 0;
-
-  if (check_secure()) {
-    return;
-  }
-
-  if (argvars[0].v_type != VAR_NUMBER || argvars[0].vval.v_number < 0) {
-    semsg(_(e_invarg2), "Channel id must be a positive integer");
-    return;
-  }
-
-  if (argvars[1].v_type != VAR_STRING) {
-    semsg(_(e_invarg2), "Event type must be a string");
-    return;
-  }
-
-  MAXSIZE_TEMP_ARRAY(args, MAX_FUNC_ARGS);
-  Arena arena = ARENA_EMPTY;
-
-  for (typval_T *tv = argvars + 2; tv->v_type != VAR_UNKNOWN; tv++) {
-    ADD_C(args, vim_to_object(tv, &arena, true));
-  }
-
-  bool ok = rpc_send_event((uint64_t)argvars[0].vval.v_number,
-                           tv_get_string(&argvars[1]), args);
-
-  arena_mem_free(arena_finish(&arena));
-
-  if (!ok) {
-    semsg(_(e_invarg2), "Channel doesn't exist");
-    return;
-  }
-  rettv->vval.v_number = 1;
-}
-
-/// "rpcrequest()" function
-static void f_rpcrequest(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
-{
-  rettv->v_type = VAR_NUMBER;
-  rettv->vval.v_number = 0;
-  const int l_provider_call_nesting = provider_call_nesting;
-
-  if (check_secure()) {
-    return;
-  }
-
-  if (argvars[0].v_type != VAR_NUMBER || argvars[0].vval.v_number <= 0) {
-    semsg(_(e_invarg2), "Channel id must be a positive integer");
-    return;
-  }
-
-  if (argvars[1].v_type != VAR_STRING) {
-    semsg(_(e_invarg2), "Method name must be a string");
-    return;
-  }
-
-  MAXSIZE_TEMP_ARRAY(args, MAX_FUNC_ARGS);
-  Arena arena = ARENA_EMPTY;
-
-  for (typval_T *tv = argvars + 2; tv->v_type != VAR_UNKNOWN; tv++) {
-    ADD_C(args, vim_to_object(tv, &arena, true));
-  }
-
-  sctx_T save_current_sctx;
-  char *save_autocmd_fname, *save_autocmd_match;
-  bool save_autocmd_fname_full;
-  int save_autocmd_bufnr;
-  funccal_entry_T funccal_entry;
-
-  if (l_provider_call_nesting) {
-    // If this is called from a provider function, restore the scope
-    // information of the caller.
-    save_current_sctx = current_sctx;
-    save_autocmd_fname = autocmd_fname;
-    save_autocmd_match = autocmd_match;
-    save_autocmd_fname_full = autocmd_fname_full;
-    save_autocmd_bufnr = autocmd_bufnr;
-    save_funccal(&funccal_entry);
-
-    current_sctx = provider_caller_scope.script_ctx;
-    ga_grow(&exestack, 1);
-    ((estack_T *)exestack.ga_data)[exestack.ga_len++] = provider_caller_scope.es_entry;
-    autocmd_fname = provider_caller_scope.autocmd_fname;
-    autocmd_match = provider_caller_scope.autocmd_match;
-    autocmd_fname_full = provider_caller_scope.autocmd_fname_full;
-    autocmd_bufnr = provider_caller_scope.autocmd_bufnr;
-    set_current_funccal((funccall_T *)(provider_caller_scope.funccalp));
-  }
-
-  Error err = ERROR_INIT;
-
-  uint64_t chan_id = (uint64_t)argvars[0].vval.v_number;
-  const char *method = tv_get_string(&argvars[1]);
-
-  ArenaMem res_mem = NULL;
-  Object result = rpc_send_call(chan_id, method, args, &res_mem, &err);
-  arena_mem_free(arena_finish(&arena));
-
-  if (l_provider_call_nesting) {
-    current_sctx = save_current_sctx;
-    exestack.ga_len--;
-    autocmd_fname = save_autocmd_fname;
-    autocmd_match = save_autocmd_match;
-    autocmd_fname_full = save_autocmd_fname_full;
-    autocmd_bufnr = save_autocmd_bufnr;
-    restore_funccal();
-  }
-
-  if (ERROR_SET(&err)) {
-    const char *name = NULL;
-    Channel *chan = find_channel(chan_id);
-    if (chan) {
-      name = get_client_info(chan, "name");
-    }
-    if (name) {
-      semsg_multiline("rpc_error", "Invoking '%s' on channel %" PRIu64 " (%s):\n%s",
-                      method, chan_id, name, err.msg);
-    } else {
-      semsg_multiline("rpc_error", "Invoking '%s' on channel %" PRIu64 ":\n%s",
-                      method, chan_id, err.msg);
-    }
-
-    goto end;
-  }
-
-  object_to_vim(result, rettv, &err);
-
-end:
-  arena_mem_free(res_mem);
-  api_clear_error(&err);
 }
 
 static void screenchar_adjust(ScreenGrid **grid, int *row, int *col)
@@ -6616,10 +6540,12 @@ static void f_sockconnect(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
   }
 
   bool rpc = false;
+  bool trust = true;
   CallbackReader on_data = CALLBACK_READER_INIT;
   if (argvars[2].v_type == VAR_DICT) {
     dict_T *opts = argvars[2].vval.v_dict;
     rpc = tv_dict_get_number(opts, "rpc") != 0;
+    trust = tv_dict_get_bool(opts, "trust", true);
 
     if (!tv_dict_get_callback(opts, S_LEN("on_data"), &on_data.cb)) {
       goto cleanup;
@@ -6627,11 +6553,12 @@ static void f_sockconnect(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
     on_data.buffered = tv_dict_get_number(opts, "data_buffered");
     if (on_data.buffered && on_data.cb.type == kCallbackNone) {
       on_data.self = opts;
+      opts->dv_refcount++;  // Like common_job_callbacks().
     }
   }
 
   const char *error = NULL;
-  uint64_t id = channel_connect(tcp, address, rpc, on_data, 50, &error);
+  uint64_t id = channel_connect(tcp, address, rpc, trust, on_data, 50, &error);
 
   if (error) {
     semsg(_("connection failed: %s"), error);
@@ -6665,6 +6592,7 @@ static void f_stdioopen(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
   on_stdin.buffered = tv_dict_get_number(opts, "stdin_buffered");
   if (on_stdin.buffered && on_stdin.cb.type == kCallbackNone) {
     on_stdin.self = opts;
+    opts->dv_refcount++;  // Like common_job_callbacks().
   }
 
   const char *error;
@@ -7060,7 +6988,7 @@ static void f_submatch(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
   int retList = 0;
 
   if (argvars[1].v_type != VAR_UNKNOWN) {
-    retList = (int)tv_get_number_chk(&argvars[1], &error);
+    retList = (int)tv_get_bool_chk(&argvars[1], &error);
     if (error) {
       return;
     }
@@ -7409,7 +7337,7 @@ static void f_timer_pause(typval_T *argvars, typval_T *unused, EvalFuncData fptr
     return;
   }
 
-  int paused = (bool)tv_get_number(&argvars[1]);
+  bool paused = (bool)tv_get_bool(&argvars[1]);
   timer_T *timer = find_timer_by_nr(tv_get_number(&argvars[0]));
   if (timer != NULL) {
     if (!timer->paused && paused) {

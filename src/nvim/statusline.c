@@ -202,7 +202,7 @@ void stl_fill_click_defs(StlClickDefinition *click_defs, StlClickRecord *click_r
     .type = kStlClickDisabled,
   };
   for (int i = 0; click_recs[i].start != NULL; i++) {
-    len += vim_strnsize(buf, (int)(click_recs[i].start - buf));
+    len += mb_string2cells_len(buf, (size_t)(click_recs[i].start - buf));
     assert(len <= width);
     if (col < len) {
       while (col < len) {
@@ -584,8 +584,8 @@ static void ui_ext_tabline_update(void)
 void draw_tabline(void)
 {
   win_T *wp;
-  int attr_nosel = HL_ATTR(HLF_TP);
   int attr_fill = HL_ATTR(HLF_TPF);
+  int attr_nosel = hl_combine_attr(attr_fill, HL_ATTR(HLF_TP));
   bool use_sep_chars = (t_colors < 8);
 
   if (default_grid.chars == NULL) {
@@ -640,14 +640,14 @@ void draw_tabline(void)
       }
 
       if (tp->tp_topframe == topframe) {
-        attr = win_hl_attr(cwp, HLF_TPS);
+        attr = hl_combine_attr(attr_fill, win_hl_attr(cwp, HLF_TPS));
       }
       if (use_sep_chars && col > 0) {
         grid_line_put_schar(col++, schar_from_ascii('|'), attr);
       }
 
       if (tp->tp_topframe != topframe) {
-        attr = win_hl_attr(cwp, HLF_TP);
+        attr = hl_combine_attr(attr_fill, win_hl_attr(cwp, HLF_TP));
       }
 
       grid_line_put_schar(col++, schar_from_ascii(' '), attr);
@@ -655,7 +655,7 @@ void draw_tabline(void)
       bool modified = false;
 
       for (wincount = 0; wp != NULL; wp = wp->w_next, wincount++) {
-        if (!wp->w_config.focusable || wp->w_config.hide) {
+        if (!win_is_focusable(wp)) {
           wincount--;
         } else if (bufIsChanged(wp->w_buffer)) {
           modified = true;
@@ -683,7 +683,7 @@ void draw_tabline(void)
         // Get buffer name in NameBuff[]
         get_trans_bufname(cwp->w_buffer);
         shorten_dir(NameBuff);
-        int len = vim_strsize(NameBuff);
+        int len = mb_string2cells(NameBuff);
         char *p = NameBuff;
         while (len > room) {
           len -= ptr2cells(p);
@@ -828,7 +828,7 @@ static void stl_truncate(int *width, int minwid, int maxwid, schar_T fillchar,
 
   // If the truncation point we found is beyond the maximum
   // length of the string, truncate the end of the string.
-  if (*width - vim_strsize(trunc_p) >= maxwid) {
+  if (*width - mb_string2cells(trunc_p) >= maxwid) {
     // Walk from the beginning of the
     // string to find the last character that will fit.
     trunc_p = start_p;
@@ -1110,6 +1110,8 @@ int build_stl_str_hl(win_T *wp, CharBuf out, char *fmt, OptIndex opt_idx, int op
   int groupdepth = 0;
   int evaldepth = 0;
 
+  int curr_hl_pos = -1;
+
   // nvim_eval_statusline() can be called from inside a {-expression item so
   // this may be a recursive call. Keep track of the start index into "stl_items".
   // During post-processing only treat items filled in a certain recursion level.
@@ -1202,13 +1204,17 @@ int build_stl_str_hl(win_T *wp, CharBuf out, char *fmt, OptIndex opt_idx, int op
         continue;
       }
       groupdepth--;
+      if (stl_items[stl_groupitems[groupdepth]].type != Group) {
+        // it's possible to break assumptions with %{%...%}, which doesn't check syntax
+        continue;
+      }
 
-      // Determine how long the group is.
+      // Determine how wide the group is.
       // Note: We set the current output position to null
-      //       so `vim_strsize` will work.
+      //       as the code depends on that in unverified ways
       char *t = stl_items[stl_groupitems[groupdepth]].start;
+      int group_len = mb_string2cells_len(t, (size_t)(out_p - t));
       *out_p = NUL;
-      int group_len = vim_strsize(t);
 
       // If the group contained internal items
       // and the group did not have a minimum width,
@@ -1310,6 +1316,7 @@ int build_stl_str_hl(win_T *wp, CharBuf out, char *fmt, OptIndex opt_idx, int op
     // User highlight groups override the min width field
     // to denote the styling to use.
     if (*fmt_p == STL_USER_HL) {
+      curr_hl_pos = curitem;
       stl_items[curitem].type = Highlight;
       stl_items[curitem].start = out_p;
       stl_items[curitem].minwid = minwid > 9 ? 1 : minwid;
@@ -1426,6 +1433,46 @@ int build_stl_str_hl(win_T *wp, CharBuf out, char *fmt, OptIndex opt_idx, int op
         }
       }
       continue;
+    }
+
+    // Denotes a highlight scope
+    if (*fmt_p == STL_HIGHLIGHT) {
+      switch (*(fmt_p + 1)) {
+      case '(':
+        fmt_p += 2;
+        stl_groupitems[groupdepth++] = curitem;
+        stl_items[curitem].type = HighlightScope;
+        stl_items[curitem].start = out_p;
+        stl_items[curitem].minwid = curr_hl_pos;
+        curitem++;
+        continue;
+      case ')':
+        fmt_p += 2;
+        if (groupdepth < 1) {
+          continue;
+        }
+        int scope_start = stl_groupitems[--groupdepth];
+        if (stl_items[scope_start].type != HighlightScope) {
+          // it's possible to break assumptions with %{%...%}, which doesn't check syntax
+          continue;
+        }
+        int hl_pos = stl_items[scope_start].minwid;
+        curr_hl_pos = curitem;
+        stl_items[curitem].type = Highlight;
+        stl_items[curitem].start = out_p;
+        stl_items[curitem].minwid = hl_pos == -1 ? 0 : stl_items[hl_pos].minwid;
+        curitem++;
+        for (int i = hl_pos == -1 ? evalstart : hl_pos + 1; i < scope_start; i++) {
+          MAY_GROW_STL_ITEMS_LEN();
+          if (stl_items[i].type == HighlightCombining) {
+            stl_items[curitem].type = HighlightCombining;
+            stl_items[curitem].start = out_p;
+            stl_items[curitem].minwid = stl_items[i].minwid;
+            curitem++;
+          }
+        }
+        continue;
+      }
     }
 
     // An invalid item was specified.
@@ -1821,7 +1868,12 @@ stcsign:
 
       // Create a highlight item based on the name
       if (*fmt_p == opt) {
-        stl_items[curitem].type = opt == STL_HIGHLIGHT_COMB ? HighlightCombining : Highlight;
+        if (opt == STL_HIGHLIGHT) {
+          curr_hl_pos = curitem;
+          stl_items[curitem].type = Highlight;
+        } else {
+          stl_items[curitem].type = HighlightCombining;
+        }
         stl_items[curitem].start = out_p;
         stl_items[curitem].minwid = -syn_name2id_len(t, (size_t)(fmt_p - t));
         curitem++;
@@ -1853,7 +1905,7 @@ stcsign:
       }
       // }
 
-      int l = vim_strsize(t);
+      int l = mb_string2cells(t);
 
       // If this item is non-empty, record that the last thing
       // we put in the output buffer was an item
@@ -2036,7 +2088,7 @@ stcsign:
   // We have now processed the entire statusline format string.
   // What follows is post-processing to handle alignment and highlighting.
 
-  int width = vim_strsize(out.data);
+  int width = mb_string2cells(out.data);
   if (maxwidth > 0 && width > maxwidth && (!stcp || width > MAX_STCWIDTH)) {
     // Result is too long, must truncate somewhere.
     stl_truncate(&width, 0, maxwidth, fillchar, stl_items, evalstart, &curitem, out.data, &out_p);

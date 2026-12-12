@@ -178,9 +178,8 @@ char *estack_sfile(estack_arg_T which)
         const sctx_T *const def_ctx = (entry->es_type == ETYPE_UFUNC
                                        ? &entry->es_info.ufunc->uf_script_ctx
                                        : &entry->es_info.aucmd->script_ctx);
-        return def_ctx->sc_sid > 0
-               ? xstrdup((SCRIPT_ITEM(def_ctx->sc_sid)->sn_name))
-               : NULL;
+        const char *const name = def_ctx->sc_sid > 0 ? SCRIPT_ITEM(def_ctx->sc_sid)->sn_name : NULL;
+        return name != NULL ? xstrdup(name) : NULL;
       } else if (entry->es_type == ETYPE_SCRIPT) {
         return xstrdup(entry->es_name);
       }
@@ -2233,7 +2232,11 @@ static int do_source_ext(char *const fname, const bool check_other, const int is
 
   if (str == NULL) {
     // Apply SourceCmd autocommands, they should get the file and source it.
-    if (has_autocmd(EVENT_SOURCECMD, fname_exp, NULL)
+    // When sourcing a file "fname_exp" was made a full path name by
+    // fix_fname() above, avoid expanding it again.
+    if ((fname == NULL
+         ? has_autocmd(EVENT_SOURCECMD, fname_exp, NULL)
+         : has_autocmd_fullname(EVENT_SOURCECMD, fname_exp, NULL))
         && apply_autocmds(EVENT_SOURCECMD, fname_exp, fname_exp,
                           false, curbuf)) {
       retval = aborting() ? FAIL : OK;
@@ -2531,7 +2534,8 @@ void ex_scriptnames(exarg_T *eap)
 {
   if (eap->addr_count > 0 || *eap->arg != NUL) {
     // :script {scriptId}: edit the script
-    if (eap->addr_count > 0 && !SCRIPT_ID_VALID(eap->line2)) {
+    if (eap->addr_count > 0
+        && (!SCRIPT_ID_VALID(eap->line2) || SCRIPT_ITEM(eap->line2)->sn_name == NULL)) {
       emsg(_(e_invarg));
     } else {
       if (eap->addr_count > 0) {
@@ -2878,8 +2882,9 @@ retry:
     have_read = true;
     ga.ga_len = len;
 
-    // If the line was longer than the buffer, read more.
-    if (ga.ga_maxlen - ga.ga_len == 1 && buf[len - 1] != '\n') {
+    // If reading from a file and the line was longer than the buffer, read more.
+    if (!sp->source_from_buf_or_str
+        && ga.ga_maxlen - ga.ga_len == 1 && buf[len - 1] != '\n') {
       continue;
     }
 

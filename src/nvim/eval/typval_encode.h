@@ -34,7 +34,7 @@ typedef enum {
 typedef struct {
   MPConvStackValType type;  ///< Type of the stack entry.
   typval_T *tv;  ///< Currently converted typval_T.
-  int saved_copyID;  ///< copyID item used to have.
+  int64_t saved_copyID;  ///< copyID item used to have.
   union {
     struct {
       dict_T *dict;    ///< Currently converted dictionary.
@@ -126,6 +126,10 @@ static inline size_t tv_strlen(const typval_T *const tv)
 /// Name of the …convert_one_value function
 #define TYPVAL_ENCODE_CONVERT_ONE_VALUE \
   TYPVAL_ENCODE_FUNC_NAME(_typval_encode_, _convert_one_value)
+
+/// Name of the …convert_all function
+#define TYPVAL_ENCODE_CONVERT_ALL \
+  TYPVAL_ENCODE_FUNC_NAME(_typval_encode_, _convert_all)
 
 /// Name of the dummy const dict_T *const variable
 #define TYPVAL_ENCODE_NODICT_VAR \

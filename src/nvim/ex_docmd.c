@@ -1506,10 +1506,10 @@ bool parse_cmdline(char **cmdline, exarg_T *eap, cmdmod_T *cmod, const char **er
   };
 
   char *orig_cmd = eap->cmd;
-  // If parse command modifiers failed but modifiers were passed, continue
+  // Continue after modifiers without a command, not after an invalid modifier.
   int result = skipmods ? OK : parse_command_modifiers(eap, errormsg, cmod, false);
   after_modifier = eap->cmd;
-  if (result == FAIL && after_modifier == orig_cmd) {
+  if (result == FAIL && (*errormsg != NULL || after_modifier == orig_cmd)) {
     goto end;
   }
 
@@ -1889,6 +1889,13 @@ static bool skip_cmd(const exarg_T *eap)
     case CMD_finally:
     case CMD_endtry:
     case CMD_function:
+      break;
+
+    // commands that read a block of lines
+    case CMD_append:
+    case CMD_change:
+    case CMD_insert:
+    case CMD_loadkeymap:
       break;
 
     // Commands that handle '|' themselves.  Check: A command should
@@ -2591,6 +2598,8 @@ int parse_command_modifiers(exarg_T *eap, const char **errormsg, cmdmod_T *cmod,
         break;
       }
       if (!skip_only) {
+        xfree(cmod->cmod_filter_pat);
+        vim_regfree(cmod->cmod_filter_regmatch.regprog);
         cmod->cmod_filter_pat = xstrdup(reg_pat);
         cmod->cmod_filter_regmatch.regprog = vim_regcomp(reg_pat, RE_MAGIC);
         if (cmod->cmod_filter_regmatch.regprog == NULL) {
@@ -3349,12 +3358,7 @@ char *skip_range(const char *cmd, int *ctx)
         *ctx = EXPAND_NOTHING;
       }
     } else if (*cmd == '/' || *cmd == '?') {
-      unsigned delim = (unsigned)(*cmd++);
-      while (*cmd != NUL && *cmd != (char)delim) {
-        if (*cmd++ == '\\' && *cmd != NUL) {
-          cmd++;
-        }
-      }
+      cmd = skip_regexp((char *)cmd + 1, (uint8_t)(*cmd), p_magic);
       if (*cmd == NUL && ctx != NULL) {
         *ctx = EXPAND_NOTHING;
       }
@@ -4837,7 +4841,7 @@ static void ex_cquit(exarg_T *eap)
 {
   // this does not always pass on the exit code to the Manx compiler. why?
   int status = eap->addr_count > 0 ? (int)eap->line2 : EXIT_FAILURE;
-  ui_call_error_exit(status);
+  ui_call_error_exit(status, NULL_STRING);
   getout(status);
 }
 
@@ -5005,6 +5009,8 @@ static void ex_restart(exarg_T *eap)
 
   dict_T *env = create_environment(NULL, false, false, false, NULL);
   tv_dict_add_str(env, S_LEN(ENV_STARTREASON), startreason);
+  char cwd[MAXPATHL];
+  refresh_cwd(cwd);  // The new server will use `globaldir` as its CWD.
 
   CallbackReader on_err = CALLBACK_READER_INIT;
 #ifdef MSWIN
@@ -5028,9 +5034,12 @@ static void ex_restart(exarg_T *eap)
 
   // Prevent new server from self-exiting when the channel closes.
   ArenaMem result_mem = NULL;
-  MAXSIZE_TEMP_ARRAY(detach_args, 1);
-  ADD_C(detach_args, BOOLEAN_OBJ(true));
-  rpc_send_call(channel->id, "nvim__chan_set_detach", detach_args, &result_mem, &err);
+  MAXSIZE_TEMP_DICT(detach_opts, 1);
+  PUT_C(detach_opts, "detach", BOOLEAN_OBJ(true));
+  MAXSIZE_TEMP_ARRAY(detach_args, 2);
+  ADD_C(detach_args, INTEGER_OBJ(0));
+  ADD_C(detach_args, DICT_OBJ(detach_opts));
+  rpc_send_call(channel->id, "nvim_chan_set", detach_args, -1, &result_mem, &err);
   if (ERROR_SET(&err)) {
     goto fail_2;
   }
@@ -5046,7 +5055,7 @@ static void ex_restart(exarg_T *eap)
     MAXSIZE_TEMP_ARRAY(autocmd_args, 2);
     ADD_C(autocmd_args, CSTR_AS_OBJ("UIEnter"));
     ADD_C(autocmd_args, DICT_OBJ(autocmd_opts));
-    rpc_send_call(channel->id, "nvim_create_autocmd", autocmd_args, &result_mem, &err);
+    rpc_send_call(channel->id, "nvim_create_autocmd", autocmd_args, -1, &result_mem, &err);
     if (ERROR_SET(&err)) {
       goto fail_2;
     }
@@ -5057,7 +5066,8 @@ static void ex_restart(exarg_T *eap)
   // Get the new server's initial address. On Windows this is the temporary self-generated address.
   MAXSIZE_TEMP_ARRAY(servername_args, 1);
   ADD_C(servername_args, CSTR_AS_OBJ("servername"));
-  Object result = rpc_send_call(channel->id, "nvim_get_vvar", servername_args, &result_mem, &err);
+  Object result = rpc_send_call(channel->id, "nvim_get_vvar", servername_args, -1, &result_mem,
+                                &err);
   if (ERROR_SET(&err)) {
     goto fail_2;
   }
@@ -5081,7 +5091,7 @@ static void ex_restart(exarg_T *eap)
     ADD_C(handoff_params, CSTR_AS_OBJ(listen_arg));
     ADD_C(handoff_params, INTEGER_OBJ((Integer)ui_active()));
     ADD_C(lua_args, ARRAY_OBJ(handoff_params));
-    rpc_send_call(channel->id, "nvim_exec_lua", lua_args, &result_mem, &err);
+    rpc_send_call(channel->id, "nvim_exec_lua", lua_args, -1, &result_mem, &err);
     if (ERROR_SET(&err)) {
       goto fail_2;
     }
@@ -5091,7 +5101,10 @@ static void ex_restart(exarg_T *eap)
 #endif
 
   // Send restart event with new listen address to all UIs.
-  ui_call_restart(cstr_as_string(listen_addr));
+  // If the new server reused the --listen address (TODO: not on Windows, it rebinds on exit), UI
+  // reconnects through the `addr` (e.g. a tunnel) stored on its channel (nvim_chan_set).
+  bool reuse_addr = listen_arg != NULL && strequal(listen_addr, listen_arg);
+  remote_ui_restart(cstr_as_string(listen_addr), reuse_addr);
   ui_flush();
   xfree(listen_addr);
 
@@ -5128,7 +5141,7 @@ fail_2:
   // Before killing the new server, close its stderr to avoid polluting the current UI.
   MAXSIZE_TEMP_ARRAY(chanclose_expr_args, 1);
   ADD_C(chanclose_expr_args, CSTR_AS_OBJ("chanclose(v:stderr)"));
-  rpc_send_call(channel->id, "nvim_eval", chanclose_expr_args, &result_mem, &err);
+  rpc_send_call(channel->id, "nvim_eval", chanclose_expr_args, -1, &result_mem, &err);
   api_clear_error(&err);
   arena_mem_free(result_mem);
 #endif
@@ -5473,7 +5486,7 @@ static void ex_print(exarg_T *eap)
   if (curbuf->b_ml.ml_flags & ML_EMPTY) {
     emsg(_(e_empty_buffer));
   } else {
-    for (linenr_T line = eap->line1; line <= eap->line2 && !got_int; os_breakcheck()) {
+    for (linenr_T line = eap->line1; line <= eap->line2 && !got_int; line_breakcheck()) {
       print_line(line,
                  (eap->cmdidx == CMD_number || eap->cmdidx == CMD_pound
                   || (eap->flags & EXFLAG_NR)),
@@ -5639,7 +5652,7 @@ void free_findfunc_option(void)
 
 /// Mark the global 'findfunc' callback with "copyID" so that it is not
 /// garbage collected.
-bool set_ref_in_findfunc(int copyID)
+bool set_ref_in_findfunc(int64_t copyID)
 {
   return set_ref_in_callback(&p_ffu, copyID, NULL, NULL);
 }
@@ -5831,7 +5844,7 @@ static void ex_tabs(exarg_T *eap)
     FOR_ALL_WINDOWS_IN_TAB(wp, tp) {
       if (got_int) {
         break;
-      } else if (!wp->w_config.focusable || wp->w_config.hide) {
+      } else if (!win_is_focusable(wp)) {
         continue;
       }
 
@@ -5858,14 +5871,15 @@ static void ex_tabs(exarg_T *eap)
 /// ":%detach" detaches all UIs _except_ the current UI.
 static void ex_detach(exarg_T *eap)
 {
-  Channel *chan = find_channel(current_ui);
-  if (!chan) {
+  if (!remote_ui_attached(current_ui)) {
     emsg(_(e_noui));
     return;
   }
 
   if (eap && eap->forceit) {
+    Channel *chan = find_channel(current_ui);
     chan->detach = true;
+    channel_event(chan, EVENT_CHANINFO);
     msg(_("Nvim will continue running if the UI disconnects"), 0);
     return;
   }
@@ -5905,14 +5919,90 @@ static void ex_detach(exarg_T *eap)
 ///
 /// Connects the current UI to a different server
 ///
-/// ":connect <address>" detaches the current UI and connects to the given server.
-/// ":connect! <address>" stops the current server if no other UIs are attached, then connects to the given server.
+/// ":connect" shows a menu of discovered servers.
+/// ":connect <addr>" detaches the UI and connects to <addr>, then may stop the current server.
+/// ":connect ssh://<uri>" bootstraps a remote Nvim over SSH, then connects.
+///
+/// Fails if the last UI is not detachable and ":qall" would fail (e.g. unsaved changes).
 static void ex_connect(exarg_T *eap)
 {
-  bool stop_server = eap->forceit ? (ui_active() == 1) : false;
+  char *addr = eap->arg;
+  typval_T ssh_rettv = { .v_type = VAR_UNKNOWN };
+  char *full_addr = NULL;  // "foo.sock" => "/home/me/foo.sock"
+  bool is_tcp = socket_address_tcp_host_end(addr) != NULL;
+  bool is_ssh = STRNICMP(addr, "ssh://", 6) == 0;
+  const char *error = NULL;
+
+  // XXX: No "!" for no-args, SSH (tunnel owned by this server, stopping it would kill the session).
+  if (eap->forceit && (*addr == NUL || is_ssh)) {
+    emsg(_(e_nobang));
+    return;
+  }
+  if (!remote_ui_attached(current_ui)) {
+    emsg(_(e_noui));
+    return;
+  }
+  Channel *chan = find_channel(current_ui);
+  // Abort if the last UI is not detachable and a buffer has unsaved changes.
+  if (ui_active() == 1 && chan && !chan->detach && check_changed_any(false, false)) {
+    return;
+  }
+
+  // No address: let the user select from a menu of known servers.
+  if (*addr == NUL) {
+    typval_T no_args[] = { { .v_type = VAR_UNKNOWN } };
+    nlua_call_typval("vim._core.server", "select_connect", no_args, NULL);
+    return;
+  }
+
+  // SSH URI: bootstrap remote Nvim, get local forwarded socket.
+  if (is_ssh) {
+    typval_T argvars[] = { { .v_type = VAR_STRING, .vval.v_string = addr },
+                           { .v_type = VAR_NUMBER, .vval.v_number = (varnumber_T)current_ui },
+                           { .v_type = VAR_UNKNOWN } };
+    nlua_call_typval("vim.net._ssh", "connect", argvars, &ssh_rettv);
+    if (ssh_rettv.v_type != VAR_STRING || ssh_rettv.vval.v_string == NULL) {
+      tv_clear(&ssh_rettv);
+      return;  // Declined, interrupted (CTRL-C), or failed (E6101 shown).
+    }
+
+    addr = ssh_rettv.vval.v_string;
+  } else {
+    if (!is_tcp && !path_is_absolute(addr)) {
+      // Relative to the current directory (not the UI's), like other file args.
+      addr = full_addr = FullName_save(addr, true);
+    }
+    if (!socket_alive(&main_loop, is_tcp, addr, &error)) {
+      semsg(_("E6102: Cannot connect to %s: %s"), addr, error);
+      xfree(full_addr);
+      return;
+    }
+
+    // remote-ssh: UI reconnects through same tunnel, relinked to `addr` (vim.net._ssh.relink()).
+    chan = find_channel(current_ui);
+    if (!is_tcp && chan && chan->addr) {
+      typval_T argvars[] = { { .v_type = VAR_STRING, .vval.v_string = chan->addr },
+                             { .v_type = VAR_STRING, .vval.v_string = addr },
+                             { .v_type = VAR_UNKNOWN } };
+      typval_T relinked = { .v_type = VAR_UNKNOWN };
+      nlua_call_typval("vim.net._ssh", "relink", argvars, &relinked);
+      if (relinked.v_type != VAR_BOOL) {  // Error (already shown).
+        xfree(full_addr);
+        return;
+      }
+      if (relinked.vval.v_bool == kBoolVarTrue) {
+        addr = chan->addr;
+      }
+    }
+  }
+
+  chan = find_channel(current_ui);
+  bool stop_server = !is_ssh && ui_active() == 1 && chan && !chan->detach;
 
   Error err = ERROR_INIT;
-  remote_ui_connect(current_ui, eap->arg, &err);
+  remote_ui_connect(current_ui, addr, &err);
+  tv_clear(&ssh_rettv);
+  xfree(full_addr);
 
   if (ERROR_SET(&err)) {
     emsg(err.msg);
@@ -5921,7 +6011,9 @@ static void ex_connect(exarg_T *eap)
   }
 
   ex_detach(NULL);
-  if (stop_server) {
+  // `stop_server` was decided before connecting; socket_alive() and relink() ran the event loop
+  // meanwhile, so re-check unsaved changes before getout().
+  if (stop_server && !check_changed_any(false, false)) {
     exiting = true;
     getout(0);
   }
@@ -6258,6 +6350,8 @@ static char **get_prevdir(CdScope scope)
 /// @param scope  Scope of the function call (global, tab, window or buffer).
 static void post_chdir(CdScope scope, bool trigger_dirchanged)
 {
+  cwd_win = 0;  // Changed the dirs of curwin: CWD follows it.
+
   // Only :bcd overwrites the buffer-local CWD.
   if (scope == kCdScopeBuffer) {
     XFREE_CLEAR(curbuf->b_localdir);
@@ -6273,26 +6367,14 @@ static void post_chdir(CdScope scope, bool trigger_dirchanged)
     XFREE_CLEAR(curtab->tp_localdir);
   }
 
-  if (scope < kCdScopeGlobal) {
-    char *pdir = *get_prevdir(scope);
-    // If still in global directory, set CWD as the global directory.
-    if (globaldir == NULL && pdir != NULL) {
-      globaldir = xstrdup(pdir);
-    }
-  }
-
   char cwd[MAXPATHL];
   if (os_dirname(cwd, MAXPATHL) != OK) {
     return;
   }
   switch (scope) {
   case kCdScopeGlobal:
-    // We are now in the global directory, no need to remember its name.
-    // Unless a buffer-local CWD is active, then it is in effect and must be remembered.
-    XFREE_CLEAR(globaldir);
-    if (curbuf->b_localdir != NULL) {
-      globaldir = xstrdup(cwd);
-    }
+    xfree(globaldir);
+    globaldir = xstrdup(cwd);
     break;
   case kCdScopeTabpage:
     curtab->tp_localdir = xstrdup(cwd);
@@ -6338,11 +6420,8 @@ bool do_chdir(char *new_dir, CdScope scope)
     new_dir = pdir;
   }
 
-  if (os_dirname(NameBuff, MAXPATHL) == OK) {
-    pdir = xstrdup(NameBuff);
-  } else {
-    pdir = NULL;
-  }
+  char cwd[MAXPATHL];
+  pdir = refresh_cwd(cwd) == OK ? xstrdup(cwd) : NULL;
 
   // For UNIX ":cd" means: go to home directory.
   // On other systems too if 'cdhome' is set.
@@ -6382,7 +6461,6 @@ bool do_chdir(char *new_dir, CdScope scope)
     os_chdir(curbuf->b_localdir);
     shorten_fnames(true);
   }
-  ctx_did_chdir();
 
   return true;
 }
@@ -6401,7 +6479,6 @@ static void chdir_clear(CdScope scope)
   }
   XFREE_CLEAR(*localdir);
   update_cwd(kCdCauseManual);
-  ctx_did_chdir();
 }
 
 /// ":cd", ":tcd", ":lcd", ":bcd", ":chdir", ":tchdir", ":lchdir", and ":bchdir".
@@ -6514,18 +6591,19 @@ static void ex_sleep(exarg_T *eap)
 /// @param hide_cursor  hide the cursor if true
 void do_sleep(int64_t msec, bool hide_cursor)
 {
+  if (main_loop.recursive || !nlua_is_deferred_safe()) {
+    // Can't re-enter uv_run() (e.g. from `%{F()}` in api-fast nvim_eval_statusline()).
+    // Can't process deferred events in a fast callback (e.g. vim.ui_attach() "msg_show").
+    os_sleep((uint64_t)MAX(msec, 0));
+    return;
+  }
+
   if (hide_cursor) {
     ui_busy_start();
   }
 
   ui_flush();  // flush before waiting
   LOOP_PROCESS_EVENTS_UNTIL(&main_loop, main_loop.events, msec, got_int);
-
-  // If CTRL-C was typed to interrupt the sleep, drop the CTRL-C from the
-  // input buffer, otherwise a following call to input() fails.
-  if (got_int) {
-    vpeekc();
-  }
 
   if (hide_cursor) {
     ui_busy_stop();
@@ -6671,6 +6749,10 @@ static void ex_copymove(exarg_T *eap)
     return;
   }
   get_flags(eap);
+  if (*eap->arg) {
+    semsg(_(e_trailing_arg), eap->arg);
+    return;
+  }
 
   // move or copy lines from 'eap->line1'-'eap->line2' to below line 'n'
   if (n == MAXLNUM || n < 0 || n > curbuf->b_ml.ml_line_count) {
@@ -6954,19 +7036,21 @@ static void ex_redraw(exarg_T *eap)
   } else if (Visual.active) {
     redraw_curbuf_later(UPD_INVERTED);
   }
-  update_screen();
+  if (State != MODE_HITRETURN) {
+    need_wait_return = false;  // No need to wait after an intentional redraw.
+  }
+  const bool redrawn = update_screen() == OK;
   if (need_maketitle) {
     maketitle();
   }
   RedrawingDisabled = r;
   p_lz = p;
 
-  // Reset msg_didout, so that a message that's there is overwritten.
-  msg_didout = false;
-  msg_col = 0;
-
-  // No need to wait after an intentional redraw.
-  need_wait_return = false;
+  if (redrawn) {  // Else postponed (e.g. at the hit-enter prompt): keep the messages.
+    // Reset msg_didout, so that a message that's there is overwritten.
+    msg_didout = false;
+    msg_col = 0;
+  }
 
   ui_flush();
 }

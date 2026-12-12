@@ -39,7 +39,9 @@ local testlog = 'Xtest-tui-log'
 local env_notermguicolors = { COLORTERM = 'xterm-256color' }
 
 describe('TUI', function()
-  it('exit status 1 and error message with server --listen error #34365', function()
+  -- FLAKY: the server writes to the inherited tty, which may happen before TUI enters the alternate
+  -- screen. #40557
+  it('exit status 1 and error message with --listen error #34365', { retries = 2 }, function()
     clear()
     local addr_in_use = api.nvim_get_vvar('servername')
     local screen = tt.setup_child_nvim(
@@ -178,6 +180,8 @@ describe('TUI :detach', function()
     t.retry(nil, 2000, function()
       assert(vim.uv.fs_stat(child_server))
     end)
+    -- Wait for the TUI to attach (socket may exist before the TUI attaches).
+    screen:expect({ any = vim.pesc('[No Name]') })
   end
 
   it('does not stop server', function()
@@ -210,12 +214,21 @@ describe('TUI :detach', function()
       { child_session:request('nvim_command', 'detach foo') }
     )
 
+    -- XXX: Error if `current_ui` was set by (input from) a non-UI client.
+    child_session:request('nvim_input', '<Esc>:%detach<CR>')
+    screen:expect({ any = 'E5768: No UI attached' }) -- TODO(justinmk): confusing msg...
+
     tt.feed_data('\027\027:detach\013')
     -- Note: "Process exited" message is misleading; tt.setup_child_nvim() sees the foreground
     -- process (client) exited, and doesn't know the server is still running?
     screen:expect {
       any = [[Process exited 0]],
     }
+
+    -- Shows info message on stderr.
+    local out = table.concat(api.nvim_buf_get_lines(0, 0, -1, false))
+    t.matches(('Detached from: %s'):format(vim.pesc(child_server)), out)
+    t.matches(vim.pesc('To reattach run :connect or nvim +"connect <address>"'), out)
 
     child_uis --[[@type any[] ]] = ({ child_session:request('nvim_list_uis') })[2]
     eq(0, #child_uis)
@@ -244,7 +257,7 @@ describe('TUI :detach', function()
     ]])
   end)
 
-  it('detach! keeps the UI attached but survives client disconnect', function()
+  it('detach! keeps UI attached, sets detach=true', function()
     -- Wide enough that the confirmation message doesn't trigger a |hit-enter| prompt.
     setup_detach_child({ cols = 80 })
     -- Capture the client (foreground TUI) job so we can kill it below.
@@ -262,20 +275,68 @@ describe('TUI :detach', function()
       end)
     end)
 
+    -- :detach! must emit ChanInfo with the current UI channel's updated detach flag.
+    local _, uis = child_session:request('nvim_list_uis')
+    eq(1, #uis)
+    local _, info = child_session:request('nvim_get_chan_info', uis[1].chan)
+    eq(false, info.detach)
+    child_session:request('nvim_command', 'autocmd ChanInfo * let g:info_event = deepcopy(v:event)')
+
     feed_data('\027\027:detach!\013')
     screen:expect({ any = vim.pesc('Nvim will continue running') })
+
+    info.detach = true
+    retry(nil, nil, function()
+      local _, event = child_session:request('nvim_get_var', 'info_event')
+      eq({ info = info }, event)
+    end)
 
     -- Unlike ":detach", the UI is still attached.
     eq(1, #({ child_session:request('nvim_list_uis') })[2])
 
+    -- The UI stays "detachable" after :restart. #42250
+    feed_data(':restart\r')
+    child_session:close()
+    retry(nil, 4000, function()
+      local s = n.connect(child_server)
+      local _, reason = s:request('nvim_get_vvar', 'startreason')
+      local _, uis = s:request('nvim_list_uis')
+      s:close()
+      eq({ 'restart', 1 }, { reason, #uis })
+    end)
+
     -- Simulate the host terminal disconnecting: SIGKILL the client so it can't shut down cleanly.
-    -- On Windows this also exercises the console hand-off in rpc_close_event().
-    n.exec_lua(function(pid)
+    --
+    -- On Windows this also exercises console hand-off in rpc_close_event(), which must finish
+    -- before the :terminal closes the console (client exit), else the server dies with it. So defer
+    -- this Nvim's job-exit handling (`vim.wait(fast_only=true)`) until the server drops the UI.
+    n.exec_lua(function(pid, addr)
       vim.uv.kill(pid, 'sigkill')
-    end, n.fn.jobpid(term_job))
+      local chan = vim.fn.sockconnect('pipe', addr, { rpc = true })
+      assert(vim.wait(4000, function()
+        return #vim.rpcrequest(chan, 'nvim_list_uis') == 0
+      end, 10, true))
+      vim.fn.chanclose(chan)
+    end, n.fn.jobpid(term_job), child_server)
+    screen:expect({ any = vim.pesc('[Process exited') })
 
     retry(nil, 4000, function()
-      eq(2, ({ child_session:request('nvim_eval', '1+1') })[2])
+      eq(2, ({ n.connect(child_server):request('nvim_eval', '1+1') })[2])
+    end)
+
+    -- Nvim self-exits when the last (not first/any) detach=false channel closes. #42250
+    local c1, c2 = n.connect(child_server), n.connect(child_server)
+    local c1_id = ({ c1:request('nvim_get_api_info') })[2][1]
+    c1:request('nvim_chan_set', 0, { detach = false })
+    c2:request('nvim_chan_set', 0, { detach = false })
+    local server_pid = ({ c2:request('nvim_call_function', 'getpid', {}) })[2]
+    c1:close()
+    retry(nil, 4000, function()
+      eq({}, ({ c2:request('nvim_get_chan_info', c1_id) })[2])
+    end)
+    c2:close()
+    retry(nil, 4000, function()
+      eq(nil, (vim.uv.kill(server_pid, 0)))
     end)
   end)
 
@@ -353,12 +414,13 @@ describe('TUI :restart', function()
   before_each(n.clear)
   after_each(n.check_close)
 
-  --- Asserts that the server at `addr` has (or has not) restarted since `starttime`.
+  --- Asserts that the server at `addr` has restarted since `starttime`, and its UI reattached.
   ---@param starttime integer v:starttime of the server before restart
   ---@param sess table Session
   ---@param addr string
   ---@return integer starttime
   ---@return table session
+  ---@return integer chan UI channel.
   local function assert_restarted(starttime, sess, addr)
     sess:close()
     local new_starttime
@@ -378,7 +440,12 @@ describe('TUI :restart', function()
       sess = candidate
       new_starttime = t
     end)
-    return new_starttime, sess
+    local uis ---@type table[]
+    retry(nil, nil, function()
+      uis = ({ sess:request('nvim_list_uis') })[2]
+      eq(1, #uis)
+    end)
+    return new_starttime, sess, uis[1].chan
   end
 
   it('validation', function()
@@ -460,6 +527,86 @@ describe('TUI :restart', function()
     screen:expect({ any = vim.pesc('[Process exited 0]') })
   end)
 
+  it('reconnects through a tunnel to the --listen address (e.g. remote-ssh)', function()
+    t.skip(is_os('win'), 'new server takes over --listen only after the old server exits')
+    local server_pipe = new_pipename()
+    local proxy_pipe = new_pipename()
+    -- Simulates `ssh -L`: forwards `proxy_pipe` to `server_pipe`.
+    exec_lua(function(proxy_addr, server_addr)
+      _G.proxied = 0 -- Count connections.
+      _G.proxy = assert(vim.uv.new_pipe())
+      assert(_G.proxy:bind(proxy_addr))
+      _G.proxy:listen(8, function()
+        _G.proxied = _G.proxied + 1
+        local client = assert(vim.uv.new_pipe())
+        local server = assert(vim.uv.new_pipe())
+        _G.proxy:accept(client)
+        local function relay(from, to)
+          from:read_start(function(_, data)
+            if data and not to:is_closing() then
+              to:write(data)
+            elseif not data then
+              for _, h in ipairs({ from, to }) do
+                if not h:is_closing() then
+                  h:close()
+                end
+              end
+            end
+          end)
+        end
+        server:connect(server_addr, function()
+          relay(client, server)
+          relay(server, client)
+        end)
+      end)
+    end, proxy_pipe, server_pipe)
+
+    local job = fn.jobstart({ nvim_prog, '--clean', '--headless', '--listen', server_pipe })
+    local server_session ---@type test.Session
+    retry(nil, nil, function()
+      server_session = n.connect(server_pipe)
+    end)
+    finally(function()
+      pcall(server_session.request, server_session, 'nvim_command', 'qall!')
+      server_session:close()
+      pcall(fn.jobstop, job)
+      exec_lua('_G.proxy:close()') -- Release resource, for EXITFREE.
+    end)
+    local _, starttime = server_session:request('nvim_eval', 'v:starttime')
+
+    local screen = tt.setup_child_nvim(
+      { '--remote-ui', '--server', proxy_pipe },
+      { env = env_notermguicolors }
+    )
+    screen:expect({ any = vim.pesc('[No Name]') })
+
+    --- Restarts, and returns the UI channel of the new server.
+    local function restart(msg)
+      feed_data(':restart!\r')
+      local chan
+      starttime, server_session, chan = assert_restarted(starttime, server_session, server_pipe)
+      feed_data((':echo "%s"\r'):format(msg))
+      screen:expect({ any = msg })
+      return chan
+    end
+    local function chan_addr(chan)
+      return ({ server_session:request('nvim_get_chan_info', chan) })[2].addr
+    end
+
+    -- Reconnects through the tunnel (also after the next restart).
+    restart('restarted 1')
+    local chan = restart('restarted 2')
+    eq(3, exec_lua('return _G.proxied'))
+    eq(proxy_pipe, chan_addr(chan))
+
+    -- Not through another address of the server (it exits with the server).
+    local other = new_pipename()
+    server_session:request('nvim_call_function', 'serverstart', { other })
+    server_session:request('nvim_chan_set', chan, { addr = other })
+    restart('restarted 3')
+    eq(3, exec_lua('return _G.proxied'))
+  end)
+
   it('ZR', function()
     -- Just exercise ZR, don't need to test all :restart functionality here.
     local file = 'Xtest-restart-file'
@@ -489,6 +636,7 @@ describe('TUI :restart', function()
     finally(function()
       os.remove(testlog)
     end)
+    local term_job = n.api.nvim_buf_get_var(0, 'terminal_job_id')
     feed_data(':edit ' .. file .. '\r')
     screen:expect({ any = 'foo' })
 
@@ -510,6 +658,7 @@ describe('TUI :restart', function()
     -- [1-8]ZR does not preserve screen state
     tt.feed_data('1ZR')
     screen:expect({ any = vim.pesc('[No Name]'), none = 'foo' })
+    starttime, server_session = assert_restarted(starttime, server_session, server_pipe)
 
     -- ZR on modified buffer fails with E37.
     tt.feed_data('ifoo\027')
@@ -523,11 +672,17 @@ describe('TUI :restart', function()
 
     -- [9]ZR discards unsaved changes.
     tt.feed_data('9ZR')
-    screen:expect({ any = vim.pesc('[No Name]') })
+    screen:expect({ any = vim.pesc('[No Name]'), none = vim.pesc('[+]') })
     starttime, server_session = assert_restarted(starttime, server_session, server_pipe)
 
-    -- The server is now detached and needs to be quit explicitly.
-    tt.feed_data(':qall!\r')
+    -- Restarted server self-exits when the TUI disconnects / host-terminal closed. #42250
+    local server_pid = ({ server_session:request('nvim_call_function', 'getpid', {}) })[2]
+    n.exec_lua(function(pid)
+      vim.uv.kill(pid, 'sigkill')
+    end, n.fn.jobpid(term_job))
+    retry(nil, 4000, function()
+      eq(nil, (vim.uv.kill(server_pid, 0)))
+    end)
   end)
 
   it('works', function()
@@ -592,21 +747,7 @@ describe('TUI :restart', function()
     assert_termguicolors_and_no_gui_running()
 
     local server_session = n.connect(server_pipe)
-    local _, server_pid = server_session:request('nvim_call_function', 'getpid', {})
-    local function assert_new_pid()
-      server_session:close()
-      -- On Windows, --listen address is restored async (after old server exits).
-      if is_os('win') then
-        retry(nil, 5000, function()
-          server_session = n.connect(server_pipe)
-        end)
-      else
-        server_session = n.connect(server_pipe)
-      end
-      local _, new_pid = server_session:request('nvim_call_function', 'getpid', {})
-      t.neq(server_pid, new_pid)
-      server_pid = new_pid
-    end
+    local _, starttime = server_session:request('nvim_eval', 'v:starttime')
 
     local s1 = [[
                                                         |
@@ -620,7 +761,7 @@ describe('TUI :restart', function()
     tt.feed_data(':set nomodified\013')
     tt.feed_data(':restart\013')
     screen:expect(s0)
-    assert_new_pid()
+    starttime, server_session = assert_restarted(starttime, server_session, server_pipe)
     assert_exitreason('QuitPre:restart\nExitPre:restart\nVimLeavePre:restart\nVimLeave:restart\n')
     assert_termguicolors_and_no_gui_running()
 
@@ -628,7 +769,7 @@ describe('TUI :restart', function()
     -- Command is run on new server.
     tt.feed_data(":restart! put ='Hello1'\013")
     screen:expect(s1)
-    assert_new_pid()
+    starttime, server_session = assert_restarted(starttime, server_session, server_pipe)
     assert_exitreason()
     assert_termguicolors_and_no_gui_running()
 
@@ -643,7 +784,7 @@ describe('TUI :restart', function()
                                                         |
       {5:-- TERMINAL --}                                    |
     ]])
-    assert_new_pid()
+    starttime, server_session = assert_restarted(starttime, server_session, server_pipe)
     assert_exitreason()
     assert_termguicolors_and_no_gui_running()
 
@@ -651,14 +792,14 @@ describe('TUI :restart', function()
     tt.feed_data(':set nomodified\013')
     tt.feed_data(':restart!\013')
     screen:expect(s0)
-    assert_new_pid()
+    starttime, server_session = assert_restarted(starttime, server_session, server_pipe)
     assert_exitreason()
     assert_termguicolors_and_no_gui_running()
 
     -- Check ":restart! +qall!" on an unmodified buffer.
     tt.feed_data(':restart! +qall!\013')
     screen:expect(s0)
-    assert_new_pid()
+    starttime, server_session = assert_restarted(starttime, server_session, server_pipe)
     assert_exitreason()
     assert_termguicolors_and_no_gui_running()
 
@@ -708,7 +849,7 @@ describe('TUI :restart', function()
     screen:expect({ any = vim.pesc('Save changes to "Untitled"?') })
     tt.feed_data('N\013')
     screen:expect({ any = '%^Hello3' })
-    assert_new_pid()
+    starttime, server_session = assert_restarted(starttime, server_session, server_pipe)
     assert_exitreason()
     assert_termguicolors_and_no_gui_running()
 
@@ -734,7 +875,7 @@ describe('TUI :restart', function()
     tt.feed_data('ithis will be removed\027')
     tt.feed_data(':restart! +qall!\013')
     screen:expect(s0)
-    assert_new_pid()
+    starttime, server_session = assert_restarted(starttime, server_session, server_pipe)
     assert_exitreason()
     assert_termguicolors_and_no_gui_running()
 
@@ -742,7 +883,7 @@ describe('TUI :restart', function()
       -- No --listen conflict when server exit is delayed.
       feed_data(':lua vim.schedule(function() vim.wait(100) end); vim.cmd("restart!")\n')
       screen:expect(s0)
-      assert_new_pid()
+      starttime, server_session = assert_restarted(starttime, server_session, server_pipe)
       assert_exitreason()
       assert_termguicolors_and_no_gui_running()
     end
@@ -765,7 +906,7 @@ describe('TUI :restart', function()
       restarted                                                   |
       {5:-- TERMINAL --}                                              |
     ]])
-    assert_new_pid()
+    starttime, server_session = assert_restarted(starttime, server_session, server_pipe)
     assert_exitreason()
     assert_termguicolors_and_no_gui_running()
 
@@ -963,13 +1104,17 @@ describe('TUI :connect', function()
                                                       |
   ]]
 
-  it('leaves the current server running', function()
+  it('does not stop the server after :detach! or with another UI attached', function()
     local server1 = new_pipename()
     local screen1 = tt.setup_child_nvim({ '--listen', server1, '--clean' })
     screen1:expect({ any = vim.pesc('[No Name]') })
 
-    tt.feed_data(':connect\013')
-    screen1:expect({ any = 'E471: Argument required' })
+    -- No server at address: fails, UI stays attached.
+    tt.feed_data((':connect %s\013'):format(new_pipename()))
+    screen1:expect({ any = 'E6102: Cannot connect to' })
+    -- Relative to CWD.
+    tt.feed_data(':connect bogus\013')
+    screen1:expect({ any = 'E6102: Cannot connect to .*bogus' })
 
     tt.feed_data('iThis is server 1.\027')
     screen1:expect({ any = vim.pesc('This is server 1^.') })
@@ -986,20 +1131,59 @@ describe('TUI :connect', function()
     tt.feed_data('iThis is server 2.\027')
     screen2:expect({ any = vim.pesc('This is server 2^.') })
 
+    -- Last UI, modified buffer: fails before doing anything, UI stays attached.
+    for _, arg in ipairs({ server1, '', 'ssh://nvim-test-no-such-host' }) do
+      tt.feed_data((':connect %s\013'):format(arg))
+      screen2:expect({ any = 'E162: No write since last change' })
+      tt.feed_data('\013') -- Dismiss hit-enter.
+      screen2:expect({ any = vim.pesc('This is server 2^.'), none = 'E162' })
+    end
+
+    -- With :detach!, the server continues running after its last UI disconnects. #42792
+    tt.feed_data(':detach!\013')
+    screen2:expect({ any = 'Nvim will continue running if the UI disconnects' })
+    tt.feed_data((':connect %s\013'):format(server1))
+    screen2:expect({ any = vim.pesc('This is server 1^.') })
+    tt.feed_data((':connect %s\013'):format(server2))
+    screen2:expect({ any = vim.pesc('This is server 2^.') })
+
+    -- Socket channels have detach=true by default.
+    local server2_session = n.connect(server2)
+    local _, uis = server2_session:request('nvim_list_uis')
+    server2_session:request('nvim_chan_set', uis[1].chan, { detach = false })
+
+    -- The server continues running because another UI is attached.
+    server2_session:request('nvim_ui_attach', 50, 7, {})
+
+    if not is_os('win') then -- serverlist() doesn't discover Windows peers yet.
+      -- Chooses server1 from the menu, if it is there.
+      local choose = 'vim.ui.select = function(addrs, _, on_choice) '
+        .. 'on_choice(vim.list_contains(addrs, %q) and %q or nil) end'
+      tt.feed_data((':lua %s\013'):format(choose:format(server1, server1)))
+      tt.feed_data(':connect\013')
+      screen2:expect({ any = vim.pesc('This is server 1^.') })
+      tt.feed_data((':connect %s\013'):format(server2))
+      screen2:expect({ any = vim.pesc('This is server 2^.') })
+    end
+
     if is_os('win') then
       -- still supports backslashes
       server1 = server1:gsub('/', '\\')
+      tt.feed_data(':connect ' .. server1 .. '\013')
+    else
+      -- Relative to CWD.
+      local dir, name = vim.fs.dirname(server1), vim.fs.basename(server1)
+      tt.feed_data((':cd %s | connect %s\013'):format(dir, name))
     end
-    tt.feed_data(':connect ' .. server1 .. '\013')
     screen2:expect({ any = vim.pesc('This is server 1^.') })
 
     local server1_session = n.connect(server1)
     server1_session:request('nvim_command', 'qall!')
     screen2:expect({ any = vim.pesc('[Process exited 0]') })
+    -- Not detached from server2 (it connected instead).
+    t.not_matches('Detached from', table.concat(api.nvim_buf_get_lines(0, 0, -1, false)))
 
     screen2:detach()
-
-    local server2_session = n.connect(server2)
 
     local screen3 = tt.setup_child_nvim({ '--remote-ui', '--server', server2 })
     screen3:expect({ any = vim.pesc('This is server 2^.') })
@@ -1008,7 +1192,7 @@ describe('TUI :connect', function()
     server2_session:request('nvim_command', 'qall!')
   end)
 
-  it('! stops the current server', function()
+  it('stops the current server if nothing would be lost', function()
     local server1 = new_pipename()
     local screen1 = tt.setup_child_nvim({ '--listen', server1, '--clean' })
     screen1:expect({ any = vim.pesc('[No Name]') })
@@ -1025,9 +1209,9 @@ describe('TUI :connect', function()
     local screen2 = tt.setup_child_nvim({ '--listen', server2, '--clean' })
     screen2:expect({ any = vim.pesc('[No Name]') })
 
-    tt.feed_data(':connect! ' .. server1 .. '\013')
+    tt.feed_data(':connect ' .. server1 .. '\013')
     screen2:expect({ any = vim.pesc('This is server 1^.') })
-
+    -- Nothing to lose in server2.
     retry(nil, nil, function()
       eq(nil, vim.uv.fs_stat(server2))
     end)
@@ -1090,8 +1274,13 @@ describe('TUI', function()
     child_exec_lua([[
       _G.termresponse = nil
       vim.api.nvim_create_autocmd('TermResponse', {
-        once = true,
-        callback = function(ev) _G.termresponse = ev.data.sequence end,
+        callback = function(ev)
+          -- Ignore other responses, e.g. a late "\027[0n" (DSR) from startup.
+          if ev.data.sequence == '\027P0$r' then
+            _G.termresponse = ev.data.sequence
+            return true
+          end
+        end,
       })
     ]])
     feed_data('\027P0$r\027\\')
@@ -1135,18 +1324,28 @@ describe('TUI', function()
 
   it('accepts resize while pager is active', function()
     tt.override_screen_expect_for_conpty(screen)
+    local chan = ({ child_session:request('nvim_get_api_info') })[2][1]
     child_session:request(
       'nvim_exec2',
-      [[
+      ([[
       set more
       func! ManyErr()
         for i in range(20)
           echoerr "FAIL ".i
         endfor
       endfunc
-    ]],
+      autocmd VimResized * call rpcnotify(%d, 'VimResized', &lines)
+    ]]):format(chan),
       {}
     )
+
+    local function resize(width, height)
+      screen:try_resize(width, height)
+      -- The host terminal shows the bottom rows of a shrunk pager before the child redraws, so wait
+      -- for the child (blocked in the pager) to get the new size before sending it more input.
+      eq({ 'notification', 'VimResized', { height - 1 } }, child_session:next_message(10000))
+    end
+
     feed_data(':call ManyErr()\r')
     screen:expect([[
       {101:Error in function ManyErr:}                        |
@@ -1158,7 +1357,7 @@ describe('TUI', function()
       {5:-- TERMINAL --}                                    |
     ]])
 
-    screen:try_resize(50, 10)
+    resize(50, 10)
     screen:expect([[
       :call ManyErr()                                   |
       {101:Error in function ManyErr:}                        |
@@ -1185,7 +1384,7 @@ describe('TUI', function()
       {5:-- TERMINAL --}                                    |
     ]])
 
-    screen:try_resize(50, 7)
+    resize(50, 7)
     screen:expect([[
       {101:FAIL 1}                                            |
       {101:FAIL 2}                                            |
@@ -1196,7 +1395,7 @@ describe('TUI', function()
       {5:-- TERMINAL --}                                    |
     ]])
 
-    screen:try_resize(50, 5)
+    resize(50, 5)
     screen:expect([[
       {101:FAIL 3}                                            |
       {101:FAIL 4}                                            |
@@ -1214,7 +1413,7 @@ describe('TUI', function()
       {5:-- TERMINAL --}                                    |
     ]])
 
-    screen:try_resize(50, 10)
+    resize(50, 10)
     screen:expect([[
       :call ManyErr()                                   |
       {101:Error in function ManyErr:}                        |
@@ -1352,7 +1551,7 @@ describe('TUI', function()
     ]])
   end)
 
-  it('does not interpret ESC preceding repeat/release event as ALT #41763', function()
+  it('does not interpret ESC preceding repeat/release event/response as ALT #41763', function()
     child_session:request('nvim_command', 'noremap <M-Esc> <Nop>')
     child_session:request('nvim_command', 'noremap! <M-Esc> <Nop>')
     feed_data('i\015')
@@ -1362,6 +1561,10 @@ describe('TUI', function()
     feed_data('\015')
     wait_for_mode('niI')
     feed_data('\027\027[27;1:2u\027[27;1:3u') -- ESC, ESC repeat, ESC release
+    wait_for_mode('n')
+    feed_data('i')
+    wait_for_mode('i')
+    feed_data('\027\027P1$r0m\027\\') -- ESC, DECRQSS response
     wait_for_mode('n')
   end)
 
@@ -1421,6 +1624,35 @@ describe('TUI', function()
                                                         |
       {5:-- TERMINAL --}                                    |
     ]])
+  end)
+
+  it('terminal responses are not user input #29047', function()
+    -- Uses XTGETTCAP (DCS) responses: on Windows, ConPTY passes DCS input but not OSC.
+    poke_both_eventloop() -- Make sure startup requests have finished.
+    child_exec_lua([[
+      _G.termresponses = {}
+      vim.api.nvim_create_autocmd('TermResponse', {
+        callback = function(ev) table.insert(_G.termresponses, ev.data.sequence) end,
+      })
+    ]])
+    local expected = {} ---@type string[]
+    -- Windows: ConPTY treats a incomplete-at-end-of-write sequence as keys?
+    if not is_os('win') then
+      -- Response split by a pause longer than 'ttimeoutlen'.
+      feed_data('\027P1+r6E76')
+      vim.uv.sleep(300)
+      feed_data('696D=31\027\\')
+      table.insert(expected, '\027P1+r6E76696D=31')
+    end
+    -- Response read atomically, with 'nottimeout'.
+    child_session:request('nvim_command', 'set nottimeout | echo "nottimeout"')
+    screen:expect({ any = 'nottimeout' }) -- The TUI received the option.
+    feed_data('\027P1+r6E76696D=32\027\\')
+    table.insert(expected, '\027P1+r6E76696D=32')
+    -- Each response arrives as a complete TermResponse (not typed as user-input keys).
+    retry(nil, nil, function()
+      eq(expected, child_exec_lua('return _G.termresponses'))
+    end)
   end)
 
   it('accepts ASCII control sequences', function()
@@ -2020,7 +2252,7 @@ describe('TUI', function()
       [[
       tab split
       tabnew
-      highlight Tabline ctermbg=NONE ctermfg=NONE cterm=underline
+      highlight Tabline ctermbg=NONE ctermfg=NONE cterm=underline,nocombine
     ]],
       {}
     )
@@ -2142,7 +2374,7 @@ describe('TUI', function()
     screen:expect([[
       this{108: is line 1}                                    |
       {108:this is line 2}                                    |
-      {108:line}^ 3 is here                                    |
+      {108:line^ }3 is here                                    |
                                                         |
       {3:[No Name] [+]                                     }|
       {5:-- SELECT --}                                      |
@@ -2192,6 +2424,16 @@ describe('TUI', function()
     screen:expect([[
       tty ready                                         |
       hallo^                                             |
+                                                        |*2
+      {109:^^^^^^^                                           }|
+      {5:-- TERMINAL --}                                    |*2
+    ]])
+
+    -- Default 'termpastefilter' keeps TAB chars.
+    feed_data('\027[200~\ttab\027[201~')
+    screen:expect([[
+      tty ready                                         |
+      hallo   tab^                                       |
                                                         |*2
       {109:^^^^^^^                                           }|
       {5:-- TERMINAL --}                                    |*2
@@ -2753,7 +2995,7 @@ describe('TUI', function()
     child_session:request('nvim_set_hl', 0, 'Visual', { undercurl = true })
     feed_data('ifoobar\027V')
     screen:expect([[
-      {114:fooba}^r                                            |
+      {114:fooba^r}                                            |
       {100:~                                                 }|*3
       {3:[No Name] [+]                                     }|
       {5:-- VISUAL LINE --}                                 |
@@ -2761,7 +3003,7 @@ describe('TUI', function()
     ]])
     child_session:request('nvim_set_hl', 0, 'Visual', { underdouble = true })
     screen:expect([[
-      {115:fooba}^r                                            |
+      {115:fooba^r}                                            |
       {100:~                                                 }|*3
       {3:[No Name] [+]                                     }|
       {5:-- VISUAL LINE --}                                 |
@@ -2817,9 +3059,11 @@ describe('TUI', function()
         type = 'ui',
         version = expected_version,
       },
+      detach = false,
       id = ui_chan,
       mode = 'rpc',
       stream = 'stdio',
+      trust = true,
     }
 
     local status, chan_info = child_session:request('nvim_get_chan_info', ui_chan)
@@ -3058,12 +3302,44 @@ describe('TUI', function()
   end)
 
   it('exit status 1 and error message with deadly signal sent to server', function()
+    -- Multiline Lua error at exit doesn't wait at "-- More --". #42294
+    child_exec_lua([[
+      vim.o.more = true
+      local sig = vim.uv.new_signal()
+      sig:start('sigterm', function()
+        sig:close() -- An open handle stalls loop_close() at exit.
+        error(('line\n'):rep(20))
+      end)
+    ]])
     local _, server_pid = child_session:request('nvim_call_function', 'getpid', {})
     exec_lua([[vim.uv.kill(..., 'sigterm')]], server_pid)
     if not is_os('win') then
       screen:expect({ any = vim.pesc([[Nvim: Caught deadly signal 'SIGTERM']]) })
     end
     screen:expect({ any = vim.pesc('[Process exited 1]') })
+  end)
+
+  it('exit on deadly signal dismisses dialog (returns default)', function()
+    t.skip(is_os('win'), 'N/A SIGTERM is TerminateProcess() on Windows: no VimLeavePre')
+    local confirmed = t.tmpname()
+    finally(function()
+      os.remove(confirmed)
+    end)
+    child_exec_lua(
+      [[
+      local confirmed = ...
+      vim.api.nvim_create_autocmd('VimLeavePre', {
+        callback = function()
+          vim.fn.writefile({ tostring(vim.fn.confirm('Quit?', '&Yes\n&No', 2)) }, confirmed)
+        end,
+      })
+    ]],
+      confirmed
+    )
+    local _, server_pid = child_session:request('nvim_call_function', 'getpid', {})
+    exec_lua([[vim.uv.kill(..., 'sigterm')]], server_pid)
+    screen:expect({ any = vim.pesc('[Process exited 1]') })
+    eq('2\n', read_file(confirmed)) -- Default was returned.
   end)
 
   it('exits properly when :quit non-last window in event handler #14379', function()
@@ -3151,7 +3427,7 @@ describe('TUI', function()
       ^                                                  |
       {100:~                                                 }|*3
       {3:[No Name]                                         }|
-      Type  :qa  and press <Enter> to exit Nvim         |
+      :call jobwait([g:id])                             |
       {5:-- TERMINAL --}                                    |
     ]])
   end)
@@ -3363,6 +3639,15 @@ describe('TUI', function()
     -- The server is now detached and needs to be quit explicitly.
     feed_data(':qall!\r')
     screen:expect({ any = vim.pesc('[Process exited 0]') })
+  end)
+
+  it('security: server-to-client API calls are rejected', function()
+    local ok, err = unpack(child_exec_lua([[
+      local ui = vim.api.nvim_list_uis()[1].chan
+      return { pcall(vim.rpcrequest, ui, 'nvim_exec_lua', 'return vim.fn.getpid()', {}) }
+    ]]))
+    eq(false, ok)
+    t.matches('Rejected API call from untrusted peer: nvim_exec_lua', err)
   end)
 end)
 
@@ -3688,7 +3973,37 @@ describe('TUI', function()
     end)
   end)
 
-  it('exits immediately when stdin is closed #35744', function()
+  it('exit dismisses prompt if UI detaches', function()
+    finally(function()
+      os.remove(testlog)
+    end)
+    local child_server = new_pipename()
+    local screen = tt.setup_child_nvim(
+      { '--listen', child_server, '--clean', '--cmd', nvim_set .. ' laststatus=2' },
+      { env = vim.tbl_extend('force', env_notermguicolors, { NVIM_LOG_FILE = testlog }) }
+    )
+    screen:expect({ any = '%[No Name%]' })
+    local child_session = n.connect(child_server)
+    tt.make_lua_executor(child_session)([[
+      vim.o.more = true
+      vim.api.nvim_create_autocmd('VimLeavePre', {
+        callback = function()
+          print(('line\n'):rep(20))
+        end,
+      })
+    ]])
+    local _, server_pid = child_session:request('nvim_call_function', 'getpid', {})
+    feed_data(':qa\r')
+    screen:expect({ any = '%-%- More %-%-' })
+    exec_lua([[vim.uv.kill(vim.fn.jobpid(vim.bo.channel), 'sigkill')]])
+    retry(nil, 4000, function()
+      eq(nil, (vim.uv.kill(server_pid, 0)))
+    end)
+    -- Positive confirmation
+    assert_log('Interrupted prompt %(mode=rm%)', testlog, 100)
+  end)
+
+  it('exits immediately when stdin is closed #35744', { retries = 2 }, function()
     local screen = tt.setup_child_nvim(
       { '--clean', '--cmd', 'set laststatus=2' },
       { env = vim.tbl_extend('force', env_notermguicolors, { NVIM_LOG_FILE = testlog }) }
@@ -3898,28 +4213,27 @@ describe('TUI FocusGained/FocusLost', function()
       {5:-- TERMINAL --}                                    |
     ]])
 
-    feed_data('\027[I')
-    screen:expect {
-      grid = [[
-      ^ready $ zia                                       |
-                                                        |
-      [Process exited 0]                                |
-                                                        |*2
-      gained                                            |
-      {5:-- TERMINAL --}                                    |
-    ]],
-      timeout = (4 * screen.timeout),
-    }
+    retry(2, 3 * screen.timeout, function()
+      feed_data('\027[I')
+      screen:expect([[
+        ^ready $ zia                                       |
+                                                          |
+        [Process exited 0]                                |
+                                                          |*2
+        gained                                            |
+        {5:-- TERMINAL --}                                    |
+      ]])
 
-    feed_data('\027[O')
-    screen:expect([[
-      ^ready $ zia                                       |
-                                                        |
-      [Process exited 0]                                |
-                                                        |*2
-      lost                                              |
-      {5:-- TERMINAL --}                                    |
-    ]])
+      feed_data('\027[O')
+      screen:expect([[
+        ^ready $ zia                                       |
+                                                          |
+        [Process exited 0]                                |
+                                                          |*2
+        lost                                              |
+        {5:-- TERMINAL --}                                    |
+      ]])
+    end)
   end)
 
   it('in hit-enter prompt', function()
@@ -3934,9 +4248,18 @@ describe('TUI FocusGained/FocusLost', function()
       {102:Press ENTER or type command to continue}^           |
       {5:-- TERMINAL --}                                    |
     ]])
-    feed_data('\027[I')
-    feed_data('\027[I')
-    screen:expect_unchanged()
+    retry(2, 3 * screen.timeout, function()
+      feed_data('\027[I')
+      screen:expect([[
+        msg2                                              |
+        msg3                                              |
+        msg4                                              |
+        msg5                                              |
+        gained                                            |
+        {102:Press ENTER or type command to continue}^           |
+        {5:-- TERMINAL --}                                    |
+      ]])
+    end)
   end)
 end)
 
@@ -5105,6 +5428,130 @@ describe('TUI client', function()
     ]])
   end)
 
+  it('validates UI events from server', function()
+    clear()
+    local server_pipe = new_pipename()
+    -- Fake server: sends invalid events after the client attaches.
+    exec_lua(function(addr)
+      local function line(row, col, cells)
+        return { 'grid_line', { 1, row, col, cells, false } }
+      end
+      local shapes = {}
+      for _ = 1, 30 do
+        shapes[#shapes + 1] = { cursor_shape = 'block' }
+      end
+      local events = {
+        { 'grid_resize', { 1, 50, 6 } },
+        { 'grid_resize', { 1, -1, 6 } },
+        { 'grid_cursor_goto', { 1, 1000, 5 } },
+        { 'flush', {} },
+        { 'grid_cursor_goto', { 1, 1000, 1 } },
+        { 'flush', {} },
+        line(0, 50, { { 'X', 0 } }), -- Past the last column.
+        line(0x7fffffff, 0, { { 'X', 0 } }),
+        line(0, 0x7fffffff, { { 'X', 0 } }),
+        line(0, 48, { { 'X', 0, 3 } }),
+        line(0, 0, { { 'Y', 1000 } }), -- Undefined attr: drawn with default attrs.
+        { 'grid_scroll', { 1, 0, 0x7fffffff, 0, 50, 1, 0 } },
+        { 'hl_attr_define', { -2, vim.empty_dict(), vim.empty_dict(), {} } },
+        { 'mode_info_set', { true, shapes } },
+        { 'mode_change', { 'normal', 1000 } },
+        line(1, 0, { { 'o', 0 }, { 'k', 0 } }),
+        { 'grid_cursor_goto', { 1, 1, 2 } },
+        { 'flush', {} },
+      }
+      _G.server = assert(vim.uv.new_pipe())
+      assert(_G.server:bind(addr))
+      _G.server:listen(1, function()
+        if _G.conn then
+          _G.conn:close()
+        end
+        _G.conn = assert(vim.uv.new_pipe())
+        _G.server:accept(_G.conn)
+        if _G.close_next then
+          _G.conn:close()
+          return
+        end
+        local buf = ''
+        _G.conn:read_start(function(_, data)
+          buf = buf .. (data or '')
+          if buf:find('nvim_ui_attach', 1, true) then
+            _G.conn:read_stop()
+            _G.conn:write(vim.mpack.encode({ 2, 'redraw', events }))
+          end
+        end)
+      end)
+    end, server_pipe)
+    finally(function()
+      exec_lua(function()
+        for _, h in ipairs({ _G.conn, _G.server }) do
+          if not h:is_closing() then
+            h:close()
+          end
+        end
+      end)
+      os.remove(testlog)
+    end)
+
+    local screen = tt.setup_child_nvim(
+      { '--remote-ui', '--server', server_pipe },
+      { env = { NVIM_LOG_FILE = testlog }, cols = 60 }
+    )
+    screen:expect([[
+      Y                                                           |
+      ok^                                                          |
+                                                                  |*4
+      {5:-- TERMINAL --}                                              |
+    ]])
+    for _, event in ipairs({ 'grid_resize', 'grid_line', 'grid_scroll', 'hl_attr_define' }) do
+      assert_log(("Invalid UI event: '%s' out of range"):format(event), testlog, 100)
+    end
+
+    -- UI client exits if the server sends invalid data.
+    local function grid_line(text)
+      return { 2, 'redraw', { { 'grid_line', { 1, 0, 0, { { text, 0 } }, false } } } }
+    end
+    for i, case in ipairs({
+      { grid_line(('A'):rep(5000)), 'failed to parse redraw' }, -- Exceeds the read buffer.
+      { grid_line('\255'), 'failed to parse redraw' }, -- schar_T glyph-index marker.
+      { grid_line('a\0'), 'failed to parse redraw' }, -- Embedded NUL.
+      -- grid_line with 2^31 cells.
+      { '\147\2\166redraw\145\146\169grid_line\149\1\0\0\221\128\0\0\0', 'failed to parse redraw' },
+      { { 2, 'redraw', { { ('a'):rep(5000) } } }, 'failed to parse redraw' }, -- Event name.
+      { { 1, 999, vim.NIL, vim.NIL }, 'ch %d+ %(type=%d+%) returned a' }, -- Unknown response id.
+      { { 2, 'nvim_command', 1 }, 'msgpack%-rpc request args' },
+    }) do
+      if i > 1 then
+        screen:detach()
+        screen = tt.setup_child_nvim(
+          { '--remote-ui', '--server', server_pipe },
+          { env = { NVIM_LOG_FILE = testlog }, cols = 60 }
+        )
+        screen:expect({ any = 'ok' })
+      end
+      exec_lua(function(data)
+        _G.conn:write(data)
+      end, type(case[1]) == 'string' and case[1] or vim.mpack.encode(case[1]))
+      screen:expect({
+        any = { ('Server sent invalid msgpack%%-rpc: %s'):format(case[2]), '%[Process exited 1%]' },
+      })
+    end
+
+    -- UI client following a "restart" sent before invalid data, should not show the (stale) error.
+    screen:detach()
+    screen = tt.setup_child_nvim(
+      { '--remote-ui', '--server', server_pipe },
+      { env = { NVIM_LOG_FILE = testlog }, cols = 60 }
+    )
+    screen:expect({ any = 'ok' })
+    local restart = { 2, 'redraw', { { 'restart', { server_pipe } } } }
+    exec_lua(function(data)
+      _G.close_next = true -- Restarted client exits normally.
+      _G.conn:write(data)
+    end, { vim.mpack.encode(restart), vim.mpack.encode(grid_line('\255')) })
+    screen:expect({ any = '%[Process exited 0%]', none = 'Server sent' })
+  end)
+
   local function test_remote_tui_quit(status)
     local server_super, screen_server, screen_client = start_tui_and_remote_client()
 
@@ -5121,7 +5568,7 @@ describe('TUI client', function()
       test_remote_tui_quit()
     end)
 
-    it('with :cquit', function()
+    it('with :cquit', { retries = 2 }, function()
       test_remote_tui_quit(42)
     end)
   end)

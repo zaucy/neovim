@@ -123,6 +123,7 @@ static const char opchars[][3] = {
   { 'g', '@', OPF_CHANGE },              // OP_FUNCTION
   { Ctrl_A, NUL, OPF_CHANGE },           // OP_NR_ADD
   { Ctrl_X, NUL, OPF_CHANGE },           // OP_NR_SUB
+  { 'z', 'q', 0 },                       // OP_MCURSOR
 };
 
 /// Translate a command name into an operator type.
@@ -478,7 +479,7 @@ static void shift_block(oparg_T *oap, int amount)
       total += incr;
       vcol += incr;
     }
-    bd.textstart = ci.ptr;
+    bd.textstart = (char *)ci.ptr;
     bd.start_vcol = vcol;
 
     int tabs = 0;
@@ -567,7 +568,7 @@ static void shift_block(oparg_T *oap, int amount)
       verbatim_copy_width += incr;
       ci = cli.next;
     }
-    verbatim_copy_end = ci.ptr;
+    verbatim_copy_end = (char *)ci.ptr;
 
     // If "destination_col" is different from the width of the initial
     // part of the line that will be copied, it means we encountered a tab
@@ -1852,12 +1853,14 @@ void adjust_cursor_eol(void)
 /// @param process - if false, will only check whether the line ends
 ///         with an unclosed comment,
 /// @param include_space - whether to skip space following the comment leader
+/// @param skip_first - whether to ignore a leader with the 'f' flag when
+///         checking for an unclosed comment
 /// @param[out] is_comment - whether the current line ends with an unclosed
 ///  comment.
-char *skip_comment(char *line, bool process, bool include_space, bool *is_comment)
+char *skip_comment(char *line, bool process, bool include_space, bool skip_first, bool *is_comment)
 {
   char *comment_flags = NULL;
-  int leader_offset = get_last_leader_offset(line, &comment_flags);
+  int leader_offset = get_last_leader_offset(line, &comment_flags, skip_first);
 
   *is_comment = false;
   if (leader_offset != -1) {
@@ -1885,6 +1888,9 @@ char *skip_comment(char *line, bool process, bool include_space, bool *is_commen
     return line;
   }
 
+  bool first = false;
+  bool three_piece = false;
+
   // Find:
   // - COM_END,
   // - colon,
@@ -1894,13 +1900,20 @@ char *skip_comment(char *line, bool process, bool include_space, bool *is_commen
         || *comment_flags == ':') {
       break;
     }
+    if (*comment_flags == COM_FIRST) {
+      first = true;
+    } else if (*comment_flags == COM_START || *comment_flags == COM_MIDDLE) {
+      three_piece = true;
+    }
     comment_flags++;
   }
 
   // If we found a colon, it means that we are not processing a line
   // starting with a closing part of a three-part comment. That's good,
   // because we don't want to remove those as this would be annoying.
-  if (*comment_flags == ':' || *comment_flags == NUL) {
+  // A leader with the 'f' flag starts a new item, don't remove it either,
+  // unless it is part of a three-piece comment.
+  if ((*comment_flags == ':' || *comment_flags == NUL) && (!first || three_piece)) {
     line += lead_len;
   }
 
@@ -1968,11 +1981,11 @@ int do_join(size_t count, bool insert_space, bool save_undo, bool use_formatopti
       // We don't want to remove the comment leader if the
       // previous line is not a comment.
       if (t > 0 && prev_was_comment) {
-        char *new_curr = skip_comment(curr, true, insert_space, &prev_was_comment);
+        char *new_curr = skip_comment(curr, true, insert_space, true, &prev_was_comment);
         comments[t] = (int)(new_curr - curr);
         curr = new_curr;
       } else {
-        curr = skip_comment(curr, false, insert_space, &prev_was_comment);
+        curr = skip_comment(curr, false, insert_space, true, &prev_was_comment);
       }
     }
 
@@ -2194,11 +2207,11 @@ void block_prep(oparg_T *oap, struct block_def *bdp, linenr_T lnum, bool is_del)
       bdp->pre_whitesp = 0;
       bdp->pre_whitesp_c = 0;
     }
-    prev_pstart = ci.ptr;
+    prev_pstart = (char *)ci.ptr;
     ci = cli.next;
   }
   bdp->start_vcol = vcol;
-  char *pstart = ci.ptr;
+  char *pstart = (char *)ci.ptr;
 
   bdp->start_char_vcols = incr;
   if (bdp->start_vcol < oap->start_vcol) {      // line too short
@@ -2214,7 +2227,7 @@ void block_prep(oparg_T *oap, struct block_def *bdp, linenr_T lnum, bool is_del)
     if (is_del && bdp->startspaces) {
       bdp->startspaces = bdp->start_char_vcols - bdp->startspaces;
     }
-    char *pend = pstart;
+    const char *pend = pstart;
     bdp->end_vcol = bdp->start_vcol;
     if (bdp->end_vcol > oap->end_vcol) {  // it's all in one character
       bdp->is_oneChar = true;
@@ -2238,7 +2251,7 @@ void block_prep(oparg_T *oap, struct block_def *bdp, linenr_T lnum, bool is_del)
       cstype = init_charsize_arg(&csarg, curwin, lnum, line);
       ci = utf_ptr2StrCharInfo(pend);
       vcol = bdp->end_vcol;
-      char *prev_pend = pend;
+      const char *prev_pend = pend;
       while (vcol <= oap->end_vcol && *ci.ptr != NUL) {
         prev_pend = ci.ptr;
         ClusterInfo cli = utf_ClusterInfo(ci);
@@ -3306,7 +3319,7 @@ void free_operatorfunc_option(void)
 
 /// Mark the global 'operatorfunc' callback with "copyID" so that it is not
 /// garbage collected.
-bool set_ref_in_opfunc(int copyID)
+bool set_ref_in_opfunc(int64_t copyID)
 {
   return set_ref_in_callback(&p_opfunc, copyID, NULL, NULL);
 }
@@ -3324,7 +3337,7 @@ static void op_function(const oparg_T *oap)
     // Set '[ and '] marks to text to be operated on.
     curbuf->b_op_start = oap->start;
     curbuf->b_op_end = oap->end;
-    if (oap->motion_type != kMTLineWise && !oap->inclusive) {
+    if (oap->motion_type == kMTCharWise && !oap->inclusive) {
       // Exclude the end position.
       decl(&curbuf->b_op_end);
     }
@@ -3380,8 +3393,6 @@ static void get_op_vcol(oparg_T *oap, bool initial)
       || (!initial && oap->end.col < curwin->w_view_width)) {
     return;
   }
-
-  oap->motion_type = kMTBlockWise;
 
   // prevent from moving onto a trail byte
   mark_mb_adjustpos(curwin->w_buffer, &oap->end);
@@ -3466,6 +3477,7 @@ void do_pending_operator(cmdarg_T *cap, int old_col, bool gui_yank)
   int lbr_saved = curwin->w_p_lbr;
 
   pos_T old_cursor = curwin->w_cursor;
+  const pos_T op_origin = oap->start;  // Where the operator started (before the motion).
 
   // If an operation is pending, handle it...
   if ((finish_op
@@ -3507,7 +3519,9 @@ void do_pending_operator(cmdarg_T *cap, int old_col, bool gui_yank)
     atom_capture_op(oap, cap, redo_yank);
 
     if (Visual.active) {
-      if (!gui_yank) {
+      if (!gui_yank
+          // Not if the operator target made the Visual area ("cgn", "d<C-v>j"). #40949
+          && !finish_op) {
         // Save the current Visual area for '< and '> marks, and "gv"
         curbuf->b_visual = visualinfo();
         restore_visual_mode();
@@ -3633,6 +3647,8 @@ void do_pending_operator(cmdarg_T *cap, int old_col, bool gui_yank)
             oap->line_count++;
           }
         }
+      } else if (Visual.mode == Ctrl_V) {
+        oap->motion_type = kMTBlockWise;
       }
 
       // Switch Visual off now, so screen updating does
@@ -3667,9 +3683,10 @@ void do_pending_operator(cmdarg_T *cap, int old_col, bool gui_yank)
     curwin->w_set_curswant = true;
 
     // oap->empty is set when start and end are the same.  The inclusive
-    // flag affects this too, unless yanking and the end is on a NUL.
+    // flag affects this too, unless yanking and the end is on a NUL.  For
+    // a block "oap->end" is already the last column.
     oap->empty = (oap->motion_type != kMTLineWise
-                  && (!oap->inclusive
+                  && ((!oap->inclusive && oap->motion_type != kMTBlockWise)
                       || (oap->op_type == OP_YANK
                           && gchar_pos(&oap->end) == NUL))
                   && equalpos(oap->start, oap->end)
@@ -3938,6 +3955,12 @@ void do_pending_operator(cmdarg_T *cap, int old_col, bool gui_yank)
     case OP_FOLD:
       Visual.reselect = false;          // don't reselect now
       foldCreate(curwin, oap->start, oap->end);
+      break;
+
+    case OP_MCURSOR:
+      // Restore linebreak, so that the steps move like typed motions ("gj").
+      restore_lbr(lbr_saved);
+      mc_zq(oap, cap, op_origin);
       break;
 
     case OP_FOLDOPEN:

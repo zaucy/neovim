@@ -38,6 +38,14 @@ error('Cannot require a meta file')
 --- @field filename? string
 --- @field lnum integer
 
+--- @class vim.fn.getloclist.what : vim.fn.getqflist.what
+--- @field filewinid? integer
+
+--- Same as `vim.fn.getqflist.ret`, plus `filewinid` (0 unless {nr} is a location list
+--- window). See |location-list-file-window|.
+--- @class vim.fn.getloclist.ret : vim.fn.getqflist.ret
+--- @field filewinid? integer
+
 --- @class vim.fn.getmarklist.ret.item
 --- @field mark string
 --- @field pos [integer, integer, integer, integer]
@@ -59,6 +67,7 @@ error('Cannot require a meta file')
 --- @field wincol integer
 --- @field line integer
 --- @field column integer
+--- @field coladd integer
 
 --- @class vim.fn.getqflist.what
 --- @field all? integer
@@ -113,6 +122,7 @@ error('Cannot require a meta file')
 --- @field leftcol integer
 --- @field loclist integer
 --- @field quickfix integer
+--- @field status_height integer
 --- @field tabnr integer
 --- @field terminal integer
 --- @field textoff integer

@@ -7053,4 +7053,126 @@ func Test_complete_cpt_func_changes_complete()
   bwipe!
 endfunc
 
+func Test_complete_fuzzy_keep_order_as_leader_changes()
+  new
+  set completeopt=menu,menuone,noselect,fuzzy
+  call setline(1, 'xbc xba')
+
+  let g:words = []
+  func! CollectWords()
+    call add(g:words, map(copy(complete_info(['items']).items), 'v:val.word'))
+    return ''
+  endfunc
+
+  call feedkeys("o\<C-N>b\<C-R>\<C-R>=CollectWords()\<CR>a\<BS>\<C-R>\<C-R>=CollectWords()\<CR>\<Esc>", 'tx')
+  call assert_equal(['xbc', 'xba'], g:words[0])
+  call assert_equal(['xbc', 'xba'], g:words[1])
+
+  delfunc CollectWords
+  unlet g:words
+  set completeopt&
+  bwipe!
+endfunc
+
+" Test that CTRL-X CTRL-F searches the directories in 'path'
+func Test_ins_complete_files_in_path()
+  call mkdir('Xfilecptdir/sub1', 'p')
+  call mkdir('Xfilecptdir/sub2', 'p')
+  call writefile(['one'], 'Xfilecptdir/one.txt')
+  call writefile(['sub1'], 'Xfilecptdir/sub1/two.txt')
+  call writefile(['sub2'], 'Xfilecptdir/sub2/two.txt')
+  call writefile(['cwd'], 'Xcwdfile.txt')
+
+  new
+  " complete a file name found in a directory in 'path'
+  set path=Xfilecptdir
+  call setline(1, 'on')
+  call feedkeys("A\<C-X>\<C-f>\<Esc>", 'tx')
+  call assert_equal('on', getline(1))
+
+  " consulting 'path' for file completion requires pathopt in 'completeopt'
+  set completeopt+=pathopt
+
+  " complete a file name found in a directory in 'path'
+  call setline(1, 'on')
+  call feedkeys("A\<C-X>\<C-f>\<Esc>", 'tx')
+  call assert_equal('one.txt', getline(1))
+
+  " complete a directory name found in a directory in 'path' followed by a file
+  call setline(1, 'su')
+  call feedkeys("A\<C-X>\<C-f>\<Esc>", 'tx')
+  call assert_equal('sub1/', substitute(getline(1), '\\', '/', 'g'))
+  call feedkeys("A\<C-X>\<C-f>\<Esc>", 'tx')
+  call assert_equal('sub1/two.txt', substitute(getline(1), '\\', '/', 'g'))
+
+  " when a file name is found in several directories in 'path', the
+  " directory is prepended to make the match unambiguous
+  set path=Xfilecptdir/sub1,Xfilecptdir/sub2
+  call setline(1, 'tw')
+  call feedkeys("A\<C-X>\<C-f>\<Esc>", 'tx')
+  call assert_equal('./Xfilecptdir/sub1/two.txt',
+        \ substitute(getline(1), '\\', '/', 'g'))
+  call setline(1, 'tw')
+  call feedkeys("A\<C-X>\<C-f>\<C-N>\<Esc>", 'tx')
+  call assert_equal('./Xfilecptdir/sub2/two.txt',
+        \ substitute(getline(1), '\\', '/', 'g'))
+
+  " a match starting with "./" is completed in the current directory only,
+  " 'path' is not used
+  set path=
+  call setline(1, './Xfilecptdir/on')
+  call feedkeys("A\<C-X>\<C-f>\<Esc>", 'tx')
+  call assert_equal('./Xfilecptdir/one.txt',
+        \ substitute(getline(1), '\\', '/', 'g'))
+
+  " a match starting with "../" is completed in the current directory only,
+  " 'path' is not used
+  cd Xfilecptdir/sub1
+  call setline(1, '../sub2/tw')
+  call feedkeys("A\<C-X>\<C-f>\<Esc>", 'tx')
+  call assert_equal('../sub2/two.txt',
+        \ substitute(getline(1), '\\', '/', 'g'))
+  cd ../..
+
+  " the current directory is not searched when it is not in 'path'
+  call setline(1, 'Xcwdfi')
+  call feedkeys("A\<C-X>\<C-f>\<Esc>", 'tx')
+  call assert_equal('Xcwdfi', getline(1))
+
+  " check the counter argument of above test
+  set path=,,
+  call feedkeys("A\<C-X>\<C-f>\<Esc>", 'tx')
+  call assert_equal('Xcwdfile.txt', getline(1))
+
+  " the completed file name can be opened with "gf" using 'path'
+  set path=Xfilecptdir
+  call setline(1, 'on')
+  call feedkeys("A\<C-X>\<C-f>\<Esc>", 'tx')
+  call assert_equal('one.txt', getline(1))
+  set nomodified
+  normal! gf
+  call assert_equal('one', getline(1))
+  call assert_equal('one.txt', fnamemodify(bufname(), ':t'))
+
+  %bwipe!
+  set path&
+  set completeopt&
+  call delete('Xcwdfile.txt')
+  call delete('Xfilecptdir', 'rf')
+endfunc
+
+func Test_complete_func_startcol_redo()
+  func! CptFunc(findstart, base)
+    return a:findstart ? 0 : ['foo.bar']
+  endfunc
+  new
+  set complete=FCptFunc
+  call setline(1, ['foo.ba', 'foo.ba'])
+  call feedkeys("A\<C-N>\<Esc>j$.", 'tx')
+  call assert_equal(['foo.bar', 'foo.bar'], getline(1, '$'))
+  bw!
+  set complete&
+  delfunc CptFunc
+endfunc
+
 " vim: shiftwidth=2 sts=2 expandtab nofoldenable

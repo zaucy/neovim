@@ -71,7 +71,7 @@
 --- @overload fun<T>(src: T[]): vim.IterArray<T, never>
 --- @overload fun<K, V>(src: table<K, V>): vim.Iter<K, V>
 --- @overload fun(src: table, ...): vim.Iter<any, any...>
---- @overload fun(src: function, ...): vim.Iter<any, any...>
+--- @overload fun<S, C, R1, R...>(src: (fun(state: S, control: C): R1, R...), state?: S, control?: C): vim.Iter<R1, R...>
 local M = {}
 
 --- @nodoc
@@ -134,7 +134,7 @@ end
 
 --- Flattens a single array-like table. Errors if it attempts to flatten a
 --- dict-like table
---- @param t table table which should be flattened
+--- @param t any value which should be flattened
 --- @param max_depth integer depth to which the table should be flattened
 --- @param depth integer current iteration depth
 --- @param result table output table that contains flattened result
@@ -440,7 +440,7 @@ function Iter:each(f)
   end
 end
 
---- @private
+--- @nodoc
 --- @param f fun(v: V1, ...: V...)
 function IterArray:each(f)
   local inc = self._head < self._tail and 1 or -1
@@ -475,8 +475,6 @@ end
 ---
 ---
 --- @since 12
---- @overload fun<T>(self: vim.Iter<T, never>): T[]
---- @overload fun<V1, V2, V...>(self: vim.Iter<V1, V2, V...>): [V1, V2, V...][]
 --- @return any[]
 function Iter:totable()
   local t = {}
@@ -493,8 +491,6 @@ function Iter:totable()
 end
 
 --- @nodoc
---- @overload fun<T>(self: vim.IterArray<T, never>): T[]
---- @overload fun<V1, V2, V...>(self: vim.IterArray<V1, V2, V...>): [V1, V2, V...][]
 --- @return any[]
 function IterArray:totable()
   if self.next ~= IterArray.next or self._head >= self._tail then
@@ -617,7 +613,7 @@ end
 --- @since 12
 --- @return V1?, V...
 function Iter:next()
-  if self._peeked then
+  if self._peeked ~= nil then
     local v = self._peeked
     self._peeked = nil
 
@@ -627,7 +623,7 @@ function Iter:next()
   return self._next()
 end
 
---- @package
+--- @nodoc
 --- @return V1?, V...
 function IterArray:next()
   if self._head ~= self._tail then
@@ -686,14 +682,14 @@ end
 --- @since 12
 --- @return V1?, V...
 function Iter:peek()
-  if not self._peeked then
+  if self._peeked == nil then
     self._peeked = pack(self:next())
   end
 
   return unpack(self._peeked)
 end
 
---- @private
+--- @nodoc
 --- @return V1?, V...
 function IterArray:peek()
   if self._head ~= self._tail then
@@ -723,8 +719,7 @@ end
 ---
 --- ```
 --- @since 12
---- @param f (fun(v: V1, ...: V...): boolean)|any
---- @overload fun<V1, V...>(self: vim.IterArray<V1, V...>, f: V1|fun(v: V1, ...: V...): boolean): V1?, V...
+--- @param f V1|fun(v: V1, ...: V...): any
 --- @return V1?, V...
 function Iter:find(f)
   if type(f) ~= 'function' then
@@ -862,7 +857,7 @@ function Iter:take(n)
   return self
 end
 
---- @private
+--- @nodoc
 --- @param n integer|fun(v: V1, ...: V...): boolean
 --- @return vim.IterArray<V1, V...>
 function IterArray:take(n)
@@ -969,23 +964,30 @@ end
 function Iter:skip(n)
   if type(n) == 'number' then
     for _ = 1, n do
-      self._peeked = nil
       local _ = self:next()
     end
   elseif type(n) == 'function' then
     local next = self.next
+    local skipping = true
 
     --- @return V1?, V...
     --- @diagnostic disable-next-line:duplicate-set-field
     self.next = function()
+      if not skipping then
+        return next(self)
+      end
       while true do
-        local peeked = self._peeked or pack(next(self))
+        local peeked = self._peeked
+        if peeked == nil then
+          peeked = pack(next(self))
+        end
 
-        if not peeked then
+        if peeked == nil then
           return nil
         end
 
         if not n(unpack(peeked)) then
+          skipping = false
           self._peeked = nil
           return unpack(peeked)
         end
@@ -997,7 +999,7 @@ function Iter:skip(n)
   return self
 end
 
---- @private
+--- @nodoc
 --- @param n integer|fun(v: V1, ...: V...): boolean
 --- @return vim.IterArray<V1, V...>
 function IterArray:skip(n)
@@ -1093,15 +1095,16 @@ end
 
 --- Sets the start and end of a |list-iterator| pipeline.
 ---
---- Equivalent to `:skip(first - 1):rskip(len - last + 1)`.
+--- Equivalent to `:skip(first - 1):rskip(len - last)`.
 ---
 --- @since 12
 --- @param first integer
 --- @param last integer
 --- @return vim.IterArray<V1, V...>
 function IterArray:slice(first, last)
+  local len = math.abs(self._tail - self._head)
   local left = vim._assert_integer(math.max(0, first - 1))
-  local right = vim._assert_integer(math.max(0, self._tail - last - 1))
+  local right = vim._assert_integer(math.max(0, len - last))
   return self:skip(left):rskip(right)
 end
 
@@ -1176,16 +1179,20 @@ end
 --- @see |IterArray:rpeek()|
 --- @return V1?, V...
 function Iter:last()
-  local last = self:next()
-  local cur = self:next()
-  while cur do
-    last = cur
-    cur = self:next()
-  end
-  return last
+  local last = nil
+  local rest = {}
+  local n = 0
+  self:each(function(v, ...)
+    last = v
+    n = select('#', ...)
+    for i = 1, n do
+      rest[i] = select(i, ...)
+    end
+  end)
+  return last, _G.unpack(rest, 1, n)
 end
 
---- @private
+--- @nodoc
 --- @return V1?, V...
 function IterArray:last()
   if self._head == self._tail then
@@ -1236,7 +1243,7 @@ function Iter:enumerate()
   end)
 end
 
---- @private
+--- @nodoc
 --- @return vim.IterArray<integer, V1, V...>
 function IterArray:enumerate()
   local inc = self._head < self._tail and 1 or -1

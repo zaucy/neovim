@@ -399,11 +399,12 @@ ArrayOf(DictAs(get_extmark_item)) nvim_buf_get_extmarks(Buffer buf, Integer ns_i
 /// @param line  Line where to place the mark, 0-based. |api-indexing|
 /// @param col  Column where to place the mark, 0-based. |api-indexing|
 /// @param opts  Optional parameters:
-///               - conceal: (boolean|string)
-///                   - string: Single char or empty string, enables conceal similar to |:syn-conceal|.
-///                     Non-empty char is used as |:syn-cchar|. Highlighted with "hl_group" if
-///                     defined, else defaults to |hl-Conceal|.
-///                   - boolean: true is equivalent to "", false removes any existing conceal.
+///               - conceal: (boolean|string) Conceals the range ("extmark-conceal") like
+///                 |:syn-conceal|: a single char behaves like |:syn-cchar| (highlighted with
+///                 "hl_group", default |hl-Conceal|); empty string or `true` conceals without
+///                 cchar; `false` reveals text that lower-priority conceal hides. Lines 'wrap' at
+///                 their (non-ephemeral) concealed width (takes precedence over legacy
+///                 |:syn-conceal|, |matchadd()|).
 ///               - conceal_lines: (string) Line-level conceal. When set to an empty string (other
 ///                 values reserved for future use), the lines in the extmark range are not drawn;
 ///                 the next non-concealed line is drawn in their place. Requires 'conceallevel' >=
@@ -435,7 +436,7 @@ ArrayOf(DictAs(get_extmark_item)) nvim_buf_get_extmarks(Buffer buf, Integer ns_i
 ///                 false, the extmark is deleted instead.
 ///               - line_hl_group: Highlight group used for the whole line.
 ///               - number_hl_group: Highlight group used for the number column.
-///               - priority: Priority of the highlight group, sign attribute or virtual text. For
+///               - priority: Priority of the highlight group(s), sign attribute or virtual text. For
 ///                 virtual text, the highest-priority item is drawn last. For example treesitter
 ///                 highlighting uses a value of 100.
 ///               - right_gravity: (boolean, default: true) Indicates which direction the extmark
@@ -476,7 +477,8 @@ ArrayOf(DictAs(get_extmark_item)) nvim_buf_get_extmarks(Buffer buf, Integer ns_i
 ///                 hidden because of scrolling with 'nowrap' or 'smoothscroll'. Currently only
 ///                 affects "overlay" virt_text.
 ///               - virt_text_pos: Position of virtual text:
-///                 - "eol": Right after EOL character (default).
+///                 - "eol": One cell after the line text or its displayed 'listchars' EOL character
+///                   (default).
 ///                 - "eol_right_align": Display right-aligned in the window unless the virtual text
 ///                   is longer than the space available. If the virtual text is too long, it is
 ///                   truncated to fit in the window after the EOL character. If the line is
@@ -610,13 +612,21 @@ Integer nvim_buf_set_extmark(Buffer buf, Integer ns_id, Integer line, Integer co
       String conceal_str = opts->conceal.data.string;
       hl.flags |= kSHConceal;
       if (conceal_str.size > 0) {
-        int ch;
-        hl.conceal_char = utfc_ptr2schar(conceal_str.data, &ch);
-        VALIDATE(hl.conceal_char && vim_isprintc(ch), "%s", "conceal char must be printable", {
+        StrCharInfo ci = utf_ptr2StrCharInfo(conceal_str.data);
+        ClusterInfo cli = utf_ClusterInfo(ci);
+        VALIDATE(ci.chr.value >= 0x20 && cli.cells <= 2, "%s", "conceal char must be printable", {
           goto error;
         });
+        hl.conceal_char = schar_from_cluster(ci, cli);
       }
     }
+  }
+
+  if (opts->_conceal_continuation) {
+    VALIDATE(hl.flags & kSHConceal, "%s", "_conceal_continuation requires conceal", {
+      goto error;
+    });
+    hl.flags |= kSHConcealCont;
   }
 
   if (HAS_KEY(opts, set_extmark, conceal_lines)) {
@@ -867,7 +877,7 @@ Integer nvim_buf_set_extmark(Buffer buf, Integer ns_id, Integer line, Integer co
       goto error;
     }
 
-    uint16_t decor_flags = 0;
+    uint32_t decor_flags = 0;
 
     DecorVirtText *decor_alloc = NULL;
     if (kv_size(virt_text.data.virt_text)) {
@@ -902,6 +912,7 @@ Integer nvim_buf_set_extmark(Buffer buf, Integer ns_id, Integer line, Integer co
           DecorSignHighlight sh = DECOR_SIGN_HIGHLIGHT_INIT;
           sh.hl_id = hl_id;
           sh.flags = opts->hl_eol ? kSHHlEol : 0;
+          sh.priority = hl.priority;
           sh.next = decor_indexed;
           decor_indexed = decor_put_sh(sh);
           decor_flags |= MT_FLAG_DECOR_HL;
@@ -909,6 +920,9 @@ Integer nvim_buf_set_extmark(Buffer buf, Integer ns_id, Integer line, Integer co
       }
     }
 
+    if (hl.flags & kSHConceal) {
+      decor_flags |= MT_FLAG_DECOR_CONCEAL;
+    }
     if (hl.flags & kSHConcealLines) {
       decor_flags |= MT_FLAG_DECOR_CONCEAL_LINES;
     }
@@ -1101,6 +1115,7 @@ void nvim_set_decoration_provider(Integer ns_id, Dict(set_decoration_provider) *
     { "_on_hl_def", &opts->_on_hl_def, &p->hl_def },
     { "_on_spell_nav", &opts->_on_spell_nav, &p->spell_nav },
     { "_on_conceal_line", &opts->_on_conceal_line, &p->conceal_line },
+    { "_on_conceal", &opts->_on_conceal, &p->conceal },
     { NULL, NULL, NULL },
   };
 
@@ -1117,6 +1132,32 @@ void nvim_set_decoration_provider(Integer ns_id, Dict(set_decoration_provider) *
   p->state = kDecorProviderActive;
   p->hl_valid++;
   p->hl_cached = false;
+}
+
+/// @nodoc
+/// Enables (or disables) the `_on_conceal` decoration providers for `buf`: measuring a row runs
+/// them first, so rows not yet drawn are measured concealed. Each enable needs one disable.
+void nvim__buf_set_conceal_provider(Buffer buf, Boolean enabled, Error *err)
+  FUNC_API_LUA_ONLY
+{
+  buf_T *b = find_buffer_by_handle(buf, err);
+  if (b == NULL) {
+    return;
+  }
+  int const count = b->b_conceal_providers + (enabled ? 1 : -1);
+  VALIDATE(count >= 0, "%s", "Conceal provider is not enabled", {
+    return;
+  });
+  b->b_conceal_providers = count;
+  // Only the first enable and the last disable change the layout.
+  if (count != (enabled ? 1 : 0)) {
+    return;
+  }
+  FOR_ALL_TAB_WINDOWS(tp, wp) {
+    if (wp->w_buffer == b) {
+      changed_window_setting(wp);
+    }
+  }
 }
 
 /// Gets the line and column of an |extmark|.
@@ -1218,7 +1259,7 @@ VirtText parse_virt_text(Array chunks, Error *err, int *width, bool untab)
     }
 
     char *text = transstr(str.size > 0 ? str.data : "", untab);  // allocates
-    w += (int)mb_string2cells(text);
+    w += mb_string2cells(text);
 
     kv_push(virt_text, ((VirtTextChunk){ .text = text, .hl_id = hl_id }));
   }

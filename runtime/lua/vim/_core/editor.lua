@@ -31,21 +31,16 @@ for k, v in pairs({
 end
 
 -- There are things which have special rules in vim._init_packages
--- for legacy reasons (uri) or for performance (_inspector).
+-- for performance (_inspector).
 -- most new things should go into a submodule namespace ( vim.foobar.do_thing() )
 vim._extra = {
-  uri_from_fname = true,
-  uri_from_bufnr = true,
-  uri_to_fname = true,
-  uri_to_bufnr = true,
   show_pos = true,
   inspect_pos = true,
 }
 
 --- Waits up to `time` milliseconds, until `callback` returns `true` (success). Executes
 --- `callback` immediately, then on user events, internal events, and approximately every
---- `interval` milliseconds (default 200). Returns `true` plus any remaining callback
---- results on success.
+--- `interval` milliseconds. Returns `true` plus any remaining callback results on success.
 ---
 --- Nvim processes other events while waiting.
 --- Cannot be called during an |api-fast| event.
@@ -84,7 +79,7 @@ vim._extra = {
 --- @param time number Number of milliseconds to wait. Must be non-negative number, any fractional
 --- part is truncated.
 --- @param callback? fun(): boolean, ... Optional callback. Waits until {callback} returns true
---- @param interval? integer (Approximate) number of milliseconds to wait between polls
+--- @param interval? integer (default: 200) Milliseconds (approximate) to wait between polls.
 --- @param fast_only? boolean If true, only |api-fast| events will be processed.
 --- @return boolean, nil|-1|-2, ...
 ---     - If callback returns `true` before timeout: `true, ...` (remaining callback results).
@@ -146,6 +141,7 @@ function vim.wait(time, callback, interval, fast_only)
   -- Flush screen updates before blocking.
   vim._core.ui_flush()
 
+  local expired = false
   while true do
     if vim._core.check_interrupt() then
       cleanup()
@@ -163,6 +159,11 @@ function vim.wait(time, callback, interval, fast_only)
       end
     end
 
+    if expired then
+      cleanup()
+      return false, -1
+    end
+
     local poll_timeout = -1
     if has_deadline then
       local remaining_ms = time - (vim.uv.hrtime() - start) / 1e6
@@ -176,16 +177,9 @@ function vim.wait(time, callback, interval, fast_only)
     -- polling would only resume for unrelated events or the final timeout.
     vim._core.loop_poll(poll_timeout, fast_only)
 
-    -- Check deadline AFTER polling (mirrors LOOP_PROCESS_EVENTS_UNTIL behavior).
-    -- `got_int` may have been set during poll; let check_interrupt() catch it.
-    if has_deadline and time - (vim.uv.hrtime() - start) / 1e6 <= 0 then
-      if vim._core.check_interrupt() then
-        cleanup()
-        return false, -2
-      end
-      cleanup()
-      return false, -1
-    end
+    -- Checks `callback` after the last poll, which may have run past the deadline (same as
+    -- LOOP_PROCESS_EVENTS_UNTIL).
+    expired = has_deadline and time - (vim.uv.hrtime() - start) / 1e6 <= 0
   end
 end
 
@@ -228,7 +222,7 @@ function vim._os_proc_children(ppid)
   if ppid == nil or ppid <= 0 or type(ppid) ~= 'number' then
     error('invalid ppid')
   end
-  local cmd = { 'pgrep', '-P', ppid }
+  local cmd = { 'pgrep', '-P', tostring(ppid) }
   local r = vim.system(cmd):wait()
   local stdout = assert(r.stdout)
   if r.code == 1 and vim.trim(stdout) == '' then
@@ -243,24 +237,13 @@ function vim._os_proc_children(ppid)
   return children
 end
 
---- @nodoc
---- @class vim.inspect.Opts
---- @field depth? integer
---- @field newline? string
---- @field indent? string
---- @field process? fun(item: any, path: any[]): any
-
---- Gets a human-readable representation of the given object.
----
----@see |vim.print()|
----@see https://github.com/kikito/inspect.lua
----@see https://github.com/mpeterv/vinspect
----@return string
----@overload fun(x: any, opts?: vim.inspect.Opts): string
-vim.inspect = vim.inspect
-
 do
-  local startpos, tdots, tick, got_line1, undo_started, trailing_nl = nil, 0, 0, false, false, false
+  local startpos --- @type integer[]?
+  local tdots = 0
+  local tick = 0
+  local got_line1 = false
+  local undo_started = false
+  local trailing_nl = false
 
   --- Paste handler, invoked by |nvim_paste()|.
   ---
@@ -611,7 +594,7 @@ function vim.region(bufnr, pos1, pos2, regtype, inclusive)
   -- in case of block selection, columns need to be adjusted for non-ASCII characters
   -- TODO: handle double-width characters
   if regtype:byte() == 22 then
-    local bufline = vim.api.nvim_buf_get_lines(bufnr, pos1[1], pos1[1] + 1, true)[1]
+    local bufline = assert(vim.api.nvim_buf_get_lines(bufnr, pos1[1], pos1[1] + 1, true)[1])
     pos1[2] = vim.str_utfindex(bufline, 'utf-32', pos1[2])
   end
 
@@ -623,7 +606,7 @@ function vim.region(bufnr, pos1, pos2, regtype, inclusive)
       c1 = pos1[2]
       c2 = c1 + vim._assert_integer(regtype:sub(2))
       -- and adjust for non-ASCII characters
-      local bufline = vim.api.nvim_buf_get_lines(bufnr, l, l + 1, true)[1]
+      local bufline = assert(vim.api.nvim_buf_get_lines(bufnr, l, l + 1, true)[1])
       local utflen = vim.str_utfindex(bufline, 'utf-32', #bufline)
       if c1 <= utflen then
         c1 = vim.str_byteindex(bufline, 'utf-32', c1)
@@ -641,7 +624,7 @@ function vim.region(bufnr, pos1, pos2, regtype, inclusive)
     else
       c1 = (l == pos1[1]) and pos1[2] or 0
       if inclusive and l == pos2[1] then
-        local bufline = vim.api.nvim_buf_get_lines(bufnr, pos2[1], pos2[1] + 1, true)[1]
+        local bufline = assert(vim.api.nvim_buf_get_lines(bufnr, pos2[1], pos2[1] + 1, true)[1])
         pos2[2] = vim.fn.byteidx(bufline, vim.fn.charidx(bufline, pos2[2]) + 1)
       end
       c2 = (l == pos2[1]) and pos2[2] or -1
@@ -662,6 +645,7 @@ function vim.defer_fn(fn, timeout)
   vim.validate('fn', fn, 'callable', true)
 
   local timer = assert(vim.uv.new_timer())
+  vim.uv.update_time() -- See time_watcher_start().
   timer:start(timeout, 0, function()
     local _, err = vim.schedule(function()
       if not timer:is_closing() then
@@ -812,6 +796,11 @@ end
 --- If {strict_indexing} is false
 --- then an out of range index will return byte length
 --- instead of throwing an error.
+---
+--- Use `"utf-32"` to convert Unicode code-point indices to byte indices.
+--- `"utf-8"` is Nvim's native string encoding, so this function is
+--- idempotent for that encoding: {index} is already a byte index and is
+--- returned unchanged.
 ---
 --- Invalid UTF-8 and NUL is treated like in |vim.str_utfindex()|.
 --- An {index} in the middle of a UTF-16 sequence is rounded upwards to
@@ -1114,7 +1103,7 @@ function vim._expand_pat(pat, env)
     local vars = vim.fn.getcompletion(prefix .. match_part, type) --- @type string[]
     insert_keys(vim
       .iter(vars)
-      :map(function(s) ---@param s string
+      :map(function(s)
         s = s:gsub('[()]+$', '') -- strip '(' and ')' for function completions
         return s:sub(#prefix + 1) -- strip the prefix, e.g., 'g:foo' => 'foo'
       end)
@@ -1354,7 +1343,7 @@ function vim._cs_remote(rcid, server_addr, connect_error, args)
   local f_silent = false
   local f_tab = false
 
-  local subcmd = string.sub(args[1], 10)
+  local subcmd = assert(args[1]):sub(10)
   if subcmd == 'tab' then
     f_tab = true
   elseif subcmd == 'silent' then
@@ -1398,7 +1387,7 @@ function vim._cs_remote(rcid, server_addr, connect_error, args)
     for i = 2, #args do
       table.insert(command, vim.fn.fnameescape(args[i]))
     end
-    vim.fn.rpcrequest(rcid, 'nvim_command', table.concat(command, ' '))
+    vim.rpcrequest(rcid, 'nvim_command', table.concat(command, ' '))
   end
 
   return {

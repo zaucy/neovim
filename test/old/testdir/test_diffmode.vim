@@ -843,6 +843,21 @@ func Test_diffpatch()
   bwipe!
 endfunc
 
+" FIXME: test fails, the Xresult file can't be read
+func No_Test_diffpatch_restricted()
+  let lines =<< trim END
+    call assert_fails('diffpatch NoSuchDiff', 'E145:')
+
+    call writefile(v:errors, 'Xresult')
+    qa!
+  END
+  call writefile(lines, 'Xrestricted', 'D')
+  if RunVim([], [], '-Z --clean -S Xrestricted')
+    call assert_equal([], readfile('Xresult'))
+  endif
+  call delete('Xresult')
+endfunc
+
 func Test_diff_too_many_buffers()
   for i in range(1, 8)
     exe "new Xtest" . i
@@ -999,6 +1014,13 @@ func VerifyInternal(buf, dumpfile, extra)
 endfunc
 
 func Test_diff_screen()
+  if has('bsd')
+    CheckExecutable gdiff
+  endif
+  if has('osxdarwin') && system('diff --version') =~ '^Apple diff'
+    throw 'Skipped: unified diff does not work properly on this macOS version'
+  endif
+
   let g:test_is_flaky = 1
   CheckScreendump
   CheckFeature menu
@@ -1007,7 +1029,8 @@ func Test_diff_screen()
       func UnifiedDiffExpr()
         " Prepend some text to check diff type detection
         call writefile(['warning', '  message'], v:fname_out)
-        silent exe '!diff -U0 ' .. v:fname_in .. ' ' .. v:fname_new .. '>>' .. v:fname_out
+        let diff = has('bsd') ? 'gdiff' : 'diff'
+        silent exe $'!{diff} -U0 {v:fname_in} {v:fname_new}>>{v:fname_out}'
       endfunc
       func SetupUnified()
         set diffexpr=UnifiedDiffExpr()
@@ -2425,6 +2448,53 @@ func Test_diff_inline_multibuffer_empty_block()
   call StopVimInTerminal(buf)
 endfunc
 
+" An inline:word diff block that starts with inserted words has df_count zero
+" for the first buffer, then the index of its last line is negative.  This
+" caused a heap-buffer underflow
+func Test_diff_inline_word_empty_block()
+  set diffopt=internal,filler,inline:word
+  enew!
+  call setline(1, ['b c', 'y z'])
+  diffthis
+  vnew
+  call setline(1, ['a b c d e', 'x y z w v'])
+  diffthis
+  redraw
+
+  " Part of the line is highlighted, not all of it.
+  let attrs = map(range(1, 9), 'screenattr(1, v:val)')
+  call assert_true(len(uniq(sort(attrs))) > 1)
+
+  diffoff!
+  set diffopt&
+  bwipe!
+  bwipe!
+endfunc
+
+" Text appended at the end of a line is not an added line when ignoring white
+" space.
+func Test_diff_inline_iwhite_append_at_eol()
+  for opt in ['inline:char,iwhite', 'inline:char,iwhiteeol',
+        \ 'inline:char,iwhiteall', 'inline:word,iwhite']
+    exe 'set diffopt=internal,filler,' .. opt
+    enew!
+    call setline(1, 'foo bar baz')
+    diffthis
+    vnew
+    call setline(1, 'foo bar baz qux')
+    diffthis
+    redraw
+
+    call assert_equal('DiffChange', diff_hlID(1, 1)->synIDattr('name'), opt)
+    call assert_equal('DiffTextAdd', diff_hlID(1, 13)->synIDattr('name'), opt)
+
+    diffoff!
+    bwipe!
+    bwipe!
+  endfor
+  set diffopt&
+endfunc
+
 func Test_diffget_diffput_linematch()
   CheckScreendump
   call delete('.Xdifile1.swp')
@@ -3416,6 +3486,37 @@ func Test_diff_cursorbind_after_undo()
   %bw!
 endfunc
 
+func Test_diffupdated_close_window_fails()
+  new
+  only
+  call setline(1, ['one', 'two', 'three'])
+  let w1 = win_getid()
+  vnew
+  call setline(1, ['one', 'Two', 'three'])
+  windo diffthis
+  call win_gotoid(w1)
+
+  augroup TestDiffUpdated
+    autocmd!
+    autocmd DiffUpdated * bw!
+  augroup END
+
+  try
+  diffupdate
+  catch
+  endtry
+
+  augroup TestDiffUpdated
+    autocmd!
+  augroup END
+  augroup! TestDiffUpdated
+
+  call assert_equal(2, winnr('$'))
+
+  diffoff!
+  %bw!
+endfunc
+
 " Redrawing folds scans the diff block list.  The scan is resumed from a
 " remembered position (the "finger") when the line number does not move
 " backwards, so make sure it yields exactly the same folds as a full scan
@@ -3504,6 +3605,46 @@ func Test_diff_fold_scan_finger()
   diffoff!
   %bwipe!
   set diffopt&
+endfunc
+
+func Test_diff_fold_in_other_tabpage()
+  call writefile(range(1, 100), 'Xdifffold1', 'D')
+  call writefile(range(1, 49) + ['changed'] + range(51, 100), 'Xdifffold2', 'D')
+  tabedit Xdifffold1
+  leftabove vertical diffsplit Xdifffold2
+  diffupdate
+  1tabnext
+  " Changing the buffer updates the folds of the diff window in another tab
+  call setbufline(bufnr('Xdifffold1'), 1, '1')
+  2tabnext
+  for nr in [1, 2]
+    exe nr .. 'wincmd w'
+    call assert_equal([1, 43], [foldclosed(1), foldclosedend(1)], 'window ' .. nr)
+    call assert_equal(-1, foldclosed(50), 'window ' .. nr)
+    call assert_equal([57, 100], [foldclosed(100), foldclosedend(100)], 'window ' .. nr)
+  endfor
+  diffoff!
+  tabclose!
+  %bwipe!
+endfunc
+
+func Test_diffupdated_while_closing_window()
+  call setline(1, ['a', '', 'b'])
+  diffthis
+  let g:wins = []
+  exe 'au DiffUpdated * let g:wins += [win_findbuf(' .. bufnr() .. ')]'
+  vnew
+  setlocal buftype=nofile bufhidden=wipe
+  call setline(1, ['a', 'b'])
+  diffthis
+  wincmd p
+  only
+  redraw
+  call assert_equal([[win_getid()]], g:wins)
+
+  au! DiffUpdated
+  unlet g:wins
+  %bwipe!
 endfunc
 
 " vim: shiftwidth=2 sts=2 expandtab

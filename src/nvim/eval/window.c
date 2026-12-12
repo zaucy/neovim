@@ -44,8 +44,7 @@ static const char e_cannot_resize_window_in_another_tab_page[]
 bool win_has_winnr(win_T *wp, tabpage_T *tp)
   FUNC_ATTR_NONNULL_ALL
 {
-  return (wp == (tp == curtab ? curwin : tp->tp_curwin))
-         || (!wp->w_config.hide && wp->w_config.focusable);
+  return wp == (tp == curtab ? curwin : tp->tp_curwin) || win_is_focusable(wp);
 }
 
 win_T *win_find_nr(int nr, tabpage_T *tp)
@@ -300,18 +299,8 @@ static int get_winnr(tabpage_T *tp, typval_T *argvar)
         // if count is not specified, default to 1
         count = 1;
       }
-      if (endp != NULL && *endp != NUL) {
-        if (strequal(endp, "j")) {
-          twin = win_vert_neighbor(tp, twin, false, count);
-        } else if (strequal(endp, "k")) {
-          twin = win_vert_neighbor(tp, twin, true, count);
-        } else if (strequal(endp, "h")) {
-          twin = win_horz_neighbor(tp, twin, true, count);
-        } else if (strequal(endp, "l")) {
-          twin = win_horz_neighbor(tp, twin, false, count);
-        } else {
-          invalid_arg = true;
-        }
+      if (endp != NULL && *endp != NUL && endp[1] == NUL && strchr("hjkl", *endp) != NULL) {
+        twin = win_neighbor(tp, twin, *endp, count);
       } else {
         invalid_arg = true;
       }
@@ -847,7 +836,11 @@ void f_winrestview(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
     curwin->w_cursor.coladd = (colnr_T)tv_get_number(&di->di_tv);
   }
   if ((di = tv_dict_find(dict, S_LEN("topline"))) != NULL) {
+    linenr_T const prev_topline = curwin->w_topline;
     set_topline(curwin, (linenr_T)tv_get_number(&di->di_tv));  // A folded line: its fold start.
+    if (curwin->w_topline != prev_topline) {
+      curwin->w_skipcol = 0;  // Keep the skipcol only when the topline didn't change.
+    }
   }
   viewstate_T vs;
   save_viewstate(curwin, &vs);  // Keys absent from the dict keep their value.

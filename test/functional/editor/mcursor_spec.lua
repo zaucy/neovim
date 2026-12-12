@@ -12,6 +12,7 @@ local command = n.command
 local feed = n.feed
 local fn = n.fn
 local eq = t.eq
+local eq_partial = t.eq_partial
 local api = n.api
 local get_lines = t_atom.get_lines
 local k = t_atom.k
@@ -19,7 +20,6 @@ local atoms_start = t_atom.atoms_start
 local atoms = t_atom.atoms
 local atoms_tail = t_atom.atoms_tail
 local atom_last = t_atom.atom_last
-local subatoms = t_atom.subatoms
 
 --- Clears the buffer mcursors like the default CTRL-L mapping (test-harness "mapclear" removed it).
 local function clear_cursors()
@@ -42,6 +42,12 @@ local function anchors()
     positions[#positions + 1] = { m[2], m[3] }
   end
   return positions
+end
+
+--- Adds a cursor at `pos` in `buf`, via extmark API.
+local function add_cursor(buf, pos)
+  local ns = api.nvim_create_namespace('nvim.multicursor')
+  api.nvim_buf_set_extmark(buf, ns, pos[1] - 1, pos[2], {})
 end
 
 --- Sets the buffer lines, then places cursors by "Q".
@@ -80,11 +86,6 @@ describe('multicursor', function()
   end)
 
   describe('Q', function()
-    it('does not modify buffer', function()
-      cursors({ 'aaa', 'bbb', 'ccc' }, 'QjQ')
-      eq({ 'aaa', 'bbb', 'ccc' }, get_lines())
-    end)
-
     it('creates a cursor again after clearing all', function()
       cursors({ 'aaa', 'bbb', 'ccc' }, 'QjQ')
       clear_cursors()
@@ -96,51 +97,6 @@ describe('multicursor', function()
       eq(true, n.exec_lua("return require('vim._core.mcursor').active()"))
       feed('gg0x')
       eq({ 'aa', 'bb', 'ccc' }, get_lines())
-    end)
-
-    it('clearing mcursors also disables q= follow-mode', function()
-      cursors({ 'aaa', 'bbb', 'ccc' }, 'QjQ')
-      feed('q=')
-      clear_cursors()
-      feed('Q')
-      eq(1, ncursors())
-      feed('l')
-      eq(1, ncursors())
-      -- Partial-range clear does not end the mc-session; the remaining cursors keep "q=".
-      clear_cursors()
-      cursors({ 'aaa', 'bbb', 'ccc' }) -- cursors on lines 1-2, primary on line 3
-      feed('q=')
-      n.exec_lua(
-        [[vim.api.nvim_buf_clear_namespace(0, vim.api.nvim_create_namespace('nvim.multicursor'), 0, 1)]]
-      )
-      eq(1, ncursors()) -- cursor 1 is gone, cursor 2 still exists.
-      feed('l')
-      eq({ { 1, 1 } }, anchors()) -- Still in follow-mode.
-    end)
-
-    it('nvim_mcursor() at an existing cursor is a no-op (no double-apply)', function()
-      fn.setline(1, { 'abcdef', 'ghijkl' })
-      feed('gg0')
-      api.nvim_mcursor(0, { 1, 0 })
-      api.nvim_mcursor(0, { 1, 0 }) -- The duplicate is ignored ("Q" toggles instead)...
-      eq(1, ncursors())
-      feed('j0x') -- ...so the edit applies once at the line-1 cursor.
-      eq({ 'bcdef', 'hijkl' }, get_lines())
-      eq(1, ncursors())
-    end)
-
-    it('adds a cursor in the current buffer while mcursors exist in another', function()
-      cursors({ 'aaa', 'bbb' }, 'Q')
-      eq(1, ncursors())
-      command('set hidden')
-      feed(':enew<CR>') -- Typed, so the buffer switch goes through atom capture.
-      cursors({ 'xxx', 'yyy' }, 'Q')
-      eq(1, ncursors()) -- One cursor in this buffer (other buf keeps its own).
-      feed('jx') -- Only the current buffer's cursors cascade.
-      eq({ 'xx', 'yy' }, get_lines())
-      command('buffer #')
-      eq(1, ncursors())
-      eq({ 'aaa', 'bbb' }, get_lines()) -- The other buffer was not touched.
     end)
 
     it('entering a buffer with mcursors via a nav mapping keeps them', function()
@@ -252,7 +208,8 @@ describe('multicursor', function()
       fn.setline(1, { 'aaa', 'bbb', 'ccc' })
       feed('gg0')
       feed('qq')
-      feed('Q') -- recording: not allowed (but still recorded)
+      feed('Q') -- Recording a macro: not allowed (but still recorded).
+      feed('zqj') -- Likewise "zq".
       feed('q')
       eq(0, ncursors())
       feed('@q') -- executing the recorded "Q": not allowed either
@@ -261,51 +218,73 @@ describe('multicursor', function()
       eq(1, ncursors())
     end)
 
-    it('1Q then Q mixes both cursor sets', function()
+    it('1Q adds, 2Q removes (no toggle); "zq" adds to existing cursors', function()
       fn.setline(1, { 'foo bar foo' })
-      feed('gg0*') -- sets the last search pattern; the cursor lands on the second "foo"
-      feed('1Q')
-      eq(2, ncursors()) -- both "foo"s, including under the primary
+      feed('gg0fbQ') -- A cursor on "bar".
+      feed('0*') -- Sets the last search pattern; the cursor lands on the second "foo".
+      feed('zqn') -- Place a cursor at each "foo".
+      -- Also under the primary: "zq" does not cascade, so its dedupe does not drop that cursor.
+      eq({ { 0, 0 }, { 0, 4 }, { 0, 8 } }, anchors())
       feed('0fb')
-      feed('Q')
+      feed('1Q1Q') -- No-op (idempotent).
       eq(3, ncursors())
-      feed('$') -- the primary edits a fourth position
+      feed('0')
+      feed('2Q2Q') -- Removes the first "foo" cursor, then no-op.
+      eq(2, ncursors())
+      feed('1Q')
+      eq(3, ncursors())
+      feed('$') -- The primary edits a fourth position.
       feed('x')
       eq({ 'oo ar o' }, get_lines())
     end)
   end)
 
   describe('{Visual}Q', function()
-    it('adds a cursor on each selected line', function()
+    it('places cursor on each selected line', function()
       fn.setline(1, { 'aaa', 'bbb', 'ccc' })
       feed('ggvjQ') -- selection spans lines 1-2, cursor ends on line 2
       eq('n', fn.mode()) -- Visual mode ended
       eq({ 2, 0 }, api.nvim_win_get_cursor(0)) -- primary: unmoved, where the selection ended
-      eq(2, ncursors()) -- one per selected line, including under the primary
-      feed('x') -- edits both lines
-      eq({ 'aa', 'bb', 'ccc' }, get_lines())
-      -- Cursors align by screen column, not byte column: a multibyte char before the cursor
-      -- on one line must not shift the cursors on the other lines.
+      eq({ { 0, 0 }, { 1, 0 } }, anchors()) -- One per selected line, including under the primary.
+
+      -- Cursors align by screen (not byte) column. A multibyte char before the cursor must not
+      -- shift other cursors.
       clear_cursors()
       api.nvim_buf_set_lines(0, 0, -1, true, { 'é123', 'abcdef' })
       feed('gg0llvjQ') -- Visual from "2" (line 1) down; cursor ends on "c" (screen column 3)
       eq({ 2, 2 }, api.nvim_win_get_cursor(0)) -- primary: unmoved, on "c" (screen column 3)
       feed('x')
       eq({ 'é13', 'abdef' }, get_lines())
+
+      -- Each line, also where the cursor column is outside the selection: before '< (charwise), or
+      -- past a short line (blockwise).
+      clear_cursors()
+      api.nvim_buf_set_lines(0, 0, -1, true, { 'hello world', 'foo', '' })
+      feed('gg0wv}Q') -- From "world" to the blank line: the cursor column is 0.
+      eq({ { 0, 0 }, { 1, 0 }, { 2, 0 } }, anchors())
+      clear_cursors()
+      api.nvim_buf_set_lines(0, 0, -1, true, { 'abc', 'd', 'efg' })
+      feed('gg0ll<C-v>jjQ')
+      eq({ { 0, 2 }, { 1, 0 }, { 2, 2 } }, anchors())
     end)
 
-    it('V{motion}Q keeps primary at selection-end; aligns past EOL', function()
+    it('V{motion}Q keeps primary at selection-end; "$": each line end', function()
       fn.setline(1, { 'aaaa', 'cc', 'dddd', 'eeee' })
       feed('gg0ll') -- screen column 3 on line 1
       feed('Vjj') -- linewise down to line 3; the cursor ends on line 3
       feed('Q')
       eq({ 3, 2 }, api.nvim_win_get_cursor(0)) -- Primary is unmoved (line 3).
-      -- One cursor per selected line at shared screen column; short line 2 inserts past EOL.
+      -- One cursor per selected line at the shared screen column; a short line at its end ("j").
       feed('iX<Esc>')
-      eq({ 'aaXaa', 'ccX', 'ddXdd', 'eeee' }, get_lines())
+      eq({ 'aaXaa', 'cXc', 'ddXdd', 'eeee' }, get_lines())
       -- {Visual}Q enabled follow-mode (q=).
-      feed('$x')
-      eq({ 'aaXa', 'cc', 'ddXd', 'eeee' }, get_lines())
+      feed('$')
+      eq({ { 0, 4 }, { 1, 2 }, { 2, 4 } }, anchors())
+      -- After "$" (curswant): a cursor at each line end. Also on the last buffer line.
+      clear_cursors()
+      api.nvim_buf_set_lines(0, 0, -1, true, { 'aaaa', 'cc', 'dddd' })
+      feed('ggVG$Q')
+      eq({ { 0, 3 }, { 1, 1 }, { 2, 3 } }, anchors())
     end)
 
     it('after an <expr> mapping does not replay the mapping keys #41857', function()
@@ -320,77 +299,310 @@ describe('multicursor', function()
     end)
   end)
 
-  describe('[count]Q', function()
-    it('places a cursor at each match of the last search pattern', function()
+  describe('zq', function()
+    it('zq{search} places a cursor at each match', function()
       fn.setline(1, { 'foo bar foo', 'baz foo qux', 'foobar foo' })
       feed('gg0') -- on the first "foo"
       feed('*') -- whole-word pattern; the cursor moves to the next match
-      feed('1Q')
-      -- 4 whole-word "foo" matches ("foobar" excluded), including under the primary.
+      eq(1, api.nvim_get_vvar('hlsearch'))
+      feed('zqn')
+      eq(0, api.nvim_get_vvar('hlsearch')) -- ":nohlsearch", workaround for #41629.
+      -- 4 whole-word "foo" matches ("foobar" excluded), including the primary's.
       eq(4, ncursors())
       -- The primary cursor does not move ("*" left it on the second match).
       eq({ 1, 8 }, api.nvim_win_get_cursor(0))
       feed('cwXXX<Esc>')
       eq({ 'XXX bar XXX', 'baz XXX qux', 'foobar XXX' }, get_lines())
-      -- Primary-overlapping cursor is not replayed (no double-apply).
+      -- "zqgn" is the same; so is a backward search ("zq#").
+      clear_cursors()
+      feed('uzqgn')
       eq(4, ncursors())
+      clear_cursors()
+      feed('zq#')
+      eq(4, ncursors())
+      eq(0, api.nvim_get_vvar('searchforward')) -- The motion's direction is preserved.
+
       -- A "/" search likewise, also with several matches per line.
       clear_cursors()
       api.nvim_buf_set_lines(0, 0, -1, true, { 'ab ab ab', 'xx ab' })
       feed('gg0/ab<CR>') -- the cursor lands on the second "ab"
-      feed('1Q')
+      feed('zqn')
       eq(4, ncursors())
       feed('x')
       eq({ 'b b b', 'xx b' }, get_lines())
+
+      -- "\%V" pattern matches in the selection ('< '>) only. #42302
+      clear_cursors()
+      cursors({ 'foo bar baz', 'bar baz foo', 'baz foo bar', '', 'foo' }, '')
+      feed('vip<Esc>/\\%Vfoo<CR>')
+      eq({ 3, 4 }, api.nvim_win_get_cursor(0))
+      feed('zqn')
+      eq({ { 0, 0 }, { 1, 8 }, { 2, 4 } }, anchors())
+
+      -- In mappings: an operator alias ("gz"); an edit after "zq" applies at every cursor it placed.
+      clear_cursors()
+      n.exec_lua(function()
+        vim.keymap.set('n', 'gz', function()
+          return 'zq'
+        end, { expr = true })
+      end)
+      command('nnoremap <F3> zq*cgnX<Esc>')
+      api.nvim_buf_set_lines(0, 0, -1, true, { 'foo bar', 'foo baz', 'qux foo' })
+      feed('gg0gz*')
+      eq(3, ncursors())
+      clear_cursors()
+      feed('<F3>')
+      eq({ 'X bar', 'X baz', 'qux X' }, get_lines())
+
       -- Placement uses the real search engine, so it matches what "n" finds under the current
       -- case options. 'ignorecase': "/foo" matches all three cases.
       clear_cursors()
       command('set ignorecase')
       api.nvim_buf_set_lines(0, 0, -1, true, { 'Foo foo FOO' })
       feed('gg0/foo<CR>')
-      feed('1Q')
+      feed('zqn')
       eq(3, ncursors())
       feed('gUiw')
       eq({ 'FOO FOO FOO' }, get_lines())
-      -- 'smartcase': an uppercase letter in the pattern forces case-sensitivity, so only the
-      -- exact-case match is a cursor (matchbufline would have matched all three).
+
+      -- 'smartcase': an uppercase letter in the pattern forces case-sensitivity.
       clear_cursors()
       command('set smartcase')
       api.nvim_buf_set_lines(0, 0, -1, true, { 'Foo foo Foo' })
       feed('gg0/Foo<CR>') -- only the two "Foo"s, not "foo"
-      feed('1Q')
+      feed('zqn')
       eq(2, ncursors())
       feed('x')
       eq({ 'oo foo oo' }, get_lines())
+
+      -- 'nowrapscan': from the match at (or after) primary; none if no match.
+      clear_cursors()
+      command('set nowrapscan')
+      api.nvim_buf_set_lines(0, 0, -1, true, { 'foo x' })
+      fn.setreg('/', 'foo')
+      feed('$zqN') -- Backwards. Places at "x".
+      eq(0, ncursors())
+      api.nvim_buf_set_lines(0, 0, -1, true, { 'foo bar foo' })
+      feed('$hzq#') -- Mid-word on the last "foo": at its start.
+      eq({ { 0, 8 } }, anchors())
+      eq({ 1, 8 }, api.nvim_win_get_cursor(0))
+    end)
+
+    it('zq{motion} {Visual} bounds, per-cursor gv', function()
+      -- Motion: each step, like typing the motion again. The primary stays, and gets a cursor.
+      local screen = Screen.new(30, 5)
+      cursors({ 'aa bb cc', 'dd ee' }, '')
+      feed('zqw')
+      screen:expect({
+        grid = [[
+          {17:^a}a {17:b}b {17:c}c                      |
+          {17:d}d {17:ee}                         |
+          {1:~                             }|*2
+                                        |
+        ]],
+        condition = function()
+          eq('normal', screen.mode) -- Not "operator".
+        end,
+      })
+      eq({ 1, 0 }, api.nvim_win_get_cursor(0))
+      -- ("w" on the last word stops at its end.)
+      eq({ { 0, 0 }, { 0, 3 }, { 0, 6 }, { 1, 0 }, { 1, 3 }, { 1, 4 } }, anchors())
+      -- A count applies to the motion ("2zqw" is "zq2w": every 2nd word).
+      clear_cursors()
+      cursors({ 'aa bb cc dd ee' }, '')
+      feed('2zqw')
+      eq({ { 0, 0 }, { 0, 6 }, { 0, 12 }, { 0, 13 } }, anchors())
+      -- Forward motions only: a backward motion has no step after the cursor.
+      clear_cursors()
+      feed('$zqb')
+      eq(0, ncursors())
+      -- Screen-line motion: each row of a wrapped line, as displayed ('linebreak').
+      clear_cursors()
+      command('setlocal linebreak')
+      cursors({ 'aaaaaaa bbbbbbb ccccccc ddddddd eeeeeee fffffff ggggggg hhhhhhh' }, '')
+      feed('zqgj')
+      eq({ { 0, 0 }, { 0, 24 }, { 0, 48 } }, anchors())
+      -- A step that stays ("ti" before an "i") retries from the next char.
+      clear_cursors()
+      cursors({ '#include <limits.h>' }, '')
+      feed('zqti')
+      eq({ { 0, 0 }, { 0, 10 }, { 0, 12 } }, anchors())
+      -- A search that wraps on its first step (no match after the cursor).
+      clear_cursors()
+      fn.setline(1, { 'foo x foo y' })
+      feed('/foo<CR>$zqn')
+      eq({ 1, 0 }, api.nvim_win_get_cursor(0)) -- Not on a match: moves to the next one, like "n".
+      eq({ { 0, 0 }, { 0, 6 } }, anchors())
+      clear_cursors()
+      feed('Gzqj') -- "j" fails on the last line.
+      eq(1, ncursors())
+      -- 3-key motion ("g`a").
+      clear_cursors()
+      feed('0fxmagg0zqg`a')
+      eq({ { 0, 0 }, { 0, 4 } }, anchors())
+      -- The steps do not scroll the window.
+      clear_cursors()
+      api.nvim_buf_set_lines(0, 0, -1, true, fn['repeat']({ 'x' }, 100))
+      feed('50Gztzqj')
+      eq({ 50, 50 }, { fn.line('w0'), fn.line('.') })
+      -- The primary is considered a zq "step" only if the motion lands on it.
+      clear_cursors()
+      cursors({ 'xx', 'xbc a da' }, 'jl')
+      feed('zqfa')
+      eq({ 2, 4 }, api.nvim_win_get_cursor(0))
+      eq({ { 1, 4 }, { 1, 7 } }, anchors())
+      clear_cursors()
+      feed('zqfz') -- Fails from the primary (no "z").
+      eq({ 2, 4 }, api.nvim_win_get_cursor(0))
+      eq(0, ncursors())
+
+      -- {Visual}zq{motion} limits to the selection. Primary + existing cursor (1:3) stays.
+      clear_cursors()
+      cursors({ 'aa bb', 'cc dd', 'ee ff', 'gg hh' }, 'j')
+      feed('gg3lQ2G0Vjzqw')
+      eq({ 3, 0 }, api.nvim_win_get_cursor(0))
+      eq({ { 0, 3 }, { 1, 0 }, { 1, 3 }, { 2, 0 }, { 2, 3 } }, anchors())
+      -- Follow mode ("q="): the motion is the operator's ("operator" atom), not followed.
+      clear_cursors()
+      cursors({ 'aa bb', 'cc dd', 'ee ff', 'gg hh' }, '')
+      feed('3lQ2G01q=')
+      atoms_start()
+      feed('zqw')
+      eq_partial({ type = 'operator', keys = 'zqw' }, atom_last())
+      eq(
+        { { 0, 3 }, { 1, 0 }, { 1, 3 }, { 2, 0 }, { 2, 3 }, { 3, 0 }, { 3, 3 }, { 3, 4 } },
+        anchors()
+      )
+      feed('2q=')
+      -- "*" searches the word at the cursor, not at the selection start.
+      clear_cursors()
+      cursors({ 'aa bb', 'bb aa', 'aa bb' }, '')
+      feed('Vjzq*')
+      eq({ 2, 0 }, api.nvim_win_get_cursor(0))
+      eq({ { 0, 3 }, { 1, 0 } }, anchors())
+
+      -- Failed motion does not place cursors.
+      clear_cursors()
+      feed('Vkzq/zz<CR>') -- Failed motion: no cursors, the cursor stays.
+      eq({ 1, 0 }, api.nvim_win_get_cursor(0))
+      eq(0, ncursors())
+      feed('Vjzqfx') -- Failed from selection start (no "x").
+      eq({ 2, 0 }, api.nvim_win_get_cursor(0))
+      eq(0, ncursors())
+
+      -- The steps iterate from the selection-start until selection-end.
+      -- The steps are internal, not captured/cascaded.
+      command('xnoremap j gj')
+      command('autocmd CmdAtom * let g:atoms = 1')
+      for motion, want in pairs({
+        ['0'] = { { 1, 0 } },
+        ['^'] = { { 1, 2 } },
+        ['$'] = { { 1, 6 } },
+        w = { { 1, 2 }, { 1, 5 }, { 2, 0 }, { 3, 2 } },
+        j = { { 1, 0 }, { 2, 0 }, { 3, 0 } }, -- One per line, at the cursor column.
+        ['+'] = { { 1, 2 }, { 2, 0 }, { 3, 2 } },
+      }) do
+        clear_cursors()
+        cursors({ 'x', '  aa bb', 'cc', '  dd', 'y' }, '')
+        feed('jV2jzq' .. motion)
+        eq(want, anchors(), motion)
+        -- The primary (4:0) is a "j" step and stays; else it moves to the first step.
+        local first = want[1]
+        local cursor = motion == 'j' and { 4, 0 } or { first[1] + 1, first[2] }
+        eq(cursor, api.nvim_win_get_cursor(0), motion)
+      end
+
+      -- {Visual}zq blockwise: each line, bounded by blockwise columns (or short-line end).
+      clear_cursors()
+      cursors({ 'abc', 'def', 'g', '', 'hij' }, '')
+      feed('<C-v>4jzql')
+      eq({ { 0, 0 }, { 1, 0 }, { 2, 0 }, { 3, 0 }, { 4, 0 } }, anchors())
+      clear_cursors()
+      cursors({ 'abc', 'def', 'g', '', 'hij' }, '')
+      feed('l<C-v>4jzql')
+      eq({ 5, 1 }, api.nvim_win_get_cursor(0))
+      eq({ { 0, 1 }, { 1, 1 }, { 2, 1 }, { 3, 0 }, { 4, 1 } }, anchors())
+      feed('A;<Esc>')
+      eq({ 'abc;', 'def;', 'g;', ';', 'hij;' }, get_lines())
+      feed('u')
+
+      -- A search motion only stops at a match.
+      clear_cursors()
+      fn.setreg('/', 'e')
+      feed('gg0l<C-v>4jzqn')
+      eq({ 2, 1 }, api.nvim_win_get_cursor(0))
+      eq({ { 1, 1 } }, anchors())
+      clear_cursors()
+      cursors({ 'aa bb cc dd', 'ee ff gg hh' }, '')
+      feed('3l<C-v>j4lzqw')
+      eq({ { 0, 3 }, { 0, 6 }, { 1, 3 }, { 1, 6 } }, anchors())
+      eq({ 1, 3 }, api.nvim_win_get_cursor(0)) -- Not on a step: moved to the first.
+
+      -- "gv" selects per-cursor visual areas defined by "zq{search}".
+      clear_cursors()
+      cursors({ 'foo x foo', 'bar foo' }, '')
+      feed('zq*gvcX<Esc>')
+      eq({ 'X x X', 'bar X' }, get_lines())
+      -- Also an existing cursor (its '< '> "fo").
+      clear_cursors()
+      cursors({ 'foo bar foo' }, 'Qwvly')
+      feed('/foo<CR>zqngvcX<Esc>')
+      eq({ 'X bar X' }, get_lines())
+      -- A zq step on an existing cursor sets its '< '> too. Matches "foo" (not "fo" from "vly").
+      clear_cursors()
+      cursors({ 'x foo', 'y foo', 'z foo' }, '')
+      feed('Vjzq/foo<CR>')
+      eq({ 1, 2 }, api.nvim_win_get_cursor(0))
+      feed('gvcX<Esc>')
+      eq({ 'x X', 'y X', 'z foo' }, get_lines())
+      clear_cursors() -- The session end keeps the primary's '< '> (its "gv" selection).
+      feed('<Esc>')
+      eq({ 'v', 1, 1 }, { fn.visualmode(), fn.line("'<"), fn.line("'>") })
+
+      -- Not supported: textobjects, non-motions ("zqx"), non-repeatable ("label" plugin).
+      clear_cursors()
+      cursors({ 'aa bb cc' }, '')
+      n.exec_lua(function()
+        vim.keymap.set('o', '<F2>', function()
+          vim.api.nvim_win_set_cursor(0, { 1, 6 })
+        end)
+      end)
+      for _, keys in ipairs({ 'zqiw', 'zqx', 'zq<F2>' }) do
+        feed(keys)
+        eq(0, ncursors(), keys)
+        eq({ 1, 0 }, api.nvim_win_get_cursor(0), keys)
+      end
+      eq({ 'aa bb cc' }, get_lines())
     end)
 
     it('does nothing without a previous search (E35)', function()
       fn.setline(1, { 'foo foo' })
-      feed('1Q')
+      feed('zqn')
       eq(0, ncursors())
-      feed('vl') -- {Visual}1Q likewise beeps and adds nothing.
-      feed('1Q')
+      feed('vlzqgn') -- {Visual}zq likewise adds nothing.
       eq(0, ncursors())
     end)
 
-    it('{Visual}[count]Q limits matches to selection (linewise)', function()
+    it('{Visual}zqgn limits matches to selection (linewise)', function()
       api.nvim_buf_set_lines(0, 0, -1, true, { 'foo one', 'foo foo', 'foo y foo', 'foo end' })
       feed('gg0/foo<CR>') -- pattern; cursor lands on line 2's first "foo"
       feed('Vj') -- linewise: lines 2-3
-      feed('1Q')
-      -- 4 matches within lines 2-3; line 1's and line 4's "foo" are excluded.
+      feed('zqgn')
+      -- 4 matches within lines 2-3 (line 1/4 "foo" are excluded), including the primary's.
       eq(4, ncursors())
       eq({ 3, 0 }, api.nvim_win_get_cursor(0)) -- primary stays put (selection end), not moved
       feed('x') -- the selection ended on a match, so the primary edits with the others
       eq({ 'foo one', 'oo oo', 'oo y oo', 'foo end' }, get_lines())
 
-      -- Charwise selection spans whole lines: partial-column endpoints are ignored.
+      -- Charwise selection only matches within its columns.
       clear_cursors()
       api.nvim_buf_set_lines(0, 0, -1, true, { 'foo foo', 'bar', 'foo foo' })
       feed('gg0/foo<CR>') -- cursor on line 1's second "foo"
-      feed('vj') -- charwise from mid-line 1 into line 2, but the whole lines 1-2 are searched
-      feed('1Q')
-      eq(2, ncursors()) -- both "foo"s on line 1; line 3 is outside the range
+      feed('vj') -- Charwise from line 1's second "foo" into line 2.
+      feed('zqgn')
+      -- Not line 1's first "foo" (before the selection), nor line 3.
+      eq({ 1, 4 }, api.nvim_win_get_cursor(0))
+      eq({ { 0, 4 } }, anchors())
     end)
   end)
 
@@ -461,7 +673,7 @@ describe('multicursor', function()
   end)
 
   describe('normal-mode cascade', function()
-    it("'[ and '] are per-cursor", function()
+    it("cursor-local marks ('[ '] '. '^)", function()
       cursors({ 'aa bb', 'cc dd' }, 'Qj')
       feed('gUiw')
       eq({ 'AA bb', 'CC dd' }, get_lines())
@@ -470,12 +682,31 @@ describe('multicursor', function()
       feed('<F2>')
       eq({ 'aa bb', 'cc dd' }, get_lines())
 
+      -- '. and '^ are per-cursor: a cascaded mapping jumps to their cursor-local positions.
+      clear_cursors()
+      cursors({ 'abord1 line', 'abord2 line', 'abord3 line' })
+      command([[nnoremap <F4> lx$`.iZ<Esc>]])
+      feed('<F4>')
+      eq({ 'aZord1 line', 'aZord2 line', 'aZord3 line' }, get_lines())
+      eq({ 3, 1 }, api.nvim_buf_get_mark(0, '.'))
+      eq({ 3, 2 }, api.nvim_buf_get_mark(0, '^'))
+
       -- The primary's marks are shifted by edits from other cursors.
       clear_cursors()
       cursors({ 'a', 'b', 'c', 'd', 'e' }, 'Q3j')
       feed('dd') -- Delete line 1.
       eq({ 'b', 'c', 'e' }, get_lines())
       eq(3, fn.getpos("'[")[2])
+
+      -- A cursor without a change yet has no '., like a new editor, so "`." fails there (E20).
+      clear_cursors()
+      command('let v:errmsg = ""')
+      api.nvim_buf_set_lines(0, 0, -1, true, { 'abc', 'def', 'ghi', 'jkl' })
+      feed('Gx') -- The primary's change.
+      feed('ggQjQjq=`.q=')
+      eq({ { 0, 0 }, { 1, 0 } }, anchors())
+      eq({ 4, 0 }, api.nvim_win_get_cursor(0))
+      eq('E20: Mark not set', api.nvim_get_vvar('errmsg'))
     end)
 
     it('CTRL-C interrupts the cascade; one "u" undoes the partial edit', function()
@@ -487,7 +718,7 @@ describe('multicursor', function()
       api.nvim_buf_set_lines(0, 0, -1, true, lines)
       api.nvim_win_set_cursor(0, { 1, 0 })
       for i = 2, nlines do
-        api.nvim_mcursor(0, { i, 0 })
+        add_cursor(0, { i, 0 })
       end
       eq(nlines - 1, ncursors())
 
@@ -496,7 +727,7 @@ describe('multicursor', function()
         _G.keys_seen, _G.cascading_seen = 0, false
         vim.on_key(function()
           _G.keys_seen = _G.keys_seen + 1
-          _G.cascading_seen = _G.cascading_seen or vim.api.nvim__mcursor_cascading()
+          _G.cascading_seen = _G.cascading_seen or vim.v.cascading
           if _G.keys_seen == 1000 then
             vim.fn.interrupt()
           end
@@ -506,6 +737,7 @@ describe('multicursor', function()
       feed('x') -- Primary edit + cascade over ~5000 cursors...
       n.poke_eventloop()
       eq(true, n.exec_lua('return _G.cascading_seen'))
+      eq(false, api.nvim_get_vvar('cascading')) -- Reset by the interrupted cascade.
       local edited, unedited = 0, 0
       for _, l in ipairs(get_lines()) do
         if l == 'aa' then
@@ -522,21 +754,22 @@ describe('multicursor', function()
       eq(lines, get_lines())
     end)
 
-    it('successive operations update cursor positions', function()
-      cursors({ 'AAAA', 'BBBB', 'CCCC' }, 'QjQ')
-      feed('jx')
-      eq({ 'AAA', 'BBB', 'CCC' }, get_lines())
-      feed('x')
-      eq({ 'AA', 'BB', 'CC' }, get_lines())
-    end)
-
-    it('cursor positions follow line insertions/deletions', function()
-      -- "o" inserts a line at each cursor; cursors below must shift.
-      cursors({ 'aaa', 'bbb', 'ccc' })
-      feed('oX<Esc>')
-      eq({ 'aaa', 'X', 'bbb', 'X', 'ccc', 'X' }, get_lines())
-      -- The primary cursor also shifted (2 lines were inserted above it).
-      eq(6, fn.line('.'))
+    it('line inserts shift other cursors; u restores them', function()
+      -- "o" inserts a line at each cursor; cursors below must shift. With the primary between the
+      -- cursors, its own insert shifts the other cursors' extmarks BEFORE the replays.
+      for _, case in ipairs({ { 'QjQj', 6 }, { 'QjjQk', 4 } }) do
+        local place, primary = case[1], case[2]
+        clear_cursors()
+        cursors({ 'aaa', 'bbb', 'ccc' }, place)
+        feed('oX<Esc>')
+        eq({ 'aaa', 'X', 'bbb', 'X', 'ccc', 'X' }, get_lines(), place)
+        eq(primary, fn.line('.'), place) -- The primary shifted too.
+        -- Undo moves every cursor back (cursor extmarks restore on undo).
+        feed('u')
+        eq({ 'aaa', 'bbb', 'ccc' }, get_lines(), place)
+        feed('x')
+        eq({ 'aa', 'bb', 'cc' }, get_lines(), place)
+      end
     end)
 
     it('per-cursor on fold contents, not the fold itself', function()
@@ -669,7 +902,7 @@ describe('multicursor', function()
       eq({ 'a', 'c' }, get_lines())
     end)
 
-    it('global op (undo/redo, g CTRL-A) does not cascade', function()
+    it('global op (undo/redo, g CTRL-A, Q) does not cascade', function()
       -- Mapping that performs a "global op" must not cascade.
 
       -- vim-repeat maps u/U/<C-R> to undo/redo wrappers.
@@ -721,6 +954,91 @@ describe('multicursor', function()
         cursors({ 'a', 'b', 'c' }, place)
         feed(',n')
         eq({ '1a', '2b', '3c' }, get_lines(), place)
+      end
+
+      -- Mapping that adds/removes a cursor is not LHS-replayed, though it moved (follow-mode).
+      local ns = api.nvim_create_namespace('nvim.multicursor')
+      command(
+        ('nnoremap ,a <Cmd>call nvim_buf_set_extmark(0, %d, 1, 0, {}) <Bar> 1<CR>'):format(ns)
+      )
+      command('nnoremap ,r <Cmd>1<CR>2Q')
+      for _, case in ipairs({
+        { 'G', ',a' },
+        { 'jQG', ',a' }, -- Duplicate.
+        { 'QjQG', ',r' },
+      }) do
+        clear_cursors()
+        cursors({ 'a', 'b', 'c' }, case[1])
+        command('setlocal follow') -- "Q" ended follow-mode.
+        feed(case[2])
+        eq({ { 1, 0 } }, anchors(), case[1])
+      end
+    end)
+
+    it('payload mapping (getchar, like vim-surround "ds") cascades', function()
+      -- Mapping that edits via :normal, queues no cascadable atom (its own ":call" atom is
+      -- emit-only). It cascades by LHS + the getchar() payload.
+      n.exec(t_atom.delsurround_vim)
+      fn.setline(1, { 'a (one)', 'b (two)', 'c (three)' })
+      feed('gg0f(Qj0f(Qj0f(')
+      atoms_start()
+      feed('ds)') -- ")" is the getchar()'d payload
+      eq({ 'a one', 'b two', 'c three' }, get_lines())
+      -- The emitted atom carries the resolution plus the getchar()'d payload; the cascade
+      -- itself re-runs `lhs` (the edit is invisible, so nothing was queued for it).
+      local ev = atoms()[#atoms()]
+      eq_partial({ lhs = 'ds)', keys = ':call DelSurround()\n)' }, ev)
+
+      -- Mapping that produces no capturable keys (kKeyOpaque): <Cmd>, K_LUA. Cascades LHS.
+      command('nnoremap <F3> <Cmd>normal! x<CR>')
+      n.exec_lua([[vim.keymap.set('n', '<F4>', function() vim.cmd('normal! x') end)]])
+      for _, lhs in ipairs({ '<F3>', '<F4>' }) do
+        clear_cursors()
+        fn.setline(1, { 'aaa', 'bbb', 'ccc' })
+        feed('gg0QjQj')
+        feed(lhs)
+        eq({ 'aa', 'bb', 'cc' }, get_lines())
+      end
+
+      -- Op-pending payload mapping (vim-sneak :omap) cascades by `keys`.
+      n.exec(t_atom.minisneak_vim)
+      clear_cursors()
+      fn.setline(1, { 'aa (x) here', 'bb (y) here', 'cc (z) here' })
+      feed('gg0QjQj')
+      feed('dzhe')
+      eq({ 'here', 'here', 'here' }, get_lines())
+
+      -- Lua :omap textobject (starts Visual mode, |omap-info|) cascades by `keys`. #41482
+      n.exec_lua([[
+          vim.keymap.set('o', 'gt', function()
+            vim.cmd('normal! viw')
+          end)
+        ]])
+      clear_cursors()
+      fn.setline(1, { 'aaa xxx', 'bbb yyy', 'ccc zzz' })
+      feed('gg0wQj0wQj0w')
+      feed('dgt')
+      eq({ 'aaa ', 'bbb ', 'ccc ' }, get_lines())
+
+      -- Payload mapping (getcharstr()) cascades in Normal and Visual mode. #42280
+      n.exec_lua(function()
+        _G.rhs = function()
+          local char = vim.fn.getcharstr()
+          local cursor = vim.api.nvim_win_get_cursor(0)
+          vim.api.nvim_buf_set_text(0, cursor[1] - 1, cursor[2], cursor[1] - 1, cursor[2], { char })
+        end
+        vim.keymap.set('n', 'gh', _G.rhs)
+        vim.keymap.set('x', 'gh', _G.rhs)
+        vim.keymap.set('x', 'gl', ':<C-u>lua _G.rhs()<CR>')
+        vim.keymap.set('x', 'gk', '<Cmd>lua _G.rhs()<CR>')
+      end)
+      for _, keys in ipairs({ 'ghx', 'vghx', 'vglx', 'vgkx' }) do
+        clear_cursors()
+        api.nvim_buf_set_lines(0, 0, -1, true, { 'aaa', 'bbb', 'ccc' })
+        feed('gg0vipQ')
+        feed(keys)
+        eq({ 'xaaa', 'xbbb', 'xccc' }, get_lines(), keys)
+        feed('<Esc>')
       end
     end)
   end)
@@ -1007,32 +1325,33 @@ describe('multicursor', function()
     end)
   end)
 
-  describe('nvim_mcursor()', function()
-    it('adds a cursor at (row, col), which cascades', function()
+  describe('extmarks', function()
+    it('adding an extmark adds a cursor, which cascades', function()
       fn.setline(1, { 'aaa', 'bbb', 'ccc' })
-      eq(1, api.nvim_mcursor(0, { 1, 0 }))
-      eq(2, api.nvim_mcursor(0, { 2, 0 }))
+      add_cursor(0, { 1, 0 })
+      add_cursor(0, { 2, 0 })
+      eq({ { 0, 0 }, { 1, 0 } }, anchors())
       feed('Gx')
       eq({ 'aa', 'bb', 'cc' }, get_lines())
 
-      -- Can add mcursor to a hidden buffer.
+      -- Also in a hidden buffer.
       command('set hidden')
       local other = api.nvim_create_buf(true, false)
       api.nvim_buf_set_lines(other, 0, -1, true, { 'xxx', 'yyy' })
-      eq(3, api.nvim_mcursor(other, { 1, 0 }))
+      add_cursor(other, { 1, 0 })
       api.nvim_set_current_buf(other)
       feed('Gx')
       eq({ 'xx', 'yy' }, get_lines())
-    end)
 
-    it('rejects invalid positions', function()
-      fn.setline(1, { 'aaa' })
-      t.matches('Invalid cursor line: out of range', t.pcall_err(api.nvim_mcursor, 0, { 99, 0 }))
-      t.matches(
-        "Invalid 'pos': expected %[row, col%] array",
-        t.pcall_err(api.nvim_mcursor, 0, { 1 })
-      )
-      t.matches('Invalid buffer', t.pcall_err(api.nvim_mcursor, 9999, { 1, 0 }))
+      -- Ignored if a cursor already exists (no double-apply), unlike "Q" which toggles.
+      clear_cursors()
+      fn.setline(1, { 'abcdef', 'ghijkl' })
+      feed('gg0')
+      add_cursor(0, { 1, 0 })
+      add_cursor(0, { 1, 0 })
+      eq({ { 0, 0 } }, anchors())
+      feed('j0x')
+      eq({ 'bcdef', 'hijkl' }, get_lines())
     end)
 
     it('deleting an extmark deletes its cursor', function()
@@ -1051,21 +1370,23 @@ describe('multicursor', function()
       feed('yy') -- Session-written register, exit path reaches mc_reg_gather.
       command('new')
       fn.setline(1, { 'ccc' })
-      api.nvim_mcursor(0, { 1, 0 })
+      add_cursor(0, { 1, 0 })
       n.expect_exit(command, 'qall!')
     end)
 
     it('cursors are disposed with their buffer', function()
+      local screen = Screen.new(30, 5)
+      command('set showcmd')
       fn.setline(1, { 'aaa', 'bbb' })
       local buf = api.nvim_get_current_buf()
-      eq(1, api.nvim_mcursor(0, { 1, 0 }))
-      eq(2, api.nvim_mcursor(0, { 2, 0 }))
+      add_cursor(0, { 1, 0 })
+      add_cursor(0, { 2, 0 })
 
       -- Deleting an unrelated buffer does not dedupe the cursor under the primary. #41651
       for _, has_cursor in ipairs({ false, true }) do
         local scratch = api.nvim_create_buf(false, true)
         if has_cursor then
-          eq(3, api.nvim_mcursor(scratch, { 1, 0 }))
+          add_cursor(scratch, { 1, 0 })
         end
         api.nvim_buf_delete(scratch, { force = true })
         eq({ { 0, 0 }, { 1, 0 } }, anchors())
@@ -1078,47 +1399,40 @@ describe('multicursor', function()
       eq('KEEP', fn.getreg('"'))
       eq('v', fn.getregtype('"'))
       fn.setline(1, { 'xxx', 'yyy' })
-      -- The wiped buffer's cursors are gone: only the new one counts.
-      eq(1, api.nvim_mcursor(0, { 1, 0 }))
+      add_cursor(0, { 1, 0 })
       feed('Gx')
       eq({ 'xx', 'yy' }, get_lines())
+      -- The wiped buffer's cursors are gone: only the new one counts.
+      screen:expect({ any = ' 1×' })
     end)
   end)
 
   describe('buffers and windows', function()
-    it('cascade is per-buffer: pauses in another buffer, resumes on return', function()
+    it('cursors/cascade are per-buffer', function()
       -- Cursors cascade only if their buffer is the current buffer.
       command('set hidden')
       cursors({ 'aaa', 'bbb' }, 'Qj')
-      command('enew')
-      fn.setline(1, { 'xxx' })
-      feed('gg0x') -- no cascade into the other buffer
-      eq({ 'xx' }, get_lines())
-      eq(0, ncursors())
-      command('buffer #')
-      eq({ 'aaa', 'bbb' }, get_lines())
-      eq(1, ncursors()) -- the extmark-tracked cursor survived the round-trip
-      feed('2G0x')
-      eq({ 'aa', 'bb' }, get_lines())
-    end)
-
-    it('each buffer has its own cursor set', function()
-      command('set hidden')
-      fn.setline(1, { 'aaa', 'bbb' })
       local buf_a = api.nvim_get_current_buf()
-      feed('gg0Q')
-      feed('j')
-      command('new')
-      local buf_b = api.nvim_get_current_buf()
+      feed(':enew<CR>') -- Typed, so the buffer switch goes through atom capture.
+      eq(0, ncursors())
       cursors({ 'xxx', 'yyy' }, 'Qj')
+      local buf_b = api.nvim_get_current_buf()
       eq(1, ncursors())
-      feed('x') -- cascades only in the current buffer
+      feed('x') -- Cascades only in the current buffer.
       eq({ 'xx', 'yy' }, get_lines())
       eq({ 'aaa', 'bbb' }, api.nvim_buf_get_lines(buf_a, 0, -1, true))
-      command('wincmd p')
-      feed('2G0x')
+      command('buffer #')
+      eq(1, ncursors()) -- The extmark-tracked cursor survived the round-trip.
+      feed('2G0x') -- The cascade resumes.
       eq({ 'aa', 'bb' }, get_lines())
       eq({ 'xx', 'yy' }, api.nvim_buf_get_lines(buf_b, 0, -1, true))
+      -- Likewise from another window.
+      command('split | buffer ' .. buf_b)
+      feed('2G0x')
+      eq({ 'x', 'y' }, get_lines())
+      command('wincmd p')
+      feed('2G0x')
+      eq({ 'a', 'b' }, get_lines())
     end)
 
     it('atom queued in one buffer does not cascade in another buffer', function()
@@ -1186,6 +1500,21 @@ describe('multicursor', function()
       feed('Q')
       api.nvim_buf_clear_namespace(0, api.nvim_create_namespace('nvim.multicursor'), 0, 1)
       eq({ { 1, 0 } }, anchors())
+
+      -- Insert-mode: the preview text of a deleted cursor persists. #42502
+      local ns = api.nvim_create_namespace('nvim.multicursor')
+      for _, case in ipairs({
+        { -1, { 'xa', 'xb', 'xywc' } },
+        { 1, { 'xa', 'xywb', 'xywc' } }, -- Only the first.
+      }) do
+        command(
+          ('inoremap <F2> <Cmd>call nvim_buf_clear_namespace(0, %d, 0, %d)<CR>'):format(ns, case[1])
+        )
+        clear_cursors()
+        cursors({ 'a', 'b', 'c' })
+        feed('ix<F2>yz<BS>w<Esc>')
+        eq(case[2], get_lines(), case[1])
+      end
     end)
 
     it(':edit! (reload) clears the cursors and the gQ snapshot', function()
@@ -1250,21 +1579,41 @@ describe('multicursor', function()
       eq({ '    indented aa', '', '    indented cc', '' }, get_lines())
     end)
 
-    it('o + CTRL-U does not join lines at less-indented cursors', function()
+    it('o + CTRL-U does not join lines at less-indented cursors; ESC or CTRL-C ends', function()
       -- 'autoindent': "o" opens an indented line at the indented cursors, an empty line at the flat
       -- cursor. The replayed CTRL-U there has nothing to delete; it must not backspace through the
       -- line boundary ('backspace' includes "eol") and join lines.
       command('set autoindent')
-      cursors({ '    indented aa', 'flat bb', '    indented cc' })
-      feed('o<C-u><Tab>yay<Esc>')
-      eq({
-        '    indented aa',
-        '\tyay',
-        'flat bb',
-        '\tyay',
-        '    indented cc',
-        '\tyay',
-      }, get_lines())
+
+      for _, esc in ipairs({ '<Esc>', '<C-c>' }) do
+        clear_cursors()
+        cursors({ '    indented aa', 'flat bb', '    indented cc' })
+        feed('o<C-u><Tab>yay')
+        -- Drain first: a CTRL-C pending in typeahead cancels the queued keys before they execute
+        -- (unrelated to multicursor).
+        n.poke_eventloop()
+        feed(esc)
+        -- CTRL-C ends the insert session like <Esc>; it must not also abort the commit replay (the
+        -- primary keeps its text on CTRL-C, so the cursors do too).
+        eq({
+          '    indented aa',
+          '\tyay',
+          'flat bb',
+          '\tyay',
+          '    indented cc',
+          '\tyay',
+        }, get_lines(), esc)
+        -- The cursors survive: a subsequent edit still cascades to all three.
+        feed('x')
+        eq({
+          '    indented aa',
+          '\tya',
+          'flat bb',
+          '\tya',
+          '    indented cc',
+          '\tya',
+        }, get_lines(), esc)
+      end
     end)
 
     it('cursor-moves cascade live at each cursor', function()
@@ -1292,46 +1641,16 @@ describe('multicursor', function()
       eq({ 'aa', 'bb' }, get_lines())
     end)
 
-    it('absolute jump (<C-Home>) splits: previews stay, the live cascade re-anchors', function()
+    it('absolute jump (<C-Home>) splits: replays the text so far, then re-anchors', function()
       fn.setline(1, { 'alpha', 'beta', 'gamma' })
       feed('j0Q')
       feed('j0Q')
       feed('gg$')
       feed('ix<C-Home>y')
-      -- Mid-session: "x" stays as text; "y" (after jump) continues at the re-anchored positions.
+      -- Mid-session: "x" replays at the jump; "y" continues at the re-anchored positions.
       eq({ 'yalphxa', 'xybeta', 'xygamma' }, get_lines())
       feed('<Esc>')
       eq({ 'yalphxa', 'xybeta', 'xygamma' }, get_lines())
-    end)
-
-    it('CTRL-C ends the session like <Esc>: text and cursors survive', function()
-      command('set autoindent')
-      cursors({ '    indented aa', 'flat bb', '    indented cc' })
-      feed('o<C-u><Tab>yay')
-      -- Drain first: a CTRL-C pending in typeahead cancels the queued keys before they execute
-      -- (unrelated to multicursor).
-      n.poke_eventloop()
-      feed('<C-c>')
-      -- CTRL-C ended the insert session; it must not also abort the commit replay (the primary
-      -- keeps its text on CTRL-C, so the cursors do too).
-      eq({
-        '    indented aa',
-        '\tyay',
-        'flat bb',
-        '\tyay',
-        '    indented cc',
-        '\tyay',
-      }, get_lines())
-      -- The cursors survive: a subsequent edit still cascades to all three.
-      feed('x')
-      eq({
-        '    indented aa',
-        '\tya',
-        'flat bb',
-        '\tya',
-        '    indented cc',
-        '\tya',
-      }, get_lines())
     end)
 
     it('EOL insertion points display as virtual cells', function()
@@ -1365,6 +1684,14 @@ describe('multicursor', function()
       command('let v:oldfiles = ["/a", "/b"] | let @a = "reg"')
       local screen = Screen.new(30, 6)
       cursors({ 'aaa', 'bbb', 'ccc' })
+      n.exec_lua(function()
+        _G.edits = {}
+        vim.api.nvim_buf_attach(0, false, {
+          on_bytes = function(_, _, _, row)
+            table.insert(_G.edits, { row, vim.v.cascading })
+          end,
+        })
+      end)
       -- Still in insert mode (no <Esc> yet): the text already cascaded; each cursor displays
       -- at its insertion point, like the primary.
       feed('iXY')
@@ -1375,6 +1702,10 @@ describe('multicursor', function()
         {1:~                             }|*2
         {5:-- INSERT --}                  |
       ]])
+      -- The previews are cascade edits (v:cascading), the primary's are not.
+      eq({ { 2, false }, { 0, true }, { 1, true } }, n.exec_lua('return _G.edits'))
+      -- The cascades keep the primary's v:count (e.g. for an Insert-mode <expr> mapping). #42493
+      eq({ 0, 1 }, n.exec_lua('return { vim.v.count, vim.v.count1 }'))
       feed('<Esc>')
       eq({ 'XYaaa', 'XYbbb', 'XYccc' }, get_lines())
       -- The session end shifts every cursor onto the last inserted char.
@@ -1470,15 +1801,12 @@ describe('multicursor', function()
       feed('<Esc>')
       eq({ 'Xaaaa', 'Xbbbb', 'Xcccc' }, get_lines())
       local ev = atom_last()
-      eq(
-        { type = 'mapping', lhs = k('iX<Esc>'), changed = true },
-        t.pick(atom_last(), 'type', 'lhs', 'changed')
-      )
-      eq({
+      eq_partial({ type = 'mapping', lhs = k('iX<Esc>'), changed = true }, atom_last())
+      eq_partial({
         { type = 'motion', keys = '^' },
         { type = 'insert', keys = k('1i<Esc>') },
         { type = 'insert', keys = k('iX<Esc>') },
-      }, subatoms(ev, 'type', 'keys'))
+      }, ev.atoms)
     end)
 
     it('session survives all cursors deduping away mid-session', function()
@@ -1686,6 +2014,106 @@ describe('multicursor', function()
       end
     end)
 
+    it('edits not captured by redo (Lua/RPC) stay as previewed #42205', function()
+      n.exec_lua(function()
+        vim.keymap.set('i', '<C-j>', function()
+          vim.api.nvim_put({ 'X' }, 'c', false, true)
+        end)
+      end)
+      cursors({ 'foo', 'bar' }, 'QjQ')
+      feed('A<C-j>')
+      eq({ 'fooX', 'barX' }, get_lines())
+      feed('<Esc>')
+      eq({ 'fooX', 'barX' }, get_lines())
+      -- Cursors land on the last-inserted char, like the primary.
+      eq({ { 0, 3 }, { 1, 3 } }, anchors())
+      eq({ 2, 3 }, api.nvim_win_get_cursor(0))
+      -- Typed text around the edits; RPC edit (K_EVENT).
+      feed('a1<C-j>2')
+      api.nvim_put({ 'Y' }, 'c', false, true)
+      feed('3<Esc>')
+      eq({ 'fooX1X2Y3', 'barX1X2Y3' }, get_lines())
+      feed('u')
+      eq({ 'fooX', 'barX' }, get_lines())
+
+      -- Typed text after the edit still replays ('textwidth' wraps per cursor), non-literal keys
+      -- after it flush, and a session ended by the mapping (:stopinsert) or CTRL-C keeps it.
+      command('set textwidth=12 ignorecase')
+      command('imap <C-k> <C-j><Cmd>stopinsert<CR>')
+      n.exec_lua(function()
+        vim.keymap.set('i', '<C-l>', function()
+          vim.api.nvim_put({ 'X' }, 'c', false, true)
+          vim.cmd('silent noautocmd call complete(col("."), [])')
+        end)
+        vim.keymap.set('i', '<F2>', function()
+          vim.cmd('silent noautocmd call complete(col("."), [])')
+          vim.api.nvim_put({ 'X' }, 'c', false, true)
+        end)
+        vim.keymap.set('i', '<F3>', function()
+          vim.api.nvim_put({ 'X' }, 'c', false, true)
+          vim.cmd('silent noautocmd call complete(col("."), ["Y"])')
+        end)
+        vim.keymap.set('i', '<C-b>', function() -- Snippet: cursor at its placeholder.
+          vim.api.nvim_put({ 'f()' }, 'c', false, true)
+          local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+          vim.api.nvim_win_set_cursor(0, { row, col - 1 })
+        end)
+        vim.keymap.set('i', '<F7>', function() -- Cursor-only move into the inserted text.
+          local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+          vim.api.nvim_win_set_cursor(0, { row, col - 1 })
+        end)
+        vim.api.nvim_create_autocmd('TextChangedI', { -- Autopair.
+          callback = function()
+            local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+            if vim.api.nvim_get_current_line():sub(col, col + 1) == '(' then
+              vim.api.nvim_buf_set_text(0, row - 1, col, row - 1, col, { ')' })
+            end
+          end,
+        })
+        vim.bo.completefunc = 'v:lua.Compl'
+        _G.Compl = function(findstart)
+          return findstart == 1 and vim.fn.col('.') - 1 or { 'xx' }
+        end
+        vim.api.nvim_create_autocmd('CompleteDone', {
+          callback = function()
+            if vim.v.completed_item.word == 'xx' then
+              vim.api.nvim_put({ '()' }, 'c', false, true)
+            end
+          end,
+        })
+      end)
+
+      -- { keys, expected, keys2 }: `keys2` is fed after the mapping/autocommand ran.
+      for _, case in ipairs({
+        { 'Aab<C-j>cd ee ff<Esc>', { 'fooabXcd ee', 'ff', 'barabXcd ee', 'ff' } },
+        { 'A<C-j><Left>Y<BS><Esc>', { 'fooX', 'barX' } },
+        { 'A<C-k>', { 'fooX', 'barX' } },
+        { 'A<C-j>', { 'fooX', 'barX' }, '<C-c>' },
+        -- Edit during completion (mini.snippets hides its popup with an empty one), either order,
+        -- also with a candidate. #42548
+        { 'A<C-l><Esc>', { 'fooX', 'barX' } },
+        { 'A<C-l>Y<Esc>', { 'fooXY', 'barXY' } },
+        { 'A<F2><Esc>', { 'fooX', 'barX' } },
+        { 'A<F3><C-y><Esc>', { 'fooXY', 'barXY' } },
+        -- Edit after completion ended with non-literal keys ('ignorecase' replaced the typed "F").
+        { 'A F<C-n><C-j><C-y><Esc>', { 'foo fooX', 'bar fooX' } },
+        -- Edit leaving the cursor inside its text; edits by autocommands.
+        { 'A<C-b>x<Esc>', { 'foof(x)', 'barf(x)' } },
+        { 'Aab<F7>X<Esc>', { 'fooaXb', 'baraXb' } },
+        { 'A(', { 'foo(x)', 'bar(x)' }, 'x<Esc>' },
+        { 'A<C-x><C-u><C-y><Esc>', { 'fooxx()', 'barxx()' } },
+      }) do
+        clear_cursors()
+        cursors({ 'foo', 'bar' }, 'QjQ')
+        feed(case[1])
+        if case[3] then
+          n.poke_eventloop() -- Mapping/TextChangedI runs before more input (CTRL-C interrupts).
+          feed(case[3])
+        end
+        eq(case[2], get_lines(), case[1])
+      end
+    end)
+
     it('mapping ending in a Normal-mode "tail", cascades #41864', function()
       command('inoremap <Esc> <Esc>l') -- the "<Esc>" leaves a Normal-mode tail ("l")
       api.nvim_buf_set_lines(0, 0, -1, true, { 'echo hi', 'echo bye' })
@@ -1735,10 +2163,17 @@ describe('multicursor', function()
       eq({ 3, 0 }, api.nvim_buf_get_mark(0, ']'))
       eq({ 3, 0 }, api.nvim_buf_get_mark(0, '.'))
       eq(nchanges + 1, #fn.getchangelist()[1])
+      -- Likewise an Insert-mode edit (previewed, then replayed at the cursors).
+      feed('iab<Esc>')
+      eq({ 3, 0 }, api.nvim_buf_get_mark(0, '.'))
+      eq(nchanges + 1, #fn.getchangelist()[1])
+      eq(3, fn.getchangelist()[1][nchanges + 1].lnum)
+
       -- Visual marks: the primary's selection.
       feed('viwy')
       eq({ 3, 0 }, api.nvim_buf_get_mark(0, '<'))
-      eq({ 3, 3 }, api.nvim_buf_get_mark(0, '>'))
+      eq({ 3, 5 }, api.nvim_buf_get_mark(0, '>'))
+
       -- Jumplist: a followed jump records one entry (the primary's).
       -- (Last: all cursors land on line 30 and merge.)
       command('clearjumps')
@@ -1896,7 +2331,7 @@ describe('multicursor', function()
       screen:expect([[
         {17:longword} x                    |
         {17:ab} y                          |
-        {17:mediu}^m z                      |
+        {17:mediu^m} z                      |
         {1:~                             }|*2
         {5:-- VISUAL --}                  |
       ]])
@@ -1905,7 +2340,7 @@ describe('multicursor', function()
       screen:expect([[
         {17:longword x}                    |
         {17:ab y}                          |
-        {17:medium }^z                      |
+        {17:medium ^z}                      |
         {1:~                             }|*2
         {5:-- VISUAL --}                  |
       ]])
@@ -1929,7 +2364,7 @@ describe('multicursor', function()
         {17:aaaa}                          |
         {17:bbbb}                          |
         {17:cccc}                          |
-        ^d{17:ddd}                          |
+        {17:^dddd}                          |
         {1:~                             }|
         {5:-- VISUAL LINE --}             |
       ]])
@@ -1941,7 +2376,7 @@ describe('multicursor', function()
         {17:aa}aa                          |
         {17:bb}bb                          |
         c{17:cc}c                          |
-        d{17:d}^dd                          |
+        d{17:d^d}d                          |
         {1:~                             }|
         {5:-- VISUAL BLOCK --}            |
       ]])
@@ -1956,7 +2391,7 @@ describe('multicursor', function()
       screen:expect([[
         {17:aa b}b cc dd                   |
         {17:ee f}f gg hh                   |
-        {17:ii }^jj kk ll                   |
+        {17:ii ^j}j kk ll                   |
         {1:~                             }|*2
         {5:-- VISUAL --}                  |
       ]])
@@ -1981,20 +2416,69 @@ describe('multicursor', function()
       feed('gv')
       screen:expect([[
         {17:c}                             |
-        ^f                             |
+        {17:^f}                             |
         {1:~                             }|*3
         {5:-- VISUAL LINE --}             |
       ]])
       feed('<Esc>')
 
-      -- A cursor without a previous area (added after the selection) has nothing to reselect.
+      -- Cursor without a previous/gv area (added after the selection) cannot reselect: dropped.
+      command('set showcmd')
+      for _, keys in ipairs({ 'gvo', '2gvo' }) do
+        clear_cursors()
+        cursors({ 'aa bb', 'cc dd', 'ee ff' }, 'Qj')
+        feed('viw<Esc>')
+        feed('jQk') -- Cursor on line 3: no area.
+        feed(keys) -- Not Normal-mode "o" there. #42821
+        screen:expect({ any = '1×' }) -- Dropped by the preview already.
+        feed('d')
+        eq({ ' bb', ' dd', 'ee ff' }, get_lines(), keys)
+        eq(1, ncursors())
+      end
+      command('set noshowcmd')
+      -- Mapping LHS "gv…" is not "gv": LHS-replays at a cursor without an area.
+      command([[nnoremap gvs <Cmd>call setline('.', 'x')<CR>]])
+      clear_cursors()
+      cursors({ 'aa', 'bb' }, 'Qj')
+      feed('gvs')
+      eq({ 'x', 'x' }, get_lines())
+      eq(1, ncursors())
+      command('nunmap gvs')
+
+      -- Primary-overlapping cursor: not previewed, like its replay.
+      clear_cursors()
+      cursors({ 'aaaaa bbbbb' }, 'QwQ')
+      feed('viwo<Esc>gvo')
+      screen:expect([[
+        {17:aaaaa} {17:bbbb^b}                   |
+        {1:~                             }|*4
+        {5:-- VISUAL --}                  |
+      ]])
+      eq(2, ncursors()) -- Not dropped, thus not previewed (the "gv" check would drop it).
+
+      feed('<Esc>')
       clear_cursors()
       cursors({ 'aa bb', 'cc dd', 'ee ff' }, 'Qj')
       feed('viw<Esc>')
-      feed('jQk') -- Cursor on line 3: no area.
-      feed('gvd')
-      eq({ ' bb', ' dd', 'ee ff' }, get_lines())
-      eq(2, ncursors())
+      feed('jQk')
+      feed('gvrZ') -- Not Normal-mode "rZ".
+      eq({ 'ZZ bb', 'ZZ dd', 'ee ff' }, get_lines())
+
+      -- Per-cursor "gv" + Insert-entering cmd ("gvc…").
+      clear_cursors()
+      cursors({ 'aa bb', 'cc dd', 'ee ff' })
+      feed('viw<Esc>')
+      feed('gvcX<Esc>')
+      eq({ 'X bb', 'X dd', 'X ff' }, get_lines())
+      -- Cursor without a previous/gv area is dropped, so the inserted "X" does not reach it either.
+      for _, keys in ipairs({ { '<C-v>l', 'gvIX<Esc>' }, { 'viw', 'gvcX<Esc>' } }) do
+        clear_cursors()
+        cursors({ 'aa bb', 'cc dd', 'ee ff' }, 'Qj')
+        feed(('%s<Esc>'):format(keys[1]))
+        feed('jQk') -- Cursor on line 3: no area.
+        feed(keys[2])
+        eq('ee ff', fn.getline(3), keys[2])
+      end
     end)
 
     it('selection moved by mapping via API/Lua #41956', function()
@@ -2021,19 +2505,19 @@ describe('multicursor', function()
       screen:expect([[
         a{17:aaa}aaa                       |
         b{17:bbb}bbb                       |
-        c{17:cc}^cccc                       |
+        c{17:cc^c}ccc                       |
         {1:~                             }|*2
         {5:-- VISUAL --}                  |
       ]])
       feed('d')
       eq({ 'aaaa', 'bbbb', 'cccc' }, get_lines())
-      eq({ { type = 'visual' } }, atoms_tail(1, 'type'))
+      eq_partial({ type = 'visual' }, atom_last())
       -- Mapping that starts the selection: same.
       feed('gL')
       screen:expect([[
         a{17:aaa}                          |
         b{17:bbb}                          |
-        c{17:cc}^c                          |
+        c{17:cc^c}                          |
         {1:~                             }|*2
         {5:-- VISUAL --}                  |
       ]])
@@ -2055,7 +2539,7 @@ describe('multicursor', function()
       screen:expect([[
         {17:aaa}aaaa                       |
         {17:bbb}bbbb                       |
-        {17:cc}^ccccc                       |
+        {17:cc^c}cccc                       |
         {1:~                             }|*2
         {5:-- VISUAL --}                  |
       ]])
@@ -2077,7 +2561,7 @@ describe('multicursor', function()
       screen:expect([[
         aa{17:aa}aaa                       |
         bb{17:bb}bbb                       |
-        cc{17:c}^cccc                       |
+        cc{17:c^c}ccc                       |
         {1:~                             }|*2
         {5:-- VISUAL --}                  |
       ]])
@@ -2094,7 +2578,7 @@ describe('multicursor', function()
       screen:expect([[
         b{17:a}cd                          |
         f{17:e}gh                          |
-        j^ikl                          |
+        j{17:^i}kl                          |
         {1:~                             }|*2
         {5:-- VISUAL --}                  |
       ]])
@@ -2230,7 +2714,7 @@ describe('multicursor', function()
         screen:expect([[
           {17:longword} x                    |
           {17:ab} y                          |
-          {17:mediu}^m z                      |
+          {17:mediu^m} z                      |
           {1:~                             }|*2
           {5:-- VISUAL --}                  |
         ]])
@@ -2271,7 +2755,7 @@ describe('multicursor', function()
       screen:expect([[
         a {17:longword} x                  |
         bbbb {17:ab} y                     |
-        cc {17:mediu}^m z                   |
+        cc {17:mediu^m} z                   |
         {1:~                             }|*2
         {5:-- VISUAL --}                  |
       ]])
@@ -2291,14 +2775,14 @@ describe('multicursor', function()
       feed('viw')
       screen:expect([[
         {17:foo}.bar tail                  |
-        {17:wor}^d tail                     |
+        {17:wor^d} tail                     |
         {1:~                             }|*2
         {5:-- VISUAL --}                  |
       ]])
       feed('Z')
       screen:expect([[
         {17:foo.bar} tail                  |
-        {17:wor}^d tail                     |
+        {17:wor^d} tail                     |
         {1:~                             }|*2
         {5:-- VISUAL --}                  |
       ]])
@@ -2340,10 +2824,10 @@ describe('multicursor', function()
       -- But the selection itself moves every cursor to its selection-end.
       clear_cursors()
       cursors({ 'aaa bbb ccc', 'ddd eee fff', 'ggg hhh iii' }, '4lQjQj')
-      feed('viw<Esc>x')
-      eq({ 'aaa bb ccc', 'ddd ee fff', 'ggg hh iii' }, get_lines())
-      feed('0viwe<Esc>x')
-      eq({ 'aaa bb cc', 'ddd ee ff', 'ggg h iii' }, get_lines())
+      feed('viw<Esc>')
+      eq({ { 0, 6 }, { 1, 6 } }, anchors())
+      feed('0viwe<Esc>')
+      eq({ { 0, 10 }, { 1, 10 } }, anchors())
     end)
 
     it('cursor displays at each selection end; o swaps it', function()
@@ -2360,7 +2844,7 @@ describe('multicursor', function()
       screen:expect([[
         aaa {100:b}{30:b}b ccc                             |
         ddd {100:e}{30:e}e fff                             |
-        ggg {17:h}^hh iii                             |
+        ggg {17:h^h}h iii                             |
         {1:~                                       }|*2
         {5:-- VISUAL --}                            |
       ]])
@@ -2368,7 +2852,7 @@ describe('multicursor', function()
       screen:expect([[
         aaa {30:b}{100:b}b ccc                             |
         ddd {30:e}{100:e}e fff                             |
-        ggg ^h{17:h}h iii                             |
+        ggg {17:^hh}h iii                             |
         {1:~                                       }|*2
         {5:-- VISUAL --}                            |
       ]])
@@ -2408,6 +2892,29 @@ describe('multicursor', function()
   end)
 
   describe('q= (follow-mode)', function()
+    it("'follow' option", function()
+      -- :setlocal is the same as "q=".
+      cursors({ 'abcd', 'efgh' }, 'Qj')
+      command('setlocal follow')
+      feed('lx')
+      eq({ 'acd', 'egh' }, get_lines())
+      -- Buffer-local.
+      command('new')
+      eq(false, api.nvim_get_option_value('follow', {}))
+      command('bwipe!')
+      eq(true, api.nvim_get_option_value('follow', {}))
+      -- LHS-replay does not re-run "q=" (toggle) at each cursor.
+      clear_cursors()
+      command('setlocal nofollow')
+      command('let g:optionset = 0 | autocmd OptionSet follow let g:optionset += 1')
+      command([[nnoremap gx <Cmd>exe 'normal! q='<Bar>call setline('.', 'X'..getline('.'))<CR>]])
+      cursors({ 'aa', 'bb' }, 'Qj')
+      feed('gx')
+      eq({ 'Xaa', 'Xbb' }, get_lines())
+      eq(true, api.nvim_get_option_value('follow', {}))
+      eq(1, n.eval('g:optionset'))
+    end)
+
     it('cursors follow primary-cursor motions', function()
       cursors({ 'abcd', 'efgh' }, 'Q')
       feed('j') -- No cascade/follow.
@@ -2434,28 +2941,44 @@ describe('multicursor', function()
       eq({ 'b', '!' }, get_lines())
     end)
 
-    it('implicit exit (cursors deduped) resets follow-mode', function()
+    it("ending the mc-session keeps 'follow'; Q disables it", function()
+      -- Explicit clear.
       cursors({ 'aaa', 'bbb', 'ccc' })
-      eq(2, ncursors())
+      feed('q=')
+      clear_cursors()
+      eq(true, api.nvim_get_option_value('follow', {}))
+
+      -- Implicit exit (cursors deduped) clear.
+      cursors({ 'aaa', 'bbb', 'ccc' })
       feed('q=')
       feed('9k') -- Every cursor clamps to line 1, onto the primary: all deduped.
       eq(0, ncursors())
-      -- Exited implicitly: "q=" resets, else the next "Q" would dedupe on "j".
-      feed('Q')
+      eq(true, api.nvim_get_option_value('follow', {}))
+      feed('Q') -- Disables follow-mode, else it would dedupe on "j".
+      eq(false, api.nvim_get_option_value('follow', {}))
       feed('j')
       eq(1, ncursors())
-    end)
 
-    it('Q (placing a cursor) ends follow-mode', function()
+      -- During a session: Q adds a cursor at the primary, and exits follow-mode.
+      clear_cursors()
       cursors({ 'aaa', 'bbb', 'ccc' }, 'Qj')
       feed('q=')
       feed('l') -- Sanity: cascades.
       eq({ { 0, 1 } }, anchors())
-      feed('Q') -- Adds a cursor at the primary, and exits follow-mode.
-      eq(2, ncursors())
+      feed('Q')
+      eq(false, api.nvim_get_option_value('follow', {}))
       feed('j') -- No follow: nothing converges or dedupes.
-      eq(2, ncursors())
       eq({ { 0, 1 }, { 1, 1 } }, anchors())
+      -- Partial-range clear does not end the mc-session; the remaining cursors keep "q=".
+      clear_cursors()
+      cursors({ 'aaa', 'bbb', 'ccc' }) -- Cursors on lines 1-2, primary on line 3.
+      feed('q=')
+      n.exec_lua(
+        [[vim.api.nvim_buf_clear_namespace(0, vim.api.nvim_create_namespace('nvim.multicursor'), 0, 1)]]
+      )
+      eq(1, ncursors()) -- Cursor 1 is gone, cursor 2 still exists.
+      feed('l')
+      eq({ { 1, 1 } }, anchors()) -- Still in follow-mode.
     end)
 
     it('follows a mapping that moves the cursor via API (no motion key) #41646', function()
@@ -2683,6 +3206,10 @@ describe('multicursor', function()
       eq({ 'two aa bb', 'four cc dd' }, get_lines())
       -- With mcursors: still exactly one CmdAtom event; cascade replays do not emit CmdAtoms.
       eq(1, #atoms())
+      -- Operator + insert mapping: also one unit.
+      command('nnoremap ,x dwiFOO <esc>')
+      feed(',x')
+      eq({ 'FOO aa bb', 'FOO cc dd' }, get_lines())
     end)
 
     it('mapping with edits and motions cascades as one unit', function()
@@ -2695,31 +3222,21 @@ describe('multicursor', function()
       -- The mapping is the atom: exactly one CmdAtom event. Never re-resolved.
       local evs = atoms()
       eq(1, #evs)
-      eq({ type = 'mapping', lhs = 'gj', keys = k('1i<Esc>i<NL><Esc>k$'), changed = true }, {
-        type = evs[1].type,
-        lhs = evs[1].lhs,
-        keys = evs[1].keys,
-        changed = evs[1].changed,
-      })
+      eq_partial(
+        { type = 'mapping', lhs = 'gj', keys = k('1i<Esc>i<NL><Esc>k$'), changed = true },
+        evs[1]
+      )
       -- `atoms` is non-empty iff the atom is a composite of more than one command;
-      eq({
+      eq_partial({
         -- Spans display as "insert" (cascade-internal type).
         { type = 'insert', keys = k('1i<Esc>') },
         { type = 'insert', keys = k('i<NL><Esc>') },
-        { type = 'motion', keys = 'k' },
+        { type = 'motion', keys = 'k', cmd = 'k', changed = false },
         { type = 'motion', keys = '$' },
-      }, subatoms(evs[1], 'type', 'keys'))
-      eq({ 'k', false }, { evs[1].atoms[3].cmd, evs[1].atoms[3].changed })
+      }, evs[1].atoms)
       -- The mapping's motions (k$) cascade too, even without "q=", because the mapping edits.
       feed('x')
       eq({ 'aaa', 'bbb', 'ccc', 'ddd', 'eee', 'fff' }, get_lines())
-    end)
-
-    it('operator + insert mapping cascades as one unit', function()
-      command('nnoremap ,x dwiFOO <esc>')
-      cursors({ 'one two', 'three four' }, 'Qj')
-      feed(',x')
-      eq({ 'FOO two', 'FOO four' }, get_lines())
     end)
 
     it('live insert cascade emits one whole-session atom', function()
@@ -2736,11 +3253,7 @@ describe('multicursor', function()
       feed('<Esc>')
       local evs = atoms()
       eq(1, #evs)
-      eq({ type = 'insert', text = 'XY', keys = k('1iXY<Esc>') }, {
-        type = evs[#evs].type,
-        text = evs[#evs].text,
-        keys = evs[#evs].keys,
-      })
+      eq_partial({ type = 'insert', text = 'XY', keys = k('1iXY<Esc>') }, evs[#evs])
       -- Session marks (preview regions, trackers) do not leak: a second session adds none.
       local function session_marks()
         return n.exec_lua([[
@@ -2786,6 +3299,22 @@ describe('multicursor', function()
       eq(1, api.nvim_get_var('il'))
       eq(2, api.nvim_get_var('tci')) -- Once per typed char, not per cursor.
       eq(1, api.nvim_get_var('tc')) -- Once for the whole session.
+      -- An edit by TextChangedI (autopair) is part of the change it reacted to.
+      n.exec_lua(function()
+        vim.api.nvim_create_autocmd('TextChangedI', {
+          callback = function()
+            if vim.api.nvim_get_current_line():sub(-1) == '(' then
+              vim.api.nvim_put({ ')' }, 'c', false, false)
+            end
+          end,
+        })
+      end)
+      command('let g:tci = 0')
+      feed('A(')
+      n.poke_eventloop()
+      n.poke_eventloop()
+      eq({ 'XYaaa()', 'XYbbb()' }, get_lines())
+      eq(1, api.nvim_get_var('tci'))
     end)
 
     it('InsertCharPre fires once per typed char, result applies everywhere', function()
@@ -2799,9 +3328,7 @@ describe('multicursor', function()
 
     it('TextYankPost fires per cursor with per-cursor contents', function()
       command('let g:yanks = []')
-      command(
-        'autocmd TextYankPost * let g:yanks += [[v:event.regcontents, luaeval("vim.api.nvim__mcursor_cascading()")]]'
-      )
+      command('autocmd TextYankPost * let g:yanks += [[v:event.regcontents, v:cascading]]')
       cursors({ 'aaa', 'bbb' }, 'Qj')
       feed('yy')
       -- The primary's own yank fires first and is not a replay.
@@ -2821,12 +3348,6 @@ describe('multicursor', function()
       clear_cursors() -- Exit: concat, in document-order (not yank-order).
       eq('foo\nbar\nbaz\n', fn.getreg('"'))
       eq('V', fn.getregtype('"')) -- Linewise.
-    end)
-
-    it('regular yank (no multicursor)', function()
-      fn.setline(1, { 'hello' })
-      feed('gg0yiw')
-      eq('hello', fn.getreg('"'))
     end)
 
     it('a named register concatenates, an untouched one is preserved', function()
@@ -2863,6 +3384,12 @@ describe('multicursor', function()
       end
       -- The primary's line actually wrapped.
       eq(true, #lines > 2)
+      -- Per cursor, also if InsertLeavePre moved the cursor (after capture ended).
+      command('autocmd InsertLeavePre * call cursor(line("."), 1)')
+      clear_cursors()
+      cursors({ 'bbbbbb', 'a' }, 'Qj')
+      feed('Axx yy<Esc>')
+      eq({ 'bbbbbbxx', 'yy', 'axx yy' }, get_lines())
     end)
   end)
 
@@ -2961,14 +3488,14 @@ describe('multicursor', function()
       cursors({ 'aaa', 'bbb', 'ccc' }, 'QjQ')
       feed('jx')
       eq({ 'aa', 'bb', 'cc' }, get_lines())
-      feed('u')
-      eq({ 'aaa', 'bbb', 'ccc' }, get_lines())
-      feed('<C-r>')
-      eq({ 'aa', 'bb', 'cc' }, get_lines())
-      feed('u')
-      eq({ 'aaa', 'bbb', 'ccc' }, get_lines())
-      feed('<C-r>')
-      eq({ 'aa', 'bb', 'cc' }, get_lines())
+      for _ = 1, 2 do
+        feed('u')
+        eq({ 'aaa', 'bbb', 'ccc' }, get_lines())
+        eq({ { 0, 0 }, { 1, 0 } }, anchors())
+        feed('<C-r>')
+        eq({ 'aa', 'bb', 'cc' }, get_lines())
+        eq({ { 0, 0 }, { 1, 0 } }, anchors())
+      end
     end)
 
     it('undo steps across the mc-enter boundary', function()
@@ -2984,18 +3511,6 @@ describe('multicursor', function()
       eq({ 'xx', 'yyy' }, get_lines())
       feed('u')
       eq({ 'xxx', 'yyy' }, get_lines())
-    end)
-
-    it('u after a line-inserting cascade restores every cursor position', function()
-      -- "o" shifts the other cursors' lines; undo must move them all back
-      -- (cursor extmarks restore on undo).
-      cursors({ 'aaa', 'bbb', 'ccc' })
-      feed('oX<Esc>')
-      eq({ 'aaa', 'X', 'bbb', 'X', 'ccc', 'X' }, get_lines())
-      feed('u')
-      eq({ 'aaa', 'bbb', 'ccc' }, get_lines())
-      feed('x')
-      eq({ 'aa', 'bb', 'cc' }, get_lines())
     end)
 
     it('one u/CTRL-R reverts a whole macro (@q) cascade', function()
@@ -3194,7 +3709,6 @@ describe('multicursor', function()
 
   describe("'operatorfunc' (g@)", function()
     it('VISUAL-mode surround ("S") cascades', function()
-      pending('visual ":" LHS-replay: the visual selection differs per cursor; TODO')
       -- Minimal vim-surround "S": VSurround is an Ex command plus a getchar()
       -- payload: `:<C-U>call <SID>opfunc(visualmode(),...)<CR>` + the wrap char.
       n.exec([=[
@@ -3278,28 +3792,29 @@ describe('multicursor', function()
       eq(6, fn.col('.'))
       -- Exactly one type=operator atom.
       eq(1, #atoms())
-      eq({
+      eq_partial({
         type = 'operator',
         keys = 'g@il',
         lhs = 'gmil',
         operator = 'g@',
         changed = false,
         moved = true,
-      }, t.pick(atom_last(), 'type', 'keys', 'lhs', 'operator', 'changed', 'moved'))
+      }, atom_last())
     end)
 
     it('cursors placed inside the opfunc are live for the next typed cascade', function()
-      -- Occurrence-operator pattern (vim-mode-plus "co{motion}", issue #21334): the
-      -- 'operatorfunc' places a cursor at each occurrence of the word within the motion, then
-      -- a following typed edit cascades to all of them. Pins that nvim_mcursor() called from
-      -- WITHIN an opfunc yields cursors the next command cascades to (the g@ itself has no
-      -- effect, so it does not cascade and the placed cursors survive, like |v_Q| placement).
+      -- Occurrence-operator pattern (vim-mode-plus "co{motion}", issue #21334): the 'operatorfunc'
+      -- places a cursor at each occurrence of the word within the motion, then a following typed
+      -- edit cascades to all of them. Rule: extmarks added from WITHIN an opfunc yield cursors the
+      -- next command cascades to (the g@ itself does not cascade: adding cursors is a global op,
+      -- like |v_Q| placement).
       n.exec_lua([==[
         _G.occur_opfunc = function()
           local ms = vim.fn.matchbufline('%', _G.occur_pat, vim.fn.line("'["), vim.fn.line("']"))
           vim.api.nvim_win_set_cursor(0, { ms[1].lnum, ms[1].byteidx })
+          local ns = vim.api.nvim_create_namespace('nvim.multicursor')
           for i = 2, #ms do
-            vim.api.nvim_mcursor(0, { ms[i].lnum, ms[i].byteidx })
+            vim.api.nvim_buf_set_extmark(0, ns, ms[i].lnum - 1, ms[i].byteidx, {})
           end
         end
         vim.keymap.set('n', 'co', function()
@@ -3315,61 +3830,9 @@ describe('multicursor', function()
       feed('ciwWORD<Esc>') -- a typed edit cascades to the opfunc-placed cursors
       eq({ 'WORD a WORD', 'b WORD c' }, get_lines())
     end)
-
-    it(
-      'payload mapping (":call" + getchar, like vim-surround "ds") cascades via LHS-replay',
-      function()
-        -- A mapping whose edit is done through :normal is invisible to atom
-        -- capture (decide-once sees nothing). It cascades by re-running the
-        -- mapping (LHS + the getchar()'d target) at each cursor: LHS-replay.
-        n.exec(t_atom.delsurround_vim)
-        fn.setline(1, { 'a (one)', 'b (two)', 'c (three)' })
-        feed('gg0f(Qj0f(Qj0f(')
-        atoms_start()
-        feed('ds)') -- ")" is the getchar()'d payload
-        eq({ 'a one', 'b two', 'c three' }, get_lines())
-        -- The emitted atom carries the resolution plus the getchar()'d payload; the cascade
-        -- itself re-runs `lhs` (the edit is invisible, so nothing was queued for it).
-        local ev = atoms()[#atoms()]
-        eq({ lhs = 'ds)', keys = ':call DelSurround()\n)' }, { lhs = ev.lhs, keys = ev.keys })
-
-        -- Same for a mapping that produces NO capturable keys at all (kKeyOpaque):
-        -- "<Cmd>" (K_COMMAND) and a Lua callback (K_LUA). Both are real user
-        -- keystrokes, so their edit is a mapping edit and cascades by LHS-replay.
-        command('nnoremap <F3> <Cmd>normal! x<CR>')
-        n.exec_lua([[vim.keymap.set('n', '<F4>', function() vim.cmd('normal! x') end)]])
-        for _, lhs in ipairs({ '<F3>', '<F4>' }) do
-          clear_cursors()
-          fn.setline(1, { 'aaa', 'bbb', 'ccc' })
-          feed('gg0QjQj')
-          feed(lhs)
-          eq({ 'aa', 'bb', 'cc' }, get_lines())
-        end
-
-        -- Op-pending payload mapping (vim-sneak :omap) cascades by `keys`.
-        n.exec(t_atom.minisneak_vim)
-        clear_cursors()
-        fn.setline(1, { 'aa (x) here', 'bb (y) here', 'cc (z) here' })
-        feed('gg0QjQj')
-        feed('dzhe')
-        eq({ 'here', 'here', 'here' }, get_lines())
-
-        -- Lua :omap textobject (starts Visual mode, |omap-info|) cascades by `keys` too. #41482
-        n.exec_lua([[
-          vim.keymap.set('o', 'gt', function()
-            vim.cmd('normal! viw')
-          end)
-        ]])
-        clear_cursors()
-        fn.setline(1, { 'aaa xxx', 'bbb yyy', 'ccc zzz' })
-        feed('gg0wQj0wQj0w')
-        feed('dgt')
-        eq({ 'aaa ', 'bbb ', 'ccc ' }, get_lines())
-      end
-    )
   end)
 
-  describe(']C and [C', function()
+  describe(']C [C', function()
     local function cur()
       return { fn.line('.'), fn.col('.') - 1 }
     end
@@ -3387,7 +3850,7 @@ describe('multicursor', function()
       end
       fn.setline(1, lines)
       feed('gg0Q')
-      api.nvim_mcursor(0, { 30, 0 })
+      add_cursor(0, { 30, 0 })
       feed(']C') -- jump to line 30: the viewport must follow
       eq(30, fn.line('.'))
       screen:expect({ any = 'ine 30' }) -- ("l" is under the painted cursor cell)
@@ -3411,8 +3874,10 @@ describe('multicursor', function()
       eq({ { 0, 0 } }, anchors())
       -- |mcursor-examples| mapping: ]C lays an egg before jumping.
       n.exec_lua([[
+        local ns = vim.api.nvim_create_namespace('nvim.multicursor')
         vim.keymap.set('n', ']C', function()
-          vim.api.nvim_mcursor(0, vim.api.nvim_win_get_cursor(0))
+          local row, col = vim.pos.cursor(0):to_extmark()
+          vim.api.nvim_buf_set_extmark(0, ns, row, col, {})
           vim.cmd('normal! ]C')
         end)
       ]])
@@ -3439,6 +3904,37 @@ describe('multicursor', function()
       eq(0, fn.assert_beeps('normal! ]C'))
       eq({ 1, 0 }, cur())
     end)
+
+    it('without a session, jumps to last-session cursors #42166', function()
+      cursors({ 'aaa bbb', 'ccc ddd', 'eee fff' }, 'wQjQj')
+      clear_cursors()
+      feed('gg0]C')
+      eq({ 1, 4 }, cur())
+      feed(']C')
+      eq({ 2, 4 }, cur())
+      feed(']C') -- The previous primary-cursor position.
+      eq({ 3, 4 }, cur())
+      feed(']C') -- wraps
+      eq({ 1, 4 }, cur())
+      feed('[C') -- wraps
+      eq({ 3, 4 }, cur())
+      eq(0, ncursors()) -- Does not start a session.
+      -- Works as an operator motion (no cascade).
+      feed('gg0d]C')
+      eq({ 'bbb', 'ccc ddd', 'eee fff' }, get_lines())
+      -- Still not an operator motion during a session.
+      feed('Q')
+      eq(0, fn.assert_beeps('normal! d]C'))
+      eq({ 'bbb', 'ccc ddd', 'eee fff' }, get_lines())
+    end)
+
+    it('without a session, skips a duplicate last-session primary-cursor position', function()
+      cursors({ 'aaa', 'bbb', 'ccc' }, 'QjQ') -- The primary shares line 2 with a cursor.
+      clear_cursors()
+      feed('G0')
+      feed('3]C') -- 2 positions (not 3): wraps around to line 1
+      eq({ 1, 0 }, cur())
+    end)
   end)
 
   describe('treesitter', function()
@@ -3457,7 +3953,7 @@ describe('multicursor', function()
       screen:expect([[
         foo(one, {17:two})                 |
         bar(three, {17:four})              |
-        baz(five, {17:si}^x)                |
+        baz(five, {17:si^x})                |
         {1:~                             }|*2
         {5:-- VISUAL --}                  |
       ]])
@@ -3465,7 +3961,7 @@ describe('multicursor', function()
       screen:expect([[
         foo{17:(one, two)}                 |
         bar{17:(three, four)}              |
-        baz{17:(five, six}^)                |
+        baz{17:(five, six^)}                |
         {1:~                             }|*2
         {5:-- VISUAL --}                  |
       ]])
@@ -3528,33 +4024,7 @@ describe('multicursor', function()
   end)
 
   describe('clipboard', function()
-    it("does not crash after jumping to an empty line with 'clipboard'", function()
-      n.exec_lua([[
-        _G.content = {}
-        vim.g.clipboard = {
-          name = 'test',
-          copy = {
-            ['+'] = function(lines)
-              _G.content = lines
-            end,
-          },
-          paste = {
-            ['+'] = function()
-              return _G.content
-            end,
-          },
-        }
-        vim.o.clipboard = 'unnamedplus'
-      ]])
-      cursors({ '', 'aa' }, 'QjQ') -- Cursors on both lines, primary on the non-empty line.
-      feed(']C') -- Make the empty-line cursor primary.
-      feed('C')
-      n.assert_alive()
-      feed('<Esc>')
-      eq({ '', '' }, get_lines())
-    end)
-
-    it('clipboard: implicit clipboard=unnamed[plus], explicit "+', function()
+    local function fake_clipboard_provider()
       n.exec_lua([[
         _G.copies, _G.pastes = 0, 0
         _G.content = {}
@@ -3574,6 +4044,22 @@ describe('multicursor', function()
           },
         }
       ]])
+    end
+
+    it('clipboard=unnamedplus: no crash after jumping to an empty line', function()
+      fake_clipboard_provider()
+      command('set clipboard=unnamedplus')
+      cursors({ '', 'aa' }, 'QjQ') -- Cursors on both lines, primary on the non-empty line.
+      feed(']C') -- Make the empty-line cursor primary.
+      feed('C')
+      n.assert_alive()
+      feed('<Esc>')
+      eq({ '', '' }, get_lines())
+    end)
+
+    it('clipboard: implicit clipboard=unnamed[plus], explicit "+', function()
+      fake_clipboard_provider()
+
       local function provider()
         return n.exec_lua('return { _G.copies, _G.pastes, _G.content }')
       end
@@ -3629,40 +4115,29 @@ describe('multicursor', function()
       })
     end)
 
-    it('showcmd area shows the cursor count ("N×")', function()
-      local screen = Screen.new(30, 5)
-      command('set showcmd') -- the test env defaults to 'noshowcmd'
-      cursors({ 'aaa', 'bbb', 'ccc' }, 'Q')
-      screen:expect({ any = '1×' })
-      feed('jQ')
-      screen:expect({ any = '2×' })
-      feed('q=') -- Follow mode: "=" prefix.
-      feed('l') -- Tickle showcmd redraw.
-      screen:expect({ any = '=2×' })
-      feed('q=') -- Follow mode off.
-      feed('h') --  Tickle showcmd redraw.
-      clear_cursors() -- cleared with the cursors
-      feed('<Esc>') -- the indicator refreshes on the next command
-      screen:expect([[
-        aaa                           |
-        ^bbb                           |
-        ccc                           |
-        {1:~                             }|
-                                      |
-      ]])
-    end)
-
-    it('showcmd area shows the cursor count ("N×") with ui2', function()
-      local screen = Screen.new(30, 5)
-      command('set showcmd')
-      n.exec_lua([[require('vim._core.ui2').enable({})]])
-      cursors({ 'aaa', 'bbb', 'ccc' }, 'Q')
-      screen:expect({ any = '1×' })
-      feed('jQ')
-      screen:expect({ any = '2×' })
-      feed('q=') -- Follow mode: "=" prefix.
-      feed('l') -- Tickle showcmd redraw.
-      screen:expect({ any = '=2×' })
+    it('showcmd area shows the cursor count ("N×"), also with ui2', function()
+      local screen ---@type test.functional.ui.screen
+      for _, ui2 in ipairs({ false, true }) do
+        clear()
+        command('hi MCursor guifg=Black guibg=LightGrey')
+        screen = Screen.new(30, 5)
+        command('set showcmd') -- the test env defaults to 'noshowcmd'
+        if ui2 then
+          n.exec_lua([[require('vim._core.ui2').enable({})]])
+        end
+        cursors({ 'aaa', 'bbb', 'ccc' }, 'Q')
+        screen:expect({ any = '1×' })
+        feed('jQ')
+        screen:expect({ any = '2×' })
+        feed('q=') -- Follow mode: "=" prefix.
+        feed('l') -- Tickle showcmd redraw.
+        screen:expect({ any = '=2×' })
+        feed('q=') -- Follow mode off.
+        feed('h') --  Tickle showcmd redraw.
+        clear_cursors() -- cleared with the cursors
+        feed('<Esc>') -- the indicator refreshes on the next command
+        screen:expect({ none = '×' })
+      end
 
       -- ui2 redraws on 'showcmd', which should only update AFTER cascade, not during. #42081 #41659
       n.exec_lua(function()
@@ -3763,16 +4238,6 @@ describe('multicursor', function()
       -- g_CTRL-A inserts counter at the cursor positions.
       feed('g<C-a>')
       eq({ 'x = 15', 'y = 25' }, get_lines())
-    end)
-
-    it('o with primary cursor BETWEEN the other cursors', function()
-      -- The primary's own line-insert shifts the other cursors' extmarks BEFORE the replays.
-      fn.setline(1, { 'aaa', 'bbb', 'ccc' })
-      api.nvim_mcursor(0, { 1, 0 })
-      api.nvim_mcursor(0, { 3, 0 })
-      api.nvim_win_set_cursor(0, { 2, 0 })
-      feed('oX<Esc>')
-      eq({ 'aaa', 'X', 'bbb', 'X', 'ccc', 'X' }, get_lines())
     end)
 
     it('typeahead behind the cascade-triggering key is not consumed by replays', function()
@@ -3949,5 +4414,33 @@ describe('multicursor', function()
       feed('x') -- User input, cascades.
       eq({ 'aa', 'b' }, get_lines())
     end)
+  end)
+
+  it('vim.on_key() sees replayed keys (v:cascading), not internal keys', function()
+    cursors({ 'aaa', 'bbb', 'ccc' })
+    n.exec_lua(function()
+      _G.keys = { [true] = {}, [false] = {} }
+      vim.on_key(function(key)
+        table.insert(_G.keys[vim.v.cascading], key)
+      end)
+    end)
+    local function keys(cascading)
+      return n.exec_lua(function(c)
+        return table.concat(_G.keys[c])
+      end, cascading)
+    end
+    -- Not the Visual preview (fake selections) at the cursors.
+    feed('viw')
+    eq('viw', keys(false))
+    eq('', keys(true))
+    feed('d')
+    eq({ '', '', '' }, get_lines())
+    eq('viwd', keys(false))
+    eq('viwdviwd', keys(true))
+    -- Nor the "zq" steps.
+    api.nvim_buf_set_lines(0, 0, -1, true, { 'aa bb cc' })
+    clear_cursors()
+    feed('0zqw')
+    eq('viwd0zqw', keys(false))
   end)
 end)

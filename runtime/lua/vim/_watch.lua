@@ -1,7 +1,9 @@
 local uv = vim.uv
 local log = vim.log.new({ name = 'nvim-watch' })
+local is_win = vim.fn.has('win32') == 1
 
 local M = {}
+local poll_ms = 1000 --- Interval (ms) between stats of a polled file.
 
 --- @enum vim._watch.FileChangeType
 --- Types of events watchers will emit.
@@ -47,14 +49,30 @@ M.FileChangeType = {
 --- @field pattern? vim._watch.Filter Matches full paths; nil matches everything.
 --- @field events? vim._watch.FileChangeType[] Defaults to all event types.
 
---- @class (private) vim._watch.BackendOpts : vim._watch.watch.Opts
---- @field include_pattern? vim.lpeg.Pattern
---- @field exclude_pattern? vim.lpeg.Pattern
---- @field on_error fun(err: string)
+--- A path matcher and the directories that could contain matching paths.
+--- @class (internal) vim._watch.CompiledFilter
+--- @field pattern vim.lpeg.Pattern Exact matcher, used to filter events.
+--- Roots guide include traversal: keep these subtrees and their parents within the watched path.
+--- Nonempty roots end in '/'; an entry of '' covers any directory.
+--- @field roots string[]
 
---- @alias vim._watch.Backend fun(path: string, opts: vim._watch.BackendOpts, callback: vim._watch.Callback): (fun())?
+--- @class (internal) vim._watch.BackendOpts
+--- @field include vim._watch.CompiledFilter
+--- @field exclude? vim._watch.CompiledFilter
+--- @field matches? fun(path: string): boolean
+--- @field debounce? integer
+--- @field uvflags? uv.fs_event_start.flags
+--- @field on_error fun(err: string, path?: string)
+
+--- @alias vim._watch.Backend fun(path: string, opts: vim._watch.BackendOpts, callback: vim._watch.Callback): fun()?
+
+--- @class (private) vim._watch.CompiledRule
+--- @field pattern vim.lpeg.Pattern
+--- @field events? vim._watch.FileChangeType[]
 
 --- @class (private) vim._watch.Subscriber
+--- @field pattern vim.lpeg.Pattern Include filter intersected with all rule patterns.
+--- @field rules vim._watch.CompiledRule[]
 --- @field callback vim._watch.Callback
 --- @field on_error fun(err: string)
 
@@ -82,15 +100,43 @@ function M.active()
   return active
 end
 
+--- Removes duplicate roots and roots covered by a parent, without changing any matchers.
+--- For example, { '/src/lib/', '/src/', '/src/' } becomes { '/src/' }.
+--- @param roots string[] Compacted in place.
+--- @return string[]
+local function minimize_roots(roots)
+  table.sort(roots)
+  local count = 0
+  for _, root in ipairs(roots) do
+    -- Nonempty roots end in '/', so '/src/' cannot cover '/src2/'.
+    if count == 0 or not vim.startswith(root, assert(roots[count])) then
+      count = count + 1
+      roots[count] = root
+    end
+  end
+  for i = #roots, count + 1, -1 do
+    roots[i] = nil
+  end
+  return roots
+end
+
+--- Compiles a filter, keeping its path matcher and directory roots together.
+--- For example, '/src/**/*.lua' has roots { '/src/' }.
+--- Roots guide directory traversal; the pattern decides which events to report.
+---
 --- An omitted filter matches everything; invalid or empty filters return nil.
+--- Invalid globs are reported to on_error and skipped.
+---
 --- @param filter vim._watch.Filter?
 --- @param on_error fun(err: string)
---- @return vim.lpeg.Pattern?
+--- @return vim._watch.CompiledFilter?
 local function compile(filter, on_error)
   if filter == nil then
-    return vim.lpeg.P(true)
+    return { pattern = vim.lpeg.P(true), roots = { '' } }
   elseif type(filter) == 'userdata' then
-    return filter --[[@as vim.lpeg.Pattern]]
+    -- Arbitrary LPeg filters cannot be inspected to restrict directory coverage.
+    --- @cast filter vim.lpeg.Pattern
+    return { pattern = filter, roots = { '' } }
   elseif type(filter) == 'string' then
     local ok, pattern = pcall(vim.glob.to_lpeg, filter)
     if not ok then
@@ -98,31 +144,63 @@ local function compile(filter, on_error)
       return nil
     end
 
-    return pattern
+    return { pattern = pattern, roots = { vim.glob._get_base(filter) } }
   end
 
   local pattern --- @type vim.lpeg.Pattern?
+  local roots = {} --- @type string[]
 
   for _, item in ipairs(filter) do
-    local p = compile(item, on_error)
-    if p then
-      pattern = pattern and pattern + p or p
+    local compiled = compile(item, on_error)
+    if compiled then
+      pattern = pattern and pattern + compiled.pattern or compiled.pattern
+      vim.list_extend(roots, compiled.roots)
     end
   end
 
-  return pattern
+  return pattern and { pattern = pattern, roots = minimize_roots(roots) } or nil
 end
 
+--- Builds a filter that only matches paths accepted by both inputs.
+--- Examples:
+--- - Roots '/src/' and '/src/lib/' give '/src/lib/'.
+--- - Roots '/src/' and '/test/' give no roots because they do not overlap.
+--- @param a vim._watch.CompiledFilter
+--- @param b vim._watch.CompiledFilter
+--- @return vim._watch.CompiledFilter
+local function intersect(a, b)
+  local roots = {} --- @type string[]
+  for _, root in ipairs(a.roots) do
+    for _, other in ipairs(b.roots) do
+      -- Nonempty roots end in '/', so startswith cannot confuse '/src/' with '/src2/'.
+      if vim.startswith(root, other) then
+        roots[#roots + 1] = root
+      elseif vim.startswith(other, root) then
+        roots[#roots + 1] = other
+      end
+    end
+  end
+
+  return {
+    -- Both filters must match from the beginning of the full path.
+    -- EmmyLua does not infer the LPeg length operator's result type.
+    pattern = (#a.pattern * b.pattern) --[[@as vim.lpeg.Pattern]],
+    roots = minimize_roots(roots),
+  }
+end
+
+--- Calls notify for each subscriber present when dispatch starts, unless
+--- cancelled before its turn. New subscribers wait for the next dispatch.
+--- Raises the first error after notifying the others.
 --- @param entry vim._watch.Shared
---- @param method 'callback'|'on_error'
---- @param ... any
-local function emit(entry, method, ...)
+--- @param notify fun(subscriber: vim._watch.Subscriber)
+local function dispatch(entry, notify)
   local first_error
 
   -- Callbacks can subscribe or cancel other subscriptions while handling an event.
   for _, subscriber in ipairs(vim.tbl_keys(entry.subscribers)) do
     if entry.subscribers[subscriber] then
-      local ok, err = pcall(subscriber[method], ...)
+      local ok, err = pcall(notify, subscriber)
       if not ok then
         first_error = first_error or tostring(err)
       end
@@ -139,35 +217,49 @@ end
 --- @param path string
 --- @param opts vim._watch.watch.Opts
 --- @param rules {pattern: vim._watch.Filter?, events: vim._watch.FileChangeType[]?}[]
---- @param subscriber vim._watch.Subscriber
+--- @param handlers {callback: vim._watch.Callback, on_error: fun(err: string)}
 --- @return fun()
-local function subscribe(name, backend, path, opts, rules, subscriber)
+local function subscribe(name, backend, path, opts, rules, handlers)
   local key = {
     include_pattern = opts.include_pattern,
     exclude_pattern = opts.exclude_pattern,
     debounce = name == 'watchdirs' and (opts.debounce or 500) or nil,
     uvflags = name == 'watch' and (opts.uvflags or {}) or nil,
-    rules = rules,
+    -- watchdirs() set up for src/** can leave tests/ unwatched. Reusing that backend
+    -- for tests/** would miss its events, so keep rules in the sharing key.
+    -- watch() uses the same OS watch regardless of glob rules and can share it.
+    rules = name ~= 'watch' and rules or nil,
   }
 
   -- Validate every subscription, even when reusing a backend. Invalid globs do not mean the
   -- backend has failed, and each subscriber should receive its own diagnostics.
-  local include_pattern = compile(key.include_pattern, subscriber.on_error)
-  local exclude_pattern = key.exclude_pattern and compile(key.exclude_pattern, subscriber.on_error)
-  local compiled = {} --- @type {pattern: vim.lpeg.Pattern, events: vim._watch.FileChangeType[]?}[]
-  local include = vim.lpeg.P(false)
+  local include = compile(key.include_pattern, handlers.on_error)
+  local exclude = key.exclude_pattern and compile(key.exclude_pattern, handlers.on_error)
+  local compiled = {} --- @type vim._watch.CompiledRule[]
+  local combined = { pattern = vim.lpeg.P(false), roots = {} } --- @type vim._watch.CompiledFilter
 
-  for _, rule in ipairs(key.rules) do
-    local pattern = compile(rule.pattern, subscriber.on_error)
-    if pattern then
-      compiled[#compiled + 1] = { pattern = pattern, events = rule.events }
-      include = include + pattern
+  for _, rule in ipairs(rules) do
+    local filter = compile(rule.pattern, handlers.on_error)
+    if filter then
+      compiled[#compiled + 1] = { pattern = filter.pattern, events = rule.events }
+      combined.pattern = combined.pattern + filter.pattern
+      vim.list_extend(combined.roots, filter.roots)
     end
   end
 
-  if not include_pattern or #compiled == 0 then
+  if not include or #compiled == 0 then
     return function() end
   end
+
+  local filter = intersect(include, combined)
+
+  --- @type vim._watch.Subscriber
+  local subscriber = {
+    pattern = filter.pattern,
+    rules = compiled,
+    callback = handlers.callback,
+    on_error = handlers.on_error,
+  }
 
   local stat = uv.fs_stat(path)
   local entry --- @type vim._watch.Shared?
@@ -195,27 +287,43 @@ local function subscribe(name, backend, path, opts, rules, subscriber)
     local backend_opts = {
       debounce = key.debounce,
       uvflags = key.uvflags,
-      -- Both filters must match from the beginning of the full path.
-      -- EmmyLua does not infer the LPeg length operator's result type.
-      ---@diagnostic disable-next-line: assign-type-mismatch
-      include_pattern = #include_pattern * include,
-      exclude_pattern = exclude_pattern,
-      on_error = function(err)
-        entry.failed = true
-        emit(entry, 'on_error', err)
+      include = name == 'watch' and include or filter,
+      exclude = exclude,
+      on_error = function(err, fullpath)
+        if not fullpath then
+          entry.failed = true
+        end
+        dispatch(entry, function(s)
+          if not fullpath or s.pattern:match(fullpath) ~= nil then
+            s.on_error(err)
+          end
+        end)
       end,
     }
 
-    entry.cancel = backend(path, backend_opts, function(fullpath, change_type)
-      for _, rule in ipairs(compiled) do
-        if
-          rule.pattern:match(fullpath) ~= nil
-          and (not rule.events or vim.list_contains(rule.events, change_type))
-        then
-          emit(entry, 'callback', fullpath, change_type)
-          return
+    if name == 'watch' then
+      backend_opts.matches = function(fullpath)
+        for s in pairs(entry.subscribers) do
+          if s.pattern:match(fullpath) ~= nil then
+            return true
+          end
         end
+        return false
       end
+    end
+
+    entry.cancel = backend(path, backend_opts, function(fullpath, change_type)
+      dispatch(entry, function(s)
+        for _, rule in ipairs(s.rules) do
+          if
+            rule.pattern:match(fullpath) ~= nil
+            and (not rule.events or vim.list_contains(rule.events, change_type))
+          then
+            s.callback(fullpath, change_type)
+            return
+          end
+        end
+      end)
     end)
 
     if not entry.cancel then
@@ -245,8 +353,11 @@ local function subscribe(name, backend, path, opts, rules, subscriber)
   end
 end
 
---- Compatible calls share a backend until their last subscription is cancelled. Glob descriptions
---- are compared by value, LPeg patterns by identity. Failed or replaced roots are never reused.
+--- Compatible calls share a backend until their last subscription is cancelled.
+--- watch() subscriptions can share a backend with different rules.
+--- watchdirs() and inotify() subscriptions need matching rules.
+--- Comparisons match globs by value and LPeg patterns by identity.
+--- Failed or replaced roots are never reused.
 --- @param name 'watch'|'watchdirs'|'inotify'
 --- @param backend vim._watch.Backend
 --- @param path string|vim._watch.Rule[]
@@ -303,38 +414,69 @@ local function start_watch(name, backend, path, opts, callback)
 end
 
 --- Decides if `path` should be skipped.
----
 --- @param path string
 --- @param opts vim._watch.BackendOpts
---- @param directory? boolean Ignore include_pattern when traversing directories.
-local function skip(path, opts, directory)
-  if not directory and opts.include_pattern and opts.include_pattern:match(path) == nil then
-    return true
-  end
-
-  if opts.exclude_pattern and opts.exclude_pattern:match(path) ~= nil then
-    return true
-  end
-
-  return false
+local function skip(path, opts)
+  return opts.include.pattern:match(path) == nil
+    or (opts.exclude ~= nil and opts.exclude.pattern:match(path) ~= nil)
 end
 
---- Initializes and starts a |uv_fs_event_t|
+--- Windows watch() alternative, using an "active" `uv_fs_poll_t`, as opposed to "passive"
+--- `uv_fs_event_t`. Avoids an open handle between `poll_ms` intervals, so ancestors of the parent
+--- dir can be renamed. #43106
+---
+--- @param path string File to poll.
+--- @param opts vim._watch.BackendOpts
+--- @param callback vim._watch.Callback
+--- @return fun()? cancel Stops polling; nil if startup failed.
+local function watch_poll(path, opts, callback)
+  local handle = assert(uv.new_fs_poll())
+  local _, start_err = handle:start(path, poll_ms, function(err, prev, curr)
+    if skip(path, opts) or (opts.matches and not opts.matches(path)) then
+      return
+    elseif err and err ~= 'ENOENT' then
+      return opts.on_error(err, path)
+    end
+    local T = M.FileChangeType
+    -- New inode: a new file replaced `path` (e.g. atomic save).
+    callback(path, err and T.Deleted or prev.ino ~= curr.ino and T.Created or T.Changed)
+  end)
+
+  if start_err then
+    handle:close()
+    opts.on_error(start_err)
+    return nil
+  end
+
+  return function()
+    handle:close()
+  end
+end
+
+--- Starts a `uv_fs_event_t` watch, or (Windows) a `uv_fs_poll_t` poll if `path` is a file.
 ---
 --- @param path string The path to watch
---- @param opts vim._watch.BackendOpts Additional options:
+--- @param opts vim._watch.BackendOpts Options:
 ---      - uvflags (table|nil)
 ---                 Same flags as accepted by |uv.fs_event_start()|
 --- @param callback vim._watch.Callback Callback for new events
 --- @return fun()? cancel Stops the watcher; nil if startup failed.
 local function watch(path, opts, callback)
+  local stat = uv.fs_stat(path)
+  local watching_dir = (stat or {}).type == 'directory'
+  if is_win and stat and not watching_dir then
+    -- Windows: active poll, to avoid open handle. #43106
+    return watch_poll(path, opts, callback)
+  end
+
   local on_error = opts.on_error
   local handle = assert(uv.new_fs_event())
 
-  local watching_dir = (uv.fs_stat(path) or {}).type == 'directory'
-
   local _, start_err = handle:start(path, opts.uvflags or {}, function(err, filename, events)
     if err then
+      -- libuv may repeat a persistent error on every loop iteration, e.g. EPERM on Windows after
+      -- the parent directory of a watched file is deleted (libuv#5399).
+      handle:stop()
       return on_error(err)
     end
     local fullpath = path
@@ -342,7 +484,7 @@ local function watch(path, opts, callback)
       fullpath = vim.fs.normalize(vim.fs.joinpath(fullpath, filename))
     end
 
-    if skip(fullpath, opts) then
+    if skip(fullpath, opts) or (opts.matches and not opts.matches(fullpath)) then
       return
     end
 
@@ -354,7 +496,7 @@ local function watch(path, opts, callback)
         change_type = M.FileChangeType.Deleted
       else
         if staterr then
-          return on_error(staterr)
+          return on_error(staterr, fullpath)
         end
         change_type = M.FileChangeType.Created
       end
@@ -381,167 +523,6 @@ local function watch(path, opts, callback)
   end
 end
 
---- Initializes and starts a |uv_fs_event_t| recursively watching every directory underneath the
---- directory at path.
----
---- @param path string The path to watch. Must refer to a directory.
---- @param opts vim._watch.BackendOpts Additional options
---- @param callback vim._watch.Callback Callback for new events
---- @return fun()? cancel Stops all directory watchers; nil if startup failed.
-local function watchdirs(path, opts, callback)
-  local on_error = opts.on_error
-  local debounce = opts.debounce or 500
-  local cancelled = false
-
-  ---@type table<string, uv.uv_fs_event_t> handle by fullpath
-  local handles = {}
-
-  local timer = assert(uv.new_timer())
-
-  --- Map of file path to boolean indicating if the file has been changed
-  --- at some point within the debounce cycle.
-  --- @type table<string, boolean>
-  local filechanges = {}
-
-  local process_changes --- @type fun()
-
-  --- @param filepath string
-  --- @return uv.fs_event_start.callback
-  local function create_on_change(filepath)
-    return function(err, filename, events)
-      if cancelled then
-        return
-      end
-      if err then
-        return on_error(err)
-      end
-
-      local fullpath = vim.fs.joinpath(filepath, filename)
-      if skip(fullpath, opts) then
-        -- An unmatched directory can contain matching descendants. Track its creation/deletion
-        -- even when no event for the directory itself will be reported.
-        if
-          skip(fullpath, opts, true)
-          or not events.rename
-          or (not handles[fullpath] and (uv.fs_stat(fullpath) or {}).type ~= 'directory')
-        then
-          return
-        end
-      end
-
-      if not filechanges[fullpath] then
-        filechanges[fullpath] = events.change or false
-      end
-      timer:start(debounce, 0, process_changes)
-    end
-  end
-
-  process_changes = function()
-    -- Since the callback is debounced it may have also been deleted later on
-    -- so we always need to check the existence of the file:
-    --   stat succeeds, changed=true  -> Changed
-    --   stat succeeds, changed=false -> Created
-    --   stat fails                   -> Removed
-    for fullpath, changed in pairs(filechanges) do
-      uv.fs_stat(fullpath, function(_, stat)
-        if cancelled then
-          return
-        end
-
-        ---@type vim._watch.FileChangeType
-        local change_type
-        if stat then
-          change_type = changed and M.FileChangeType.Changed or M.FileChangeType.Created
-          if stat.type == 'directory' then
-            local handle = handles[fullpath]
-            if not handle then
-              handle = assert(uv.new_fs_event())
-              handles[fullpath] = handle
-              local _, err, errname = handle:start(fullpath, {}, create_on_change(fullpath))
-              if err then
-                handle:close()
-                handles[fullpath] = nil
-                -- The directory may have disappeared since fs_stat().
-                if errname ~= 'ENOENT' then
-                  on_error(err)
-                end
-              end
-            end
-          end
-        else
-          change_type = M.FileChangeType.Deleted
-          local handle = handles[fullpath]
-          if handle then
-            if not handle:is_closing() then
-              handle:close()
-            end
-            handles[fullpath] = nil
-          end
-        end
-
-        if not skip(fullpath, opts) then
-          callback(fullpath, change_type)
-        end
-      end)
-    end
-    filechanges = {}
-  end
-
-  local root_handle = assert(uv.new_fs_event())
-  handles[path] = root_handle
-  local _, start_err = root_handle:start(path, {}, create_on_change(path))
-
-  if start_err then
-    root_handle:close()
-    timer:close()
-    on_error(start_err)
-    return nil
-  end
-
-  --- "640K ought to be enough for anyone"
-  --- Who has folders this deep?
-  local max_depth = 100
-
-  for name, type in
-    vim.fs.dir(path, {
-      depth = max_depth,
-      skip = function(dir)
-        return not opts.exclude_pattern
-          or opts.exclude_pattern:match(vim.fs.joinpath(path, dir)) == nil
-      end,
-    })
-  do
-    if type == 'directory' then
-      local filepath = vim.fs.joinpath(path, name)
-      if not skip(filepath, opts, true) then
-        local handle = assert(uv.new_fs_event())
-        handles[filepath] = handle
-        local _, err, errname = handle:start(filepath, {}, create_on_change(filepath))
-        if err then
-          handle:close()
-          handles[filepath] = nil
-          -- The directory may have disappeared since it was listed.
-          if errname ~= 'ENOENT' then
-            on_error(err)
-          end
-        end
-      end
-    end
-  end
-
-  return function()
-    cancelled = true
-    for fullpath, handle in pairs(handles) do
-      if not handle:is_closing() then
-        handle:close()
-      end
-      handles[fullpath] = nil
-    end
-    timer:stop()
-    timer:close()
-  end
-end
-
 --- @param data string
 --- @param opts vim._watch.BackendOpts
 --- @param callback vim._watch.Callback
@@ -549,7 +530,7 @@ local function on_inotifywait_output(data, opts, callback)
   local d = vim.split(data, '%s+')
 
   -- only consider the last reported event
-  local path, event, file = d[1], d[2], d[#d]
+  local path, event, file = assert(d[1]), d[2], d[#d]
   local fullpath = vim.fs.joinpath(path, file)
 
   if skip(fullpath, opts) then
@@ -657,7 +638,7 @@ end
 --- @param callback vim._watch.Callback
 --- @return fun() cancel Releases this subscription; the last cancellation stops the backend.
 function M.watchdirs(path, opts, callback)
-  return start_watch('watchdirs', watchdirs, path, opts, callback)
+  return start_watch('watchdirs', require('vim._watchdirs'), path, opts, callback)
 end
 
 --- Recursively watches directories using inotifywait. Compatible subscriptions share a process.

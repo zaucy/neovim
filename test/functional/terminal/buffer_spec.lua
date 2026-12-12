@@ -599,7 +599,7 @@ describe(':terminal buffer', function()
       api.nvim_input_mouse('right', 'release', '', 0, 1, 27)
       screen:expect([[
         rows: 6, cols: 25       │rows: 6, cols: 25        |
-        mo{108:use enabled}           │mo^u{108:se enabled}            |
+        mo{108:use enabled}           │mo{108:^use enabled}            |
         {108: }                       │{108: }                        |*3
         [Process suspended]     │[Process suspended]      |
         {5:-- VISUAL --}                                      |
@@ -995,6 +995,20 @@ describe(':terminal buffer', function()
       {5:-- TERMINAL --}                                    |
     ]])
     eq('🏴‍☠️ yarrr', api.nvim_get_current_line())
+  end)
+
+  it('[Process exited] message does not hide last line #42334', function()
+    local screen = Screen.new(50, 7)
+    local chan = api.nvim_open_term(0, {})
+    api.nvim_chan_send(chan, ('meow\r\n'):rep(10) .. 'LAST LINE')
+    fn.chanclose(chan)
+    feed('i')
+    screen:expect([[
+      meow                                              |*4
+      LAST LINE                                         |
+      ^[Terminal closed]                                 |
+      {5:-- TERMINAL --}                                    |
+    ]])
   end)
 
   it('handles split UTF-8 sequences #16245', function()

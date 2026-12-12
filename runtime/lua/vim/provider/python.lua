@@ -1,7 +1,7 @@
 local M = {}
 local min_version = '3.9'
 local s_err ---@type string?
-local s_host ---@type string?
+local s_host ---@type integer?
 
 local python_candidates = {
   'python3',
@@ -143,9 +143,12 @@ function M.call(method, args)
       vim.api.nvim_echo({ { result, 'WarningMsg' } }, true)
       return
     end
+    --- @cast result integer
     s_host = result
   end
 
+  -- Handles host requests in the caller's scope (see eval_call_provider()).
+  ---@diagnostic disable-next-line: deprecated
   return vim.fn.rpcrequest(s_host, 'python_' .. method, unpack(args))
 end
 

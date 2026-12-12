@@ -1,7 +1,6 @@
 --- @brief
 ---
---- Install, update, and delete external plugins. WARNING: It is still considered
---- experimental, yet should be stable enough for daily use.
+--- Install, update, and delete external plugins.
 ---
 ---Manages plugins only in a dedicated [vim.pack-directory]() (see |packages|):
 ---`site/pack/core/opt` subdirectory of "data" |standard-path|. Subdirectory `site` of "data"
@@ -255,18 +254,32 @@
 ---A simple example:
 ---```json
 ---{
----  "name": "best-plugin.nvim",
----  "description": "The best plugin for Neovim",
----  "engines": {
----      "nvim": ">=0.13.0",
----      "vim": ">=9.1.0"
----  },
----  "scripts": {
----    "install": "scripts/install.lua",
----    "preupdate": "scripts/preupdate.vim",
----    "update": "scripts/update.vim",
----    "preuninstall": "scripts/preuninstall.lua"
----  }
+---   "name": "best-plugin.nvim",
+---   "description": "The best plugin for Neovim",
+---   "version": "1.0.0",
+---   "engines": {
+---     "nvim": ">=0.13.0",
+---     "vim": ">=9.1.0"
+---   },
+---   "scripts": {
+---     "install": "scripts/install.lua",
+---     "preupdate": "scripts/preupdate.vim",
+---     "update": "scripts/update.vim",
+---     "preuninstall": "scripts/preuninstall.lua"
+---   },
+---   "dependencies": [
+---     {
+---       "src": "https://github.com/user/plugin1"
+---     },
+---     {
+---       "src": "https://github.com/user/plugin2",
+---       "version": ">=1.0.0"
+---     },
+---     {
+---       "src": "https://github.com/user/plugin3",
+---       "version": "'branch'"
+---     }
+---   ]
 ---}
 ---```
 
@@ -308,7 +321,7 @@ local function git_cmd(cmd, cwd)
   -- Use '-c gc.auto=0' to disable `stderr` "Auto packing..." messages
   cmd = vim.list_extend({ 'git', '-c', 'gc.auto=0' }, cmd)
   local env = vim.fn.environ() --- @type table<string,string>
-  env.GIT_DIR, env.GIT_WORK_TREE = nil, nil
+  env.GIT_DIR, env.GIT_WORK_TREE, env.GIT_INDEX_FILE = nil, nil, nil
   local sys_opts = { cwd = cwd, text = true, env = env, clear_env = true }
   local out = async.await(3, vim.system, cmd, sys_opts) --- @type vim.SystemCompleted
   async.await(1, vim.schedule)
@@ -337,7 +350,7 @@ local function git_ensure_exec()
   if not ok then
     error('No `git` executable')
   end
-  git_version = vim.version.parse(sys:wait().stdout) --[[@as vim.Version]]
+  git_version = vim.version.parse(assert(sys:wait().stdout)) --[[@as vim.Version]]
 end
 
 --- @async
@@ -571,14 +584,29 @@ local n_active_plugins = 0
 --- @field update? string Post update script.
 --- @field preuninstall? string Pre delete script.
 
+--- @class vim.pack.ManifestDependency
+--- @inlinedoc
+--- Source to install from. Must match exactly the |vim.pack.Spec| source in |vim.pack.add()|.
+--- @field src string
+--- Suggested version. If describes a version constraint, used |vim.pack.Spec| `version`
+--- should be a |vim.VersionRange| that entirely fits into the constraint.
+--- If quoted string, describes the branch/tag/commit and |vim.pack.Spec| `version`
+--- should define the string exactly.
+--- If missing, no version is suggested.
+--- @field version? string
+
 --- @class vim.pack.Manifest
 --- @field name? string Plugin name
 --- @field description? string Plugin description
+--- @field version? string Plugin version as a semver string (like "1.0.0", "0.0.1-dev").
 --- Supported engine versions. Values should be |vim.version.range()| compatible specs.
 --- @field engines? vim.pack.ManifestEngines
 --- Script locations (relative to plugin's root) to |:source| after triggering
 --- corresponding |vim.pack-events|.
 --- @field scripts? vim.pack.ManifestScripts
+--- A list of data that plugin declares as its plugin dependencies.
+--- All should be installable with |vim.pack.add()|. Each data has the following fields:
+--- @field dependencies? vim.pack.ManifestDependency[]
 
 --- @param path string
 --- @return vim.pack.Manifest?
@@ -869,7 +897,7 @@ local function checkout(p, timestamp, skip_stash)
 end
 
 --- @param plug_list vim.pack.Plug[]
---- @param confirm boolean
+--- @param confirm? boolean
 local function install_list(plug_list, confirm)
   local timestamp = get_timestamp()
   --- @async
@@ -890,7 +918,7 @@ local function install_list(plug_list, confirm)
   if not confirm or confirm_install(plug_list) then
     trigger_events(plug_list, 'PackChangedPre', 'install')
     run_list(plug_list, do_install, 'Installing plugins')
-    local installed = vim.tbl_filter(function(p) --- @param p vim.pack.Plug
+    local installed = vim.tbl_filter(function(p)
       return p.info.installed == true
     end, plug_list)
     trigger_events(installed, 'PackChanged', 'install')
@@ -945,7 +973,7 @@ local function infer_update_details(p)
   local any_version = vim.version.range('*') --[[@as vim.VersionRange]]
   local last_version = get_last_semver_tag(past_tags, any_version)
 
-  local newer_semver_tags = vim.tbl_filter(function(x) --- @param x string
+  local newer_semver_tags = vim.tbl_filter(function(x)
     return vim.version.gt(x, last_version)
   end, all_semver_tags)
 
@@ -954,7 +982,7 @@ local function infer_update_details(p)
 end
 
 --- @param plug vim.pack.Plug
---- @param load boolean|fun(plug_data: {spec: vim.pack.Spec, path: string})
+--- @param load? boolean|fun(plug_data: {spec: vim.pack.Spec, path: string})
 local function pack_add(plug, load)
   -- Add plugin only once, i.e. no overriding of spec. This allows users to put
   -- plugin first to fully control its spec.
@@ -966,7 +994,7 @@ local function pack_add(plug, load)
   active_plugins[plug.path] = { plug = plug, id = n_active_plugins }
 
   if vim.is_callable(load) then
-    ---@cast load -boolean
+    ---@cast load -boolean, -nil
     load({ spec = vim.deepcopy(plug.spec), path = plug.path })
     return
   end
@@ -1028,7 +1056,7 @@ end
 --- - Repair corrupted lock data for installed plugins.
 --- - Remove unrepairable corrupted lock data and plugins.
 --- @param confirm boolean
---- @param specs vim.pack.Spec[] Plugin specs provided by the user. Can contain
+--- @param specs (string|vim.pack.Spec)[] Plugin specs provided by the user. Can contain
 --- fields outside of what is in the lockfile to be passed down to events.
 local function lock_sync(confirm, specs)
   if type(plugin_lock.plugins) ~= 'table' then
@@ -1120,7 +1148,7 @@ local function lock_sync(confirm, specs)
 end
 
 --- @param confirm? boolean
---- @param specs? vim.pack.Spec[]
+--- @param specs? (string|vim.pack.Spec)[]
 local function lock_read(confirm, specs)
   if plugin_lock then
     return
@@ -1137,7 +1165,7 @@ local function lock_read(confirm, specs)
     plugin_lock = { plugins = {} }
   end
 
-  lock_sync(vim.nonnil(confirm, true), vim.nonnil(specs, {}))
+  lock_sync(confirm ~= false, specs or {})
 end
 
 --- @class vim.pack.keyset.add
@@ -1400,7 +1428,7 @@ local function update_list(plug_list)
   end
   run_list(plug_list, do_update, 'Applying updates')
 
-  local updated = vim.tbl_filter(function(p) --- @param p vim.pack.Plug
+  local updated = vim.tbl_filter(function(p)
     return p.info.updated == true
   end, plug_list)
   trigger_events(updated, 'PackChanged', 'update')
@@ -1503,7 +1531,7 @@ function M.update(names, opts)
 
   -- Update and show report
   if opts.force then
-    local plugs_to_update = vim.tbl_filter(function(p) --- @param p vim.pack.Plug
+    local plugs_to_update = vim.tbl_filter(function(p)
       return p.info.sha_head ~= p.info.sha_target
     end, plug_list)
     update_list(plugs_to_update)
@@ -1623,7 +1651,7 @@ end
 --- @field offline? boolean
 
 --- @param p_data_list vim.pack.PlugData[]
---- @param offline boolean
+--- @param offline? boolean
 local function add_p_data_info(p_data_list, offline)
   local funs = {} --- @type (async fun())[]
   local plug_dir = get_plug_dir()

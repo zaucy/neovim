@@ -193,7 +193,7 @@ static void set_buffer_lines(buf_T *buf, linenr_T lnum_arg, bool append, typval_
     // undone separately from what was previously inserted.
     if (u_sync_once == 2) {
       u_sync_once = 1;  // notify that u_sync() was called
-      u_sync(true);
+      u_sync(curbuf, true);
     }
 
     if (!append && lnum <= curbuf->b_ml.ml_line_count) {
@@ -252,6 +252,8 @@ void f_append(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
   const linenr_T lnum = tv_get_lnum(&argvars[0]);
   if (did_emsg == did_emsg_before) {
     set_buffer_lines(curbuf, lnum, true, &argvars[1], rettv);
+  } else {
+    rettv->vval.v_number = 1;  // FAIL
   }
 }
 
@@ -266,6 +268,8 @@ static void buf_set_append_line(typval_T *argvars, typval_T *rettv, bool append)
     const linenr_T lnum = tv_get_lnum_buf(&argvars[1], buf);
     if (did_emsg == did_emsg_before) {
       set_buffer_lines(buf, lnum, append, &argvars[2], rettv);
+    } else {
+      rettv->vval.v_number = 1;  // FAIL
     }
   }
 }
@@ -366,7 +370,6 @@ bool invoke_prompt_interrupt(void)
   }
   argv[0].v_type = VAR_UNKNOWN;
 
-  got_int = false;  // don't skip executing commands
   int ret = callback_call(&curbuf->b_prompt_interrupt, 0, argv, &rettv);
   tv_clear(&rettv);
   return ret != FAIL;
@@ -635,7 +638,7 @@ void f_deletebufline(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
   // undone separately from what was previously inserted.
   if (u_sync_once == 2) {
     u_sync_once = 1;  // notify that u_sync() was called
-    u_sync(true);
+    u_sync(curbuf, true);
   }
 
   if (u_save(first - 1, last + 1) == FAIL) {
@@ -861,6 +864,8 @@ void f_setline(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
   linenr_T lnum = tv_get_lnum(&argvars[0]);
   if (did_emsg == did_emsg_before) {
     set_buffer_lines(curbuf, lnum, false, &argvars[1], rettv);
+  } else {
+    rettv->vval.v_number = 1;  // FAIL
   }
 }
 

@@ -31,11 +31,28 @@
 
 #include "state.c.generated.h"
 
+/// Blocks until a key is typed or an event (vim.schedule(), timer, RPC request) is queued.
+///
+/// @return  true if a key is available, false if only an event is.
+static bool wait_key_or_event(void)
+{
+  ui_flush();  // Flush screen updates before blocking.
+  // Call `input_get` directly to block for events or user input without consuming anything from
+  // `os/input.c:input_buffer` or calling the mapping engine.
+  input_get(NULL, 0, -1, typebuf.tb_change_cnt, main_loop.events);
+  return input_available() || multiqueue_empty(main_loop.events);
+}
+
 void state_enter(VimState *s)
   FUNC_ATTR_NONNULL_ALL
 {
   while (true) {
+    // check() counts as waiting: it may peek for typed keys, e.g. ins_redraw().
+    const bool waiting = !s->prompt && is_safe_now();
+    const bool save_state_waiting = state_waiting;
+    state_waiting = waiting;
     int check_result = s->check ? s->check(s) : 1;
+    state_waiting = save_state_waiting;
 
     if (!check_result) {
       break;     // Terminate this state.
@@ -47,6 +64,7 @@ void state_enter(VimState *s)
     int key;
 
 getkey:
+    state_waiting = waiting;
     // Apply mappings first by calling vpeekc() directly.
     // - If vpeekc() returns non-NUL, there is a character already available for processing, so
     //   don't block for events. vgetc() may still block, in case of an incomplete UTF-8 sequence.
@@ -72,17 +90,14 @@ getkey:
         update_screen();
         setcursor();  // put cursor back where it belongs
       }
-      // Flush screen updates before blocking.
-      ui_flush();
-      // Call `input_get` directly to block for events or user input without consuming anything from
-      // `os/input.c:input_buffer` or calling the mapping engine.
-      input_get(NULL, 0, -1, typebuf.tb_change_cnt, main_loop.events);
-      // If an event was put into the queue, we send K_EVENT directly.
-      if (!input_available() && !multiqueue_empty(main_loop.events)) {
-        key = K_EVENT;
-      } else {
+      if (wait_key_or_event()) {
         goto getkey;
       }
+      key = K_EVENT;
+    }
+    state_waiting = save_state_waiting;
+    if (waiting) {
+      got_int = false;  // Absorb the interrupt (see got_int).
     }
 
     if (key == K_EVENT) {
@@ -110,7 +125,9 @@ getkey:
 ///
 /// This should be used to handle K_EVENT in states accepting input
 /// otherwise bursts of events can block break checking indefinitely.
-void state_handle_k_event(void)
+///
+/// @param prompt  Called by a prompt (see VimState.prompt).
+void state_handle_k_event(bool prompt)
 {
   while (true) {
     Event event = multiqueue_get(main_loop.events);
@@ -118,7 +135,7 @@ void state_handle_k_event(void)
       event.handler(event.argv);
     }
 
-    if (multiqueue_empty(main_loop.events)) {
+    if (multiqueue_empty(main_loop.events) || got_int) {
       // don't breakcheck before return, caller should return to main-loop
       // and handle input already.
       return;
@@ -126,11 +143,35 @@ void state_handle_k_event(void)
 
     // TODO(bfredl): as an further micro-optimization, we could check whether
     // event.handler already checked input.
-    os_breakcheck();
-    if (input_available() || got_int) {
+    const bool save_state_waiting = state_waiting;
+    state_waiting = !prompt && is_safe_now();  // Still waiting for user input.
+    os_char_avail();
+    state_waiting = save_state_waiting;
+    if (input_available()) {
       return;
     }
   }
+}
+
+/// Waits for a key, meanwhile processing events (vim.schedule(), timers, RPC requests), for a prompt
+/// that gets keys outside of state_enter() (which passes events to the state as K_EVENT).
+///
+/// Legacy ui (not ui2/ext_messages): messages from events overwrite the prompt (last message line)
+/// and don't prompt again.
+///
+/// @return  true if a key is available, false if events were processed instead (caller must restore
+///          its prompt and call again).
+bool state_wait_key(void)
+{
+  if (char_avail() || wait_key_or_event()) {
+    return true;
+  }
+  cmdline_row = msg_row;
+  may_garbage_collect = false;  // See nv_event().
+  no_wait_return++;
+  state_handle_k_event(true);
+  no_wait_return--;
+  return false;
 }
 
 /// Return true if in the current mode we need to use virtual.
@@ -281,17 +322,18 @@ void may_trigger_modechanged(void)
   restore_v_event(v_event, &save_v_event);
 }
 
-/// When true in a safe state when starting to wait for a character.
+/// Whether SafeState was triggered (see may_trigger_safestate()).
 static bool was_safe = false;
 
-/// Return whether currently it is safe, assuming it was safe before (high level
-/// state didn't change).
+/// True if nothing is pending (typeahead, :normal, :global, …) before waiting for user input.
+/// |SafeState|  Mode-specific conditions are the `safe` arg of may_trigger_safestate().
 static bool is_safe_now(void)
 {
   return stuff_empty()
          && typebuf.tb_len == 0
          && !using_script()
          && !global_busy
+         && !ex_normal_busy
          && !debug_mode;
 }
 

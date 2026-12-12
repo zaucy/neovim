@@ -196,7 +196,9 @@ int proc_wait(Proc *proc, int ms, MultiQueue *events)
       LOOP_PROCESS_EVENTS(proc->loop, events, 0);
     }
 
-    proc->status = -2;
+    if (!proc->interrupt) {  // An `interrupt` child may handle SIGINT, keep its status (not -2).
+      proc->status = -2;
+    }
   }
 
   if (proc->refcount == 1) {
@@ -224,8 +226,12 @@ void proc_stop(Proc *proc) FUNC_ATTR_NONNULL_ALL
 
   switch (proc->type) {
   case kProcTypeUv:
+#ifdef MSWIN
     proc->exit_signal = SIGTERM;
-    os_proc_tree_kill(proc->pid, SIGTERM);
+#else
+    proc->exit_signal = proc->interrupt ? (uint8_t)SIGINT : (uint8_t)SIGTERM;
+#endif
+    os_proc_tree_kill(proc->pid, proc->exit_signal);
     break;
   case kProcTypePty:
     // close all streams for pty processes to send SIGHUP to the process
@@ -236,6 +242,7 @@ void proc_stop(Proc *proc) FUNC_ATTR_NONNULL_ALL
   }
 
   // (Re)start timer to verify that stopped process(es) died.
+  uv_update_time(&proc->loop->uv);  // See time_watcher_start().
   uv_timer_start(&proc->loop->children_kill_timer, children_kill_cb,
                  KILL_TIMEOUT_MS, 0);
 }
@@ -262,7 +269,7 @@ static void children_kill_cb(uv_timer_t *handle)
       continue;
     }
     uint64_t term_sent = UINT64_MAX == proc->stopped_time;
-    if (kProcTypePty != proc->type || term_sent) {
+    if ((kProcTypePty != proc->type && !proc->interrupt) || term_sent) {
       proc->exit_signal = SIGKILL;
       os_proc_tree_kill(proc->pid, SIGKILL);
     } else {
@@ -370,7 +377,7 @@ static void flush_stream(Proc *proc, RStream *stream)
   }
 
   // Read remaining data.
-  while (!stream->s.closed && stream->num_bytes < max_bytes) {
+  while (!stream->s.closed && stream->num_bytes < max_bytes && !got_int) {
     // Remember number of bytes before polling.
     size_t num_bytes = stream->num_bytes;
 
@@ -425,7 +432,6 @@ static void exit_event(void **argv)
 
   if (!exiting) {
     if (ui_client_channel_id) {
-      ui_client_exit_status = status;
       os_exit(status);
     } else {
       assert(status == 0);  // Called from rpc_close(), which passes 0 as status.

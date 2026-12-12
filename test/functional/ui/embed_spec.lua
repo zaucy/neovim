@@ -1,6 +1,7 @@
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
+local tt = require('test.functional.testterm')
 local describe, it, after_each, pending, finally =
   t.describe, t.it, t.after_each, t.pending, t.finally
 local uv = vim.uv
@@ -111,7 +112,6 @@ describe('--embed UI', function()
     clear { args_rm = { '--headless' }, io_extra = pipe.read, env = { NVIM_LOG_FILE = testlog } }
 
     -- attach immediately after startup, for early UI
-    -- rpc_async: Avoid hanging. #24888
     local screen = Screen.new(40, 8, { stdin_fd = 3 }, false)
     screen.rpc_async = true -- Avoid hanging. #24888
     screen:attach()
@@ -141,6 +141,41 @@ describe('--embed UI', function()
     if not is_os('win') then
       assert_log('Failed to get flags on descriptor 3: Bad file descriptor', testlog, 100)
     end
+  end)
+
+  it('ignores "[-s] -" if UI did not forward stdin (stdin_fd=nil)', function()
+    t.skip(is_os('win'), 'uses sh')
+    clear()
+    local child_server = assert(n.new_pipename())
+    -- stdin is the RPC channel, so fd 0 is stderr: the terminal (like the TUI's tty).
+    tt.setup_screen(
+      nil,
+      {
+        'sh',
+        '-c',
+        'sleep 99 | exec "$0" "$@"',
+        nvim_prog,
+        '--embed',
+        '--listen',
+        child_server,
+        '--clean',
+        '-s',
+        '-',
+        '-',
+      },
+      nil,
+      {
+        VIMRUNTIME = os.getenv('VIMRUNTIME'),
+        NVIM_TEST = os.getenv('NVIM_TEST'),
+        XDG_RUNTIME_DIR = os.getenv('XDG_RUNTIME_DIR'),
+      }
+    )
+    local child_session = retry(nil, nil, function()
+      return n.connect(child_server)
+    end)
+    tt.feed_data('ifoo\27\n\4') -- Pending input: keys for "-s -", text for "-".
+    Screen.new(40, 6, nil, child_session)
+    eq({ true, { '' } }, { child_session:request('nvim_buf_get_lines', 0, 0, -1, false) })
   end)
 
   it('can pass stdin to -q - #17523', function()
@@ -284,6 +319,24 @@ describe('--embed UI', function()
         eq(t.paths.test_source_path, screen.pwd)
       end,
     }
+
+    -- ctx_switch may temporarily switch CWD numerous times. The "chdir" ui-event should NOT be sent
+    -- if CWD did not actually change outside of the temp context.
+    local chdirs = 0
+    function screen:_handle_chdir()
+      chdirs = chdirs + 1
+    end
+    n.exec_lua(function(dir)
+      local b = vim.fn.bufadd('Xtest-ui-chdir')
+      vim.fn.bufload(b)
+      vim.api.nvim_buf_call(b, function()
+        vim.cmd.bcd(dir)
+      end)
+      vim.api.nvim_buf_call(b, function() end)
+      vim.fn.setline(1, 'done')
+    end, ('%s/src'):format(t.paths.test_source_path))
+    screen:expect { any = 'done' }
+    eq(0, chdirs)
   end)
 
   it('closing stdio with another remote UI does not leak memory #36392', function()
@@ -299,8 +352,8 @@ describe('--embed UI', function()
   end)
 end)
 
-describe('--embed --listen UI', function()
-  it('waits for connection on listening address', function()
+describe('--embed --listen', function()
+  it('waits for UI on listening address', function()
     clear()
     local child_server = assert(n.new_pipename())
     fn.jobstart({
@@ -356,5 +409,43 @@ describe('--embed --listen UI', function()
     var_ok, var = child_session:request('nvim_get_var', 'evs')
     ok(var_ok)
     eq({ 'VimEnter', ('UIEnter:%d'):format(api_info[1]) }, var)
+  end)
+
+  it('waits for UI if stdin is not a pipe/socket', function()
+    clear()
+    local child_server = assert(n.new_pipename())
+    -- In :terminal, stdin is a tty.
+    local screen = tt.setup_child_nvim(
+      { '--embed', '--listen', child_server, '--clean' },
+      { cols = 256 } --  Wide screen so the message doesn't wrap.
+    )
+    screen:expect({ any = ('waiting for UI, listening on: "%s"'):format(vim.pesc(child_server)) })
+
+    local child_session = n.connect(child_server)
+    eq({ true, 0 }, { child_session:request('nvim_get_vvar', 'vim_did_enter') })
+    local child_screen = Screen.new(40, 6, nil, child_session)
+    child_screen:expect({ any = vim.pesc('[No Name]') })
+
+    -- The UI can claim the server: Nvim self-exits when the UI disconnects.
+    child_session:request('nvim_chan_set', 0, { detach = false })
+    child_session:close()
+    screen:expect({ any = 'Process exited' })
+  end)
+
+  it('"-" reads stdin if stdin is not the UI channel', function()
+    t.skip(is_os('win'), 'CTRL-D is not EOF on Windows')
+    clear()
+    local child_server = assert(n.new_pipename())
+    local screen = tt.setup_child_nvim({ '--embed', '--listen', child_server, '--clean', '-' })
+    screen:expect({ any = 'waiting for UI' })
+    tt.feed_data('foo\n\4') -- CTRL-D: EOF
+
+    local child_session = n.connect(child_server)
+    Screen.new(40, 6, nil, child_session)
+    eq({ true, { 'foo' } }, { child_session:request('nvim_buf_get_lines', 0, 0, -1, false) })
+
+    child_session:request('nvim_chan_set', 0, { detach = false })
+    child_session:close()
+    screen:expect({ any = 'Process exited' })
   end)
 end)

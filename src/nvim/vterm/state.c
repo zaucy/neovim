@@ -15,6 +15,9 @@
 
 #define strneq(a, b, n) (strncmp(a, b, n) == 0)
 
+#define LBOUND(v, min) if ((v) < (min))(v) = (min)
+#define UBOUND(v, max) if ((v) > (max))(v) = (max)
+
 // Primary Device Attributes (DA1) response.
 // NOLINTNEXTLINE(misc-use-internal-linkage): used with FFI in unittests
 DLLEXPORT char vterm_primary_device_attr[] = "61;22;52";
@@ -370,7 +373,10 @@ static int on_text(const char bytes[], size_t len, void *user)
     } while (i < npoints && utf_iscomposing((int)codepoints[i - 1], (int)codepoints[i],
                                             &grapheme_state));
 
-    int width = utf_ptr2cells_len(state->grapheme_buf, (int)grapheme_len);
+    int scratch = (int)grapheme_len;  // libvterm is staged for replacement, no refactor sorry //B
+    StrCharInfo ci = utf_ptr2StrCharInfo_len((char *)state->grapheme_buf, scratch);
+    ClusterInfo cli = utf_ClusterInfo_len(ci, &scratch);
+    int width = cli.cells;
 
     if (state->at_phantom || state->pos.col + width > THISROWWIDTH(state)) {
       linefeed(state);
@@ -565,6 +571,9 @@ static void savecursor(VTermState *state, int save)
     VTermPos oldpos = state->pos;
 
     state->pos = state->saved.pos;
+    // The terminal may have been resized since the cursor was saved.
+    UBOUND(state->pos.row, state->rows - 1);
+    UBOUND(state->pos.col, state->cols - 1);
 
     settermprop_bool(state, VTERM_PROP_CURSORVISIBLE, state->saved.mode.cursor_visible);
     settermprop_bool(state, VTERM_PROP_CURSORBLINK,   state->saved.mode.cursor_blink);
@@ -1100,9 +1109,6 @@ static int on_csi(const char *leader, const long args[], int argcount, const cha
   int row, col;
   VTermRect rect;
   int selective;
-
-#define LBOUND(v, min) if ((v) < (min))(v) = (min)
-#define UBOUND(v, max) if ((v) > (max))(v) = (max)
 
 #define LEADER(l, b) ((l << 8) | b)
 #define INTERMED(i, b) ((i << 16) | b)

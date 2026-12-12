@@ -51,7 +51,7 @@ local mopt = { maxrows = 0, msgsep = ' ', pager = nil, timeout = 4000 } ---@type
 
 --- Resolves the option values used by this module.
 function M.on_option_changed()
-  local fcs = assert(vim.opt.fcs:get())
+  local fcs = assert(vim.opt_global.fcs:get())
   mopt.msgsep = fcs.msgsep or ' '
   local v = vim.opt.messagesopt:get() --[[@as table<string,string|boolean>]]
   mopt.maxrows = math.ceil(o.lines * (tonumber(v.maxheight) or 50) / 100)
@@ -237,6 +237,20 @@ local function pager_shown()
   return api.nvim_win_is_valid(ui.wins.pager) and not api.nvim_win_get_config(ui.wins.pager).hide
 end
 
+--- Rows covered by a cmdwin below the pager, on the pager's tabpage (see cmdwin.bottom_rows()).
+--- @return integer?
+local function cmdwin_rows()
+  local valid = api.nvim_win_is_valid(ui.wins.pager)
+  return valid and require('vim._core.cmdwin').bottom_rows(api.nvim_win_get_tabpage(ui.wins.pager))
+    or nil
+end
+
+--- True if current mode is Insert/Replace/Terminal mode, or a CTRL-O cmd ("niI", "ntT").
+local function insert_mode()
+  local mode = api.nvim_get_mode().mode
+  return (mode:find('^[iRt]') or mode:find('^n[it].')) ~= nil
+end
+
 ---@type vim.api.keyset.set_extmark
 local hlopts = { undo_restore = false, invalidate = true, priority = 1, strict = false }
 --- Move messages to expanded cmdline, dialog or pager to show in full.
@@ -329,6 +343,8 @@ function M.show_msg(tgt, kind, content, replace_last, append, id)
     or (api.nvim_buf_line_count(buf) - ((replace_last or cr or append) and 1 or 0))
   local curline = (cr or append) and api.nvim_buf_get_lines(buf, row, row + 1, false)[1]
   col = mark[2] or (append and not cr and math.min(col, #curline) or 0)
+  --- EmmyLuaLs/emmylua-analyzer-rust#1269
+  --- @type integer, integer, integer
   local start_row, start_col, lines = row, col, o.lines
 
   local function set_target_pos()
@@ -347,7 +363,7 @@ function M.show_msg(tgt, kind, content, replace_last, append, id)
     elseif tgt == 'cmd' and dupe == 0 then
       fn.clearmatches(ui.wins.cmd) -- Clear matchparen highlights.
       if ui.cmd.srow > 0 then
-        -- In block mode the cmdheight is already dynamic, so just print the full message
+        -- In block mode the cmdline height is already dynamic, so just print the full message
         -- regardless of height. Put cmdline below message.
         ui.cmd.srow = row + 1
       else
@@ -462,12 +478,12 @@ local in_pager = false -- Whether the pager is or will be the current window.
 ---@param id integer|string
 ---@param trigger string
 function M.msg_show(kind, content, replace_last, _, append, id, trigger)
-  -- Match configured target mappings as Lua pattern to ID:
+  -- Match configured target mappings (Lua patterns) against the ID prefix:
   local id_target ---@type 'cmd'|'msg'|'pager'|nil
   if type(id) == 'string' then
     local k, v = next(ui.cfg.msg.targets)
     while k and not id_target do
-      id_target = id:match(k) and v
+      id_target = id:find(k) == 1 and v or nil
       k, v = next(ui.cfg.msg.targets, k)
     end
   end
@@ -477,7 +493,7 @@ function M.msg_show(kind, content, replace_last, _, append, id, trigger)
     -- When the pager is open always route typed commands there. This better simulates
     -- the UI1 behavior after opening the cmdline below a previous multiline message,
     -- and seems useful enough even when the pager was entered manually.
-    or (trigger == 'typed_cmd' and pager_shown() and fn.getcmdwintype() == '') and 'pager'
+    or (trigger == 'typed_cmd' and pager_shown() and cmdwin_rows() == nil) and 'pager'
     -- Otherwise route to configured target:
     or (trigger ~= '' and ui.cfg.msg.targets[trigger])
     or id_target
@@ -496,10 +512,13 @@ function M.msg_show(kind, content, replace_last, _, append, id, trigger)
     -- Extract only the search_count, not the entered search command.
     -- Match any of search.c:cmdline_search_stat():' [(x | >x | ?)/(y | >y | ??)]'
     content = { content[#content] }
-    content[1][2] = content[1][2]:match('W? %[>?%d*%??/>?%d*%?*%]') .. '  '
-    M.virt.last[M.virt.idx.search] = content
-    M.virt.last[M.virt.idx.cmd] = { { 0, (' '):rep(11) } }
-    set_virttext('last', 'cmd')
+    local stat = content[1][2]:match('W? %[>?%d*%??/>?%d*%?*%]')
+    if stat then
+      content[1][2] = stat .. '  '
+      M.virt.last[M.virt.idx.search] = content
+      M.virt.last[M.virt.idx.cmd] = { { 0, (' '):rep(11) } }
+      set_virttext('last', 'cmd')
+    end
   elseif (ui.cmd.prompt or (ui.cmd.level > 0 and tgt == 'cmd')) and ui.cmd.srow == 0 then
     -- Route to dialog when a prompt is active, or message would overwrite active cmdline.
     replace_last = api.nvim_win_get_config(ui.wins.dialog).hide or kind == 'wildlist'
@@ -636,7 +655,7 @@ local function cmd_on_key(key, typed)
 
   -- Check if window was entered and reopen with original config. A shown (but not entered)
   -- pager is dismissed instead; "g<" passes through to reopen and enter it.
-  local can_enter = not api.nvim_get_mode().mode:match('[it]') and not pager_shown()
+  local can_enter = not insert_mode() and not pager_shown()
   local enter = can_enter and (typed == mopt.pager or typed_g and (typed == '<lt>' or key == '<'))
     or (typed:find('LeftMouse') and fn.getmousepos().winid == ui.wins.cmd)
   if enter then
@@ -707,8 +726,7 @@ local function win_row_height_border(tgt, min)
       math.max(1, min),
       min < o.lines - ui.cmdheight and ui.cmdheight > 0
   end
-  local cmdwin_win = require('vim._core.cmdwin').win()
-  local cmdwin = cmdwin_win and api.nvim_win_get_height(cmdwin_win) or 0
+  local cmdwin = cmdwin_rows() or 0
   local global_stl = (cmdwin > 0 or o.laststatus == 3) and 1 or 0
   local row = 1 - cmdwin - global_stl
   local top = min < o.lines - ui.cmdheight - global_stl - cmdwin
@@ -718,10 +736,11 @@ end
 
 local function enter_pager()
   in_pager = true
-  if M.cmd_on_key then
-    api.nvim_feedkeys(vim.keycode('<Esc>'), 'tn', false)
+  -- Cancel pending cmd (e.g. "g" of "g<"), leave the current mode.
+  if M.cmd_on_key or insert_mode() then
+    api.nvim_feedkeys(vim.keycode([[<C-\><C-N>]]), 'tn', false)
   end
-  -- Schedule: the fed <Esc> above is processed one event iteration later.
+  -- Schedule: the fed <C-\><C-N> is processed one event iteration later.
   vim.schedule(function()
     if not api.nvim_win_is_valid(ui.wins.pager) then
       return -- Pager was already closed somehow.
@@ -735,7 +754,7 @@ local function enter_pager()
       if fn.getcmdtype() ~= '' then
         -- WinEnter fires before we can detect cmdwin will be entered: keep open.
         return
-      elseif ev.event == 'WinResized' and fn.getcmdwintype() == '' then
+      elseif ev.event == 'WinResized' and (cmdwin_rows() or 0) == 0 then
         -- Remember height to be restored when cmdwin is closed.
         height = api.nvim_win_get_height(ui.wins.pager)
       elseif ev.event == 'WinEnter' then
@@ -743,9 +762,13 @@ local function enter_pager()
         in_pager = api.nvim_get_current_win() == ui.wins.pager
       end
       in_pager = in_pager and api.nvim_win_is_valid(ui.wins.pager)
+      --- @type vim.api.keyset.win_config
       local cfg = in_pager and { relative = 'laststatus', col = 0 } or { hide = true }
       if in_pager then
-        cfg.row, cfg.height, cfg.border = win_row_height_border('pager', height)
+        local has_border
+        cfg.row, cfg.height, has_border = win_row_height_border('pager', height)
+        cfg.border = has_border and { '', { mopt.msgsep, 'MsgSeparator' }, '', '', '', '', '', '' }
+          or 'none'
       else
         pcall(api.nvim_set_option_value, 'eiw', 'all', { scope = 'local', win = ui.wins.pager })
         api.nvim_del_autocmd(id)
@@ -771,7 +794,9 @@ function M.set_pos(tgt, focus)
       local cfg = { hide = false, relative = 'laststatus', col = 10000 }
       local has_border
       cfg.row, cfg.height, has_border = win_row_height_border(t, texth.all)
-      cfg.border = has_border and t ~= 'msg' and { '', top, '', '', '', '', '', '' } or nil
+      cfg.border = has_border and t ~= 'msg' and { '', top, '', '', '', '', '', '' }
+        or t == 'pager' and 'none' -- Like enter_pager(): nil would keep a stale border.
+        or nil
       cfg.mouse = tgt == 'cmd' or t == 'msg' or nil
       api.nvim_win_set_config(win, cfg)
       api.nvim_win_set_cursor(win, { 1, 0 })

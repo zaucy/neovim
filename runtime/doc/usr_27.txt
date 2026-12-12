@@ -4,7 +4,8 @@
 		     VIM USER MANUAL	by Bram Moolenaar
 
 
-			 Search commands and patterns
+==============================================================================
+Search commands and patterns
 
 
 In chapter 3 a few simple search patterns were mentioned |03.9|.  Vim can do
@@ -86,7 +87,7 @@ matter if 'ignorecase' or 'smartcase' was changed.
 
 	Note:
 	If your search takes much longer than you expected, you can interrupt
-	it with CTRL-C on Unix and CTRL-Break on MS-Windows.
+	it with CTRL-C.
 
 ==============================================================================
 *27.2*	Wrapping around the file end
@@ -412,8 +413,8 @@ few more of these:
 	\D	non-digit		[^0-9]
 	\x	hex digit		[0-9a-fA-F]
 	\X	non-hex digit		[^0-9a-fA-F]
-	\s	white space		[ 	]     (<Tab> and <Space>)
-	\S	non-white characters	[^ 	]     (not <Tab> and <Space>)
+	\s	white space		[ \t]     (<Tab> and <Space>)
+	\S	non-white characters	[^ \t]     (not <Tab> and <Space>)
 	\l	lowercase alpha		[a-z]
 	\L	non-lowercase alpha	[^a-z]
 	\u	uppercase alpha		[A-Z]

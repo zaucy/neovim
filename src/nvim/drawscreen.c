@@ -66,6 +66,7 @@
 #include "nvim/autocmd_defs.h"
 #include "nvim/buffer.h"
 #include "nvim/buffer_defs.h"
+#include "nvim/change.h"
 #include "nvim/charset.h"
 #include "nvim/cmdexpand.h"
 #include "nvim/context.h"
@@ -133,30 +134,70 @@ typedef enum {
 
 #include "drawscreen.c.generated.h"
 
-static bool redraw_popupmenu = false;
 static bool msg_grid_invalid = false;
 static bool resizing_autocmd = false;
 static bool conceal_cursor_used = false;
+
+/// Redraws the cursor line of `wp` after 'concealcursor' revealed or concealed it again.
+void conceal_redraw_cursor_line(win_T *wp)
+{
+  conceal_reveal_changed(wp, wp->w_cursor.lnum, wp->w_cursor.lnum);
+  if (decor_conceal_line(wp, wp->w_cursor.lnum - 1, true)) {
+    changed_window_setting(wp);
+  }
+}
 
 /// Check if the cursor line needs to be redrawn because of 'concealcursor'.
 ///
 /// When cursor is moved at the same time, both lines will be redrawn regardless.
 void conceal_check_cursor_line(void)
 {
+  conceal_check_visual();
+
   bool should_conceal = conceal_cursor_line(curwin);
   if (curwin->w_p_cole <= 0 || conceal_cursor_used == should_conceal) {
     return;
   }
 
-  redrawWinline(curwin, curwin->w_cursor.lnum);
-
-  // Concealed line visibility toggled.
-  if (decor_conceal_line(curwin, curwin->w_cursor.lnum - 1, true)) {
-    changed_window_setting(curwin);
-  }
+  conceal_redraw_cursor_line(curwin);
   // Need to recompute cursor column, e.g., when starting Visual mode
   // without concealing.
   curs_columns(curwin, true);
+}
+
+/// Redraws the lines that entered or left the Visual area since the last check: 'concealcursor'
+/// reveals the area (see conceal_cursor_reveals_line()).
+void conceal_check_visual(void)
+{
+  // Visual area (start/end lines) seen last, zero when none.
+  static linenr_T conceal_visual[2] = { 0, 0 };
+  linenr_T const old[2] = { conceal_visual[0], conceal_visual[1] };
+  linenr_T const cur[2] = { Visual.active ? MIN(Visual.start.lnum, curwin->w_cursor.lnum) : 0,
+                            Visual.active ? MAX(Visual.start.lnum, curwin->w_cursor.lnum) : 0 };
+  conceal_visual[0] = cur[0];
+  conceal_visual[1] = cur[1];
+
+  if (old[0] == 0 && cur[0] == 0) {
+    return;
+  }
+  // The Visual area is revealed in every window on the buffer.
+  FOR_ALL_TAB_WINDOWS(tp, wp) {
+    if (wp->w_buffer != curbuf) {
+      continue;
+    }
+    if (old[0] == 0) {
+      conceal_reveal_changed(wp, cur[0], cur[1]);
+    } else if (cur[0] == 0) {
+      conceal_reveal_changed(wp, old[0], old[1]);
+    } else {
+      // Lines between the old/new start, or the old/new end.
+      for (int i = 0; i < 2; i++) {
+        if (cur[i] != old[i]) {
+          conceal_reveal_changed(wp, MIN(cur[i], old[i]), MAX(cur[i], old[i]));
+        }
+      }
+    }
+  }
 }
 
 /// Resize default_grid to Rows and Columns.
@@ -244,7 +285,6 @@ void screenclear(void)
   cmdline_was_last_drawn = false;
   redraw_cmdline = true;
   redraw_tabline = true;
-  redraw_popupmenu = true;
   pum_invalidate();
   FOR_ALL_WINDOWS_IN_TAB(wp, curtab) {
     if (wp->w_floating) {
@@ -296,9 +336,13 @@ void screen_resize(int width, int height)
 
   resizing_screen = true;
 
+  // Limit Rows and Columns to avoid an overflow in Rows * Columns.
+  // need room for one window and command line
+  height = MIN(MAX(height, min_rows_for_all_tabpages()), 1000);
+  width = MIN(MAX(MAX(width, MIN_COLUMNS), min_cols_for_all_tabpages()), 10000);
   Rows = height;
   Columns = width;
-  check_screensize();
+
   if (!ui_has(kUIMessages)) {
     // clamp 'cmdheight'
     int max_p_ch = Rows - min_rows(curtab) + 1;
@@ -317,8 +361,7 @@ void screen_resize(int width, int height)
       }
     }
   }
-  height = Rows;
-  width = Columns;
+
   p_lines = Rows;
   p_columns = Columns;
 
@@ -389,7 +432,6 @@ void screen_resize(int width, int height)
         do_check_scrollbind(true);
       }
       if (State & MODE_CMDLINE) {
-        redraw_popupmenu = false;
         update_screen();
         redrawcmdline();
         if (pum_drawn()) {
@@ -398,10 +440,8 @@ void screen_resize(int width, int height)
       } else {
         update_topline(curwin);
         if (pum_drawn()) {
-          // TODO(bfredl): ins_compl_show_pum wants to redraw the screen first.
-          // For now make sure the nested update_screen() won't redraw the
-          // pum at the old position. Try to untangle this later.
-          redraw_popupmenu = false;
+          // TODO(bfredl): ins_compl_show_pum wants to update_screen first, which can redraw the pum
+          // at the old position. Try to untangle this later.
           ins_compl_show_pum();
         }
         update_screen();
@@ -410,19 +450,12 @@ void screen_resize(int width, int height)
         }
       }
     }
-    ui_flush();
+
+    if (State != MODE_ASKMORE) {  // Don't flush partial pager; do_more_prompt() will redraw it.
+      ui_flush();
+    }
   }
   resizing_screen = false;
-}
-
-/// Check if the new Nvim application "screen" dimensions are valid.
-/// Correct it if it's too small or way too big.
-void check_screensize(void)
-{
-  // Limit Rows and Columns to avoid an overflow in Rows * Columns.
-  // need room for one window and command line
-  Rows = MIN(MAX(Rows, min_rows_for_all_tabpages()), 1000);
-  Columns = MIN(MAX(Columns, MIN_COLUMNS), 10000);
 }
 
 /// Return true if redrawing should currently be done.
@@ -460,9 +493,11 @@ int update_screen(void)
     diff_redraw(true);
   }
 
-  // Postpone the redrawing when it's not needed and when being called
-  // recursively.
-  if (!redrawing() || updating_screen || cmdline_number_prompt()) {
+  // Postpone redrawing when it's not needed and when called recursively.
+  // Also at hit-enter prompt (or deferred prompt): redrawing would clear the messages.
+  if (!redrawing() || updating_screen || cmdline_number_prompt()
+      || State == MODE_HITRETURN || State == MODE_SETWSIZE
+      || (msg_scrolled && need_wait_return && no_wait_return && ui_active())) {
     return FAIL;
   }
 
@@ -954,13 +989,13 @@ int showmode(void)
           length = (Rows - msg_row) * Columns - 3;
         }
         if (edit_submode_extra != NULL) {
-          length -= vim_strsize(edit_submode_extra);
+          length -= mb_string2cells(edit_submode_extra);
         }
         if (length > 0) {
           if (edit_submode_pre != NULL) {
-            length -= vim_strsize(edit_submode_pre);
+            length -= mb_string2cells(edit_submode_pre);
           }
-          if (length - vim_strsize(edit_submode) > 0) {
+          if (length - mb_string2cells(edit_submode) > 0) {
             if (edit_submode_pre != NULL) {
               msg_puts_hl(edit_submode_pre, hl_id, false);
             }
@@ -1038,6 +1073,9 @@ int showmode(void)
     if (reg_recording != 0
         && edit_submode == NULL             // otherwise it gets too long
         ) {
+      if (do_mode) {
+        msg_puts_hl(" ", hl_id, false);
+      }
       recording_mode(hl_id);
       need_clear = true;
     }
@@ -1375,6 +1413,14 @@ static void draw_sep_connectors_win(win_T *wp)
   }
 }
 
+/// Resets per-redraw decoration and search-highlight state of `wp`.
+static void win_redr_init(win_T *wp)
+{
+  decor_redraw_reset(wp, &decor_state);
+  decor_providers_invoke_win(wp);
+  init_search_hl(wp, &screen_search_hl);
+}
+
 /// Update a single window.
 ///
 /// This may cause the windows below it also to be redrawn (when clearing the
@@ -1472,9 +1518,7 @@ static void win_update(win_T *wp)
 
   win_extmark_arr.size = 0;
 
-  decor_redraw_reset(wp, &decor_state);
-
-  decor_providers_invoke_win(wp);
+  win_redr_init(wp);
 
   if (buf->terminal && terminal_suspended(buf->terminal)) {
     static VirtTextChunk chunk = { .text = "[Process suspended]", .hl_id = -1 };
@@ -1499,10 +1543,8 @@ static void win_update(win_T *wp)
   validate_virtcol(wp);
   type = wp->w_redr_type;
 
-  init_search_hl(wp, &screen_search_hl);
-
-  // Make sure skipcol is valid, it depends on various options and the window
-  // width.
+  // Make sure skipcol is valid, it depends on various options, the window width and the topline's
+  // displayed size (e.g. after a conceal mark or 'conceallevel' change).
   if (wp->w_skipcol > 0 && wp->w_view_width > win_col_off(wp)) {
     int w = 0;
     int width1 = wp->w_view_width - win_col_off(wp);
@@ -1519,6 +1561,11 @@ static void win_update(win_T *wp)
       // always round down, the higher value may not be valid
       wp->w_skipcol = w - add;
     }
+  }
+  // On the cursor line curs_columns() places skipcol, also past the end.
+  if (wp->w_skipcol > 0 && wp->w_cursor.lnum != wp->w_topline
+      && linetabsize_disp_eol(wp, wp->w_topline) <= wp->w_skipcol) {
+    wp->w_skipcol = 0;
   }
 
   const int nrwidth_before = wp->w_nrwidth;
@@ -1934,9 +1981,10 @@ static void win_update(win_T *wp)
 
     // If we know the value of w_botline, use it to restrict the update to
     // the lines that are visible in the window.
+    // Note: w_botline may be partially visible or completely invisible.
     if (wp->w_valid & VALID_BOTLINE) {
-      from = MIN(from, wp->w_botline - 1);
-      to = MIN(to, wp->w_botline - 1);
+      from = MIN(from, wp->w_botline);
+      to = MIN(to, wp->w_botline);
     }
 
     // Find the minimal part to be updated.
@@ -2253,6 +2301,12 @@ static void win_update(win_T *wp)
         bool display_buf_line = !concealed
                                 && (foldinfo.fi_lines == 0 || wp->w_p_fdt.type == kCallbackNone);
 
+        // Add provider conceal to the marktree before drawing, so win_line() reflows it the same
+        // way the geometry functions do.
+        if (display_buf_line) {
+          decor_providers_invoke_conceal(wp, lnum - 1, false);
+        }
+
         // Display one line
         spellvars_T zero_spv = { 0 };
         row = win_line(wp, lnum, srow, wp->w_view_height, 0, concealed,
@@ -2331,8 +2385,7 @@ redr_statuscol:
       lnum = wp->w_topline;
       wp->w_lines_valid = 0;
       wp->w_valid &= ~VALID_WCOL;
-      decor_redraw_reset(wp, &decor_state);
-      decor_providers_invoke_win(wp);
+      win_redr_init(wp);
       continue;
     }
 
@@ -2515,8 +2568,9 @@ void win_scroll_lines(win_T *wp, int row, int line_count)
   int checked_width = MIN(grid->cols - col, wp->w_view_width);
   int checked_height = MIN(grid->rows - row_off, wp->w_view_height);
 
-  // No lines are being moved, just draw over the entire area
-  if (row + abs(line_count) >= checked_height) {
+  // No lines are being moved, or the window is not on the grid (stale offsets, see curs_columns()):
+  // just draw over the entire area.
+  if (checked_width <= 0 || row + abs(line_count) >= checked_height) {
     return;
   }
 
@@ -2754,7 +2808,7 @@ void redraw_buf_range_later(buf_T *buf, linenr_T first, linenr_T last)
   }
 }
 
-/// called when the status bars for the buffer 'buf' need to be updated
+/// Marks the statuslines, 'winbar' and cmdline ruler of `buf` for redraw.
 void redraw_buf_status_later(buf_T *buf)
 {
   FOR_ALL_WINDOWS_IN_TAB(wp, curtab) {
@@ -2765,6 +2819,10 @@ void redraw_buf_status_later(buf_T *buf)
       wp->w_redr_status = true;
       set_must_redraw(UPD_VALID);
     }
+  }
+  // Redraw 'ruler' if it is in cmdline (e.g. 'laststatus=0') and was not marked for redraw above.
+  if (p_ru && curwin->w_buffer == buf && !curwin->w_status_height && !curwin->w_redr_status) {
+    redraw_cmdline = true;
   }
 }
 
@@ -2800,7 +2858,7 @@ void status_redraw_buf(buf_T *buf)
       redraw_later(wp, UPD_VALID);
     }
   }
-  // Redraw the ruler if it is in the command line and was not marked for redraw above
+  // Redraw 'ruler' if it is in cmdline (e.g. 'laststatus=0') and was not marked for redraw above.
   if (p_ru && !curwin->w_status_height && !curwin->w_redr_status) {
     redraw_cmdline = true;
     redraw_later(curwin, UPD_VALID);
@@ -2870,6 +2928,33 @@ bool conceal_cursor_line(const win_T *wp)
     return false;
   }
   return vim_strchr(wp->w_p_cocu, c) != NULL;
+}
+
+/// Redraws lines `line1` to `line2` of `wp` and invalidates their heights, after 'concealcursor'
+/// revealed or concealed them again.
+void conceal_reveal_changed(win_T *wp, linenr_T line1, linenr_T line2)
+{
+  redraw_win_range_later(wp, line1, line2);
+  // Extmark-conceal may change their size.
+  if (has_extconceal(wp)) {
+    changed_lines_invalidate_win(wp, line1, 0, line2 + 1, 0);
+    changed_topline_skipcol(wp, line1, line2);
+  }
+}
+
+/// Whether 'concealcursor' reveals line `lnum` in window `wp`: the cursor line outside the
+/// listed modes, and every line of the Visual area unless "v" is listed. Drawing and height
+/// calculations must ask this the same way, or they disagree about how tall a concealed line is.
+bool conceal_cursor_reveals_line(const win_T *wp, linenr_T lnum)
+  FUNC_ATTR_NONNULL_ALL
+{
+  if (wp == curwin && lnum == wp->w_cursor.lnum && !conceal_cursor_line(wp)) {
+    return true;
+  }
+  return Visual.active && wp->w_buffer == curwin->w_buffer
+         && lnum >= MIN(Visual.start.lnum, curwin->w_cursor.lnum)
+         && lnum <= MAX(Visual.start.lnum, curwin->w_cursor.lnum)
+         && vim_strchr(wp->w_p_cocu, 'v') == NULL;
 }
 
 /// Whether cursorline is drawn in a special way

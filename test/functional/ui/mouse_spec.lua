@@ -98,7 +98,7 @@ describe('ui/mouse/input', function()
       feed('<LeftRelease><0,0>')
       screen:expect({
         any = {
-          '{17:testin}%^g',
+          '{17:testin^g}',
           'VISUAL',
         },
       })
@@ -113,7 +113,7 @@ describe('ui/mouse/input', function()
       feed('<LeftRelease><0,0>')
       screen:expect({
         any = {
-          '%^t{17:esting}',
+          '{17:^testing}',
           'VISUAL LINE',
         },
       })
@@ -130,7 +130,7 @@ describe('ui/mouse/input', function()
       feed('<LeftRelease><0,0>')
       screen:expect({
         any = {
-          '%^testing',
+          '{17:^t}esting',
           'VISUAL BLOCK',
         },
       })
@@ -213,6 +213,21 @@ describe('ui/mouse/input', function()
           },
         })
         feed('<LeftDrag><14,0>')
+        screen:expect({
+          any = {
+            '{24: %+ bar }{5: %+ foo }{2:          }{24:X}',
+            'this is fo%^o',
+          },
+        })
+        -- Dragging outside the screen acts like dragging to its edge.
+        api.nvim_input_mouse('left', 'drag', '', 0, 0, -5)
+        screen:expect({
+          any = {
+            '{5: %+ foo }{24: %+ bar }{2:          }{24:X}',
+            'this is fo%^o',
+          },
+        })
+        api.nvim_input_mouse('left', 'drag', '', 0, 0, 99)
         screen:expect({
           any = {
             '{24: %+ bar }{5: %+ foo }{2:          }{24:X}',
@@ -636,7 +651,7 @@ describe('ui/mouse/input', function()
       screen:expect({
         any = {
           'testing',
-          'mo{17:us}%^e',
+          'mo{17:us^e}',
           'support and selection',
           'VISUAL',
         },
@@ -646,14 +661,14 @@ describe('ui/mouse/input', function()
         any = {
           'testing',
           'mo{17:use}',
-          '{17:su}%^pport and selection',
+          '{17:su^p}port and selection',
           'VISUAL',
         },
       })
       feed('<LeftDrag><0,0>')
       screen:expect({
         any = {
-          '%^t{17:esting}',
+          '{17:^testing}',
           '{17:mou}se ',
           'support and selection',
           'VISUAL',
@@ -710,7 +725,7 @@ describe('ui/mouse/input', function()
       screen:expect({
         any = {
           '{17:testing}',
-          '{17:m}%^ouse',
+          '{17:m^o}use',
           'support and selection',
           'VISUAL',
         },
@@ -721,7 +736,7 @@ describe('ui/mouse/input', function()
       screen:expect({
         any = {
           '{17:testing}',
-          '{17:m}%^ouse',
+          '{17:m^o}use',
           'support and selection',
           'VISUAL',
         },
@@ -731,7 +746,7 @@ describe('ui/mouse/input', function()
       screen:expect({
         any = {
           '{17:testing}',
-          '{17:m}%^ouse',
+          '{17:m^o}use',
           'support and selection',
           'VISUAL',
         },
@@ -741,7 +756,7 @@ describe('ui/mouse/input', function()
       screen:expect({
         any = {
           '{17:testing}',
-          '{17:m}%^ouse',
+          '{17:m^o}use',
           'support and selection',
           'VISUAL',
         },
@@ -751,7 +766,7 @@ describe('ui/mouse/input', function()
       screen:expect({
         any = {
           '{17:testing}',
-          '{17:m}%^ouse',
+          '{17:m^o}use',
           'support and selection',
           'VISUAL',
         },
@@ -795,7 +810,7 @@ describe('ui/mouse/input', function()
       screen:expect({
         any = {
           '{24: %+ foo }{5: %+ bar }{2:          }{24:X}',
-          '{17:this}%^ is bar{1:%$}',
+          '{17:this^ }is bar{1:%$}',
           'VISUAL',
         },
       })
@@ -826,7 +841,7 @@ describe('ui/mouse/input', function()
       screen:expect({
         any = {
           '{17:foo}{100:%$}',
-          '{17:bar}{1:%^%$}',
+          '{17:bar}{100:^$}',
           'VISUAL',
         },
       })
@@ -840,7 +855,7 @@ describe('ui/mouse/input', function()
         any = {
           'testing',
           'mouse',
-          '{17:suppor}%^t and selection',
+          '{17:suppor^t} and selection',
           'VISUAL',
         },
       })
@@ -848,7 +863,7 @@ describe('ui/mouse/input', function()
       screen:expect({
         any = {
           'testing',
-          '%^m{17:ouse}',
+          '{17:^mouse}',
           '{17:support} and selection',
           'VISUAL',
         },
@@ -856,7 +871,7 @@ describe('ui/mouse/input', function()
       feed('<LeftDrag><4,0>')
       screen:expect({
         any = {
-          '%^t{17:esting}',
+          '{17:^testing}',
           '{17:mouse}',
           '{17:support} and selection',
           'VISUAL',
@@ -867,7 +882,7 @@ describe('ui/mouse/input', function()
         any = {
           'testing',
           'mouse',
-          '{17:support and selectio}%^n',
+          '{17:support and selectio^n}',
           'VISUAL',
         },
       })
@@ -883,7 +898,7 @@ describe('ui/mouse/input', function()
         any = {
           'testing',
           'mouse',
-          '{17:su}%^p{17:port and selection}',
+          '{17:su^pport and selection}',
           'VISUAL LINE',
         },
       })
@@ -891,7 +906,7 @@ describe('ui/mouse/input', function()
       screen:expect({
         any = {
           'testing',
-          '%^m{17:ouse}',
+          '{17:^mouse}',
           '{17:support and selection}',
           'VISUAL LINE',
         },
@@ -899,7 +914,7 @@ describe('ui/mouse/input', function()
       feed('<LeftDrag><4,0>')
       screen:expect({
         any = {
-          '{17:test}%^i{17:ng}',
+          '{17:test^ing}',
           '{17:mouse}',
           '{17:support and selection}',
           'VISUAL LINE',
@@ -910,7 +925,7 @@ describe('ui/mouse/input', function()
         any = {
           'testing',
           'mouse',
-          '{17:support and se}%^l{17:ection}',
+          '{17:support and se^lection}',
           'VISUAL LINE',
         },
       })
@@ -928,7 +943,7 @@ describe('ui/mouse/input', function()
         any = {
           'testing',
           'mouse',
-          'su%^pport and selection',
+          'su{17:^p}port and selection',
           'VISUAL BLOCK',
         },
       })
@@ -936,7 +951,7 @@ describe('ui/mouse/input', function()
       screen:expect({
         any = {
           'testing',
-          '%^m{17:ou}se',
+          '{17:^mou}se',
           '{17:sup}port and selection',
           'VISUAL BLOCK',
         },
@@ -944,7 +959,7 @@ describe('ui/mouse/input', function()
       feed('<LeftDrag><4,0>')
       screen:expect({
         any = {
-          'te{17:st}%^ing',
+          'te{17:st^i}ng',
           'mo{17:use}',
           'su{17:ppo}rt and selection',
           'VISUAL BLOCK',
@@ -955,7 +970,7 @@ describe('ui/mouse/input', function()
         any = {
           'testing',
           'mouse',
-          'su{17:pport and se}%^lection',
+          'su{17:pport and se^l}ection',
           'VISUAL BLOCK',
         },
       })
@@ -975,7 +990,7 @@ describe('ui/mouse/input', function()
         any = {
           '{17:testing}',
           '{17:mouse}',
-          '{17:su}^pport and selection',
+          '{17:su^p}port and selection',
           'VISUAL',
         },
       })
@@ -1356,7 +1371,9 @@ describe('ui/mouse/input', function()
       })
     end)
 
-    local function test_mouse_click_conceal()
+    --- @param reflows boolean Extmark conceal reflows wrapped lines (see conceal_wrap_spec.lua).
+    local function test_mouse_click_conceal(reflows)
+      local it_wrapped = not reflows and it or function() end
       it('(level 1) click on non-wrapped lines', function()
         feed_command('let &conceallevel=1', 'echo')
 
@@ -1424,7 +1441,7 @@ describe('ui/mouse/input', function()
         })
       end) -- level 1 - non wrapped
 
-      it('(level 1) click on wrapped lines', function()
+      it_wrapped('(level 1) click on wrapped lines', function()
         feed_command('let &conceallevel=1', 'let &wrap=1', 'echo')
 
         feed('<esc><LeftMouse><24,1>')
@@ -1599,7 +1616,7 @@ describe('ui/mouse/input', function()
         })
       end) -- level 2 - non wrapped (insert mode)
 
-      it('(level 2) click on wrapped lines', function()
+      it_wrapped('(level 2) click on wrapped lines', function()
         feed_command('let &conceallevel=2', 'let &wrap=1', 'echo')
 
         feed('<esc><LeftMouse><20,0>')
@@ -1749,7 +1766,7 @@ describe('ui/mouse/input', function()
         })
       end) -- level 3 - non wrapped
 
-      it('(level 3) click on wrapped lines', function()
+      it_wrapped('(level 3) click on wrapped lines', function()
         feed_command('let &conceallevel=3', 'let &wrap=1', 'echo')
 
         feed('<esc><LeftMouse><14,1>')
@@ -1872,7 +1889,7 @@ describe('ui/mouse/input', function()
           command([[syntax match X2 /cats/ conceal cchar=X contained]])
           command([[syntax match X3 /\n\@<=x/ conceal cchar=>]])
         end)
-        test_mouse_click_conceal()
+        test_mouse_click_conceal(false)
       end)
 
       describe('(matchadd())', function()
@@ -1881,7 +1898,7 @@ describe('ui/mouse/input', function()
           fn.matchadd('Conceal', [[cats]], 10, -1, { conceal = 'X' })
           fn.matchadd('Conceal', [[\n\@<=x]], 10, -1, { conceal = '>' })
         end)
-        test_mouse_click_conceal()
+        test_mouse_click_conceal(false)
       end)
 
       describe('(extmarks)', function()
@@ -1900,7 +1917,7 @@ describe('ui/mouse/input', function()
           api.nvim_buf_set_extmark(0, ns, 2, 25, { end_col = 29, conceal = 'X' })
           api.nvim_buf_set_extmark(0, ns, 2, 0, { end_col = 1, conceal = '>' })
         end)
-        test_mouse_click_conceal()
+        test_mouse_click_conceal(true)
       end)
     end)
 
@@ -1957,7 +1974,7 @@ describe('ui/mouse/input', function()
       })
     end)
 
-    it("mouse click on window separator in statusline doesn't crash", function()
+    it('click outside statusline/winbar/statuscolumn/tabline #33091 #34110', function()
       api.nvim_set_option_value('winwidth', 1, {})
       api.nvim_set_option_value('statusline', '%f', {})
 
@@ -1967,7 +1984,47 @@ describe('ui/mouse/input', function()
       local lines = api.nvim_get_option_value('lines', {})
       local columns = api.nvim_get_option_value('columns', {})
 
-      api.nvim_input_mouse('left', 'press', '', 0, lines - 1, math.floor(columns / 2))
+      -- Window separator in the statusline.
+      api.nvim_input_mouse('left', 'press', '', 0, lines - 2, math.floor(columns / 2))
+      command('redraw')
+
+      -- Sets g:clicked to the clicked region (1: statuscolumn, 2: winbar), or 0 if none.
+      local function click(row, col)
+        api.nvim_set_var('clicked', 0)
+        api.nvim_input_mouse('left', 'press', '', 0, row, col)
+        api.nvim_input_mouse('left', 'release', '', 0, row, col)
+        return api.nvim_get_var('clicked')
+      end
+      exec([[
+        function Click(minwid, ...)
+          let g:clicked = a:minwid
+        endfunction
+      ]])
+      -- Float with border "x" except at the top, winbar on row 1, statuscolumn on row 2.
+      local win = api.nvim_open_win(api.nvim_create_buf(false, true), true, {
+        relative = 'editor',
+        row = 1,
+        col = 4,
+        width = 8,
+        height = 2,
+        border = { '', '', '', 'x', 'x', 'x', 'x', 'x' },
+      })
+      api.nvim_set_option_value('statuscolumn', '%1@Click@s%X', { win = win })
+      api.nvim_set_option_value('winbar', '%2@Click@wb%X', { win = win })
+      command('redraw')
+      eq(1, click(2, 5)) -- Statuscolumn.
+      eq(0, click(2, 4)) -- Left border next to statuscolumn.
+      eq(2, click(1, 5)) -- Winbar.
+      command('wincmd p')
+      eq(0, click(1, 4)) -- Left border next to winbar: focuses the float like any border click.
+      eq(win, api.nvim_get_current_win())
+      eq(0, click(1, 13)) -- Right border next to winbar.
+      command('wincmd p')
+      eq(0, click(3, 5)) -- Bottom border below statuscolumn.
+      eq(win, api.nvim_get_current_win())
+
+      command('tabnew | redraw')
+      api.nvim_input_mouse('left', 'press', '', 0, 0, -1) -- Left of the tabline.
       command('redraw')
     end)
 

@@ -20,6 +20,7 @@ local options_list = {
       'startofline',
       N_ 'many jump commands move the cursor to the first non-blank\ncharacter of a line',
     },
+    { 'follow', N_ 'multicursor: motions cascade to all cursors' },
     { 'paragraphs', N_ 'nroff macro names that separate paragraphs' },
     { 'sections', N_ 'nroff macro names that separate sections' },
     { 'path', N_ 'list of directory names used for file searching' },
@@ -513,8 +514,6 @@ for header_number, options in ipairs(options_list) do
       table.insert(lines, '\t' .. local_to_window)
     elseif info.scope == 'tab' then
       table.insert(lines, '\t' .. local_to_tabpage)
-    else
-      assert(info.scope == 'global')
     end
 
     local shortname = info.shortname or name

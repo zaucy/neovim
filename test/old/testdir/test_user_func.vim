@@ -357,15 +357,9 @@ endfunc
 " Test for defining a function reference in the global scope
 func Test_add_funcref_to_global_scope()
   let x = g:
-  let caught_E862 = 0
-  try
-    func x.Xfunc()
-      return 1
-    endfunc
-  catch /E862:/
-    let caught_E862 = 1
-  endtry
-  call assert_equal(1, caught_E862)
+  call assert_fails("exe \"func x.Xfunc()\nreturn 1\nendfunc\"",
+        \ 'E862: Cannot use g: here')
+  call assert_false(has_key(g:, 'Xfunc'))
 endfunc
 
 func Test_funccall_garbage_collect()
@@ -862,6 +856,28 @@ func Test_defer_wrong_arguments()
   call v9.CheckScriptFailure(lines, 'E1013: Argument 1: type mismatch, expected string but got number')
 endfunc
 
+" The arguments bound in a partial count for the maximum number of arguments
+" of a deferred function.  Without the check the arguments were stored past
+" the end of an array (only detected with ASan or valgrind).
+func Test_defer_partial_too_many_args()
+  func s:DeferTarget(...)
+    let g:defer_argc = a:0
+  endfunc
+  func s:DeferPartial(bound)
+    let P = function('s:DeferTarget', range(a:bound))
+    defer P(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)
+  endfunc
+  call s:DeferPartial(0)
+  call assert_equal(20, g:defer_argc)
+  call assert_fails('call s:DeferPartial(1)', 'E740:')
+  call assert_fails('call s:DeferPartial(5)', 'E740:')
+  call assert_fails('call s:DeferPartial(20)', 'E740:')
+  call assert_fails('defer s:DeferTarget(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21)', 'E740:')
+  unlet g:defer_argc
+  delfunc s:DeferTarget
+  delfunc s:DeferPartial
+endfunc
+
 " Test for calling a deferred function after an exception
 func Test_defer_after_exception()
   let g:callTrace = []
@@ -1009,6 +1025,49 @@ func Test_func_return_in_try_verbose()
   delfunc TryReturnList
   delfunc TryReturnNumber
   delfunc TryReturnOverlongString
+endfunc
+
+" Test for garbage collection while the arguments of a deferred function are
+" only referenced by the deferred call.  They must not be freed.
+func Test_defer_garbagecollect()
+  let lines =<< trim END
+    let s:res = []
+    let s:res2 = []
+    func s:Add(...)
+      call add(s:res, a:000)
+    endfunc
+    func s:Fn()
+      defer s:Add([1, [2]], {'a': [3]}, (4, [5]))
+      let F = function('s:Add', [[6]])
+      defer F({'b': [7]})
+      unlet F
+      defer add(s:res2, [8])
+      call test_garbagecollect_now()
+    endfunc
+    call s:Fn()
+    call assert_equal([[[6], {'b': [7]}], [[1, [2]], {'a': [3]}, (4, [5])]],
+          \ s:res)
+    call assert_equal([[8]], s:res2)
+  END
+  call map(lines, {s -> substitute(s, ', (4, \[5\])', '', 'g')})  " Nvim: XXX
+  call CheckSourceSuccess(lines)
+endfunc
+
+" A function called through a Funcref cannot delete or redefine itself.
+func Test_delete_redefine_running_funcref()
+  func s:SelfDelete()
+    call assert_fails('delfunc s:SelfDelete',
+          \ 'E131: Cannot delete function s:SelfDelete: It is in use')
+    call assert_fails("exe \"func! s:SelfDelete()\\nendfunc\"",
+          \ 'E127: Cannot redefine function ' .. expand('<SID>')
+          \ .. 'SelfDelete: It is in use')
+    return 'ran'
+  endfunc
+  for F in [function('s:SelfDelete'), funcref('s:SelfDelete')]
+    call assert_equal('ran', F())
+    call assert_equal('ran', F())
+  endfor
+  delfunc s:SelfDelete
 endfunc
 
 " vim: shiftwidth=2 sts=2 expandtab

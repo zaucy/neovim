@@ -16,42 +16,42 @@ local M = {}
 --- @field dir string
 
 --- A table with the following fields:
---- @class nvim.spellfile.Opts
+--- @class nvim.spellfile.Config
 ---
 --- The base URL from where the spellfiles are downloaded. Uses `g:spellfile_URL`
 --- if it's set, otherwise https://ftp.nluug.nl/pub/vim/runtime/spell.
---- @field url? string
+--- @field url string
 ---
 --- Number of milliseconds after which the [vim.net.request()] times out.
 --- (default: 15000)
---- @field timeout_ms? integer
+--- @field timeout_ms integer
 ---
 --- Whether to ask user to confirm download.
 --- (default: `true`)
---- @field confirm? boolean
+--- @field confirm boolean
 
---- @type nvim.spellfile.Opts
+--- @type nvim.spellfile.Config
 local config = {
   url = vim.g.spellfile_URL or 'https://ftp.nluug.nl/pub/vim/runtime/spell',
   timeout_ms = 15000,
   confirm = true,
 }
 
---- Configure spellfile download options. For example:
+--- Configure spellfile download options. Omit {opts} to retrieve the current
+--- configuration. Otherwise, update only the supplied fields.
+---
+--- For example:
 --- ```lua
 --- require('nvim.spellfile').config({ url = '...' })
 --- ```
---- @param opts nvim.spellfile.Opts? When omitted or `nil`, retrieve the
----   current configuration. Otherwise, a configuration table.
---- @return nvim.spellfile.Opts? : Current config if {opts} is omitted.
+--- @param opts Partial<nvim.spellfile.Config>?
+--- @return nvim.spellfile.Config? : Current config if {opts} is omitted.
 function M.config(opts)
   vim.validate('opts', opts, 'table', true)
   if not opts then
     return vim.deepcopy(config, true)
   end
-  for k, v in
-    pairs(opts --[[@as table<any,any>]])
-  do
+  for k, v in pairs(opts) do
     config[k] = v
   end
 end
@@ -141,12 +141,18 @@ end
 --- @return boolean ok, integer|nil status, string|nil err
 local function fetch_file_sync(url, outpath)
   local done, err, res = false, nil, nil
-  vim.net.request(url, { outpath = outpath }, function(e, r)
+  local req = vim.net.request(url, { outpath = outpath }, function(e, r)
     err, res, done = e, r, true
   end)
   vim.wait(config.timeout_ms, function()
     return done
   end, 50, false)
+  if not done then -- Timed out: remove the partial file.
+    req:close(function()
+      os.remove(outpath)
+    end)
+    return false, nil, 'timeout'
+  end
 
   local status = res and res.status or 0
   local ok = (not err) and ((status >= 200 and status < 300) or (status == 0 and file_ok(outpath)))
