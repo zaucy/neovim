@@ -32,14 +32,25 @@ local rename_ns = api.nvim_create_namespace('nvim.lsp.rename_range')
 --- @return boolean
 local function ctx_is_valid(ctx)
   local bufnr = ctx.bufnr
-  if
-    not bufnr
-    or not api.nvim_buf_is_valid(bufnr)
-    or api.nvim_get_current_buf() ~= bufnr
-    or lsp.util.buf_versions[bufnr] ~= ctx.version
-  then
+  if not bufnr or not api.nvim_buf_is_valid(bufnr) or lsp.util.buf_versions[bufnr] ~= ctx.version then
     return false
   end
+
+  local cur_buf = api.nvim_get_current_buf()
+  local cur_pos ---@type vim.Pos
+  if cur_buf == bufnr then
+    cur_pos = vim.pos.cursor(0)
+  elseif vim.bo[cur_buf].buftype == 'mbuf' then
+    local cursor = api.nvim_win_get_cursor(0)
+    local ok, mapped = pcall(api.nvim_buf_map_pos, cur_buf, { cursor[1] - 1, cursor[2] }, {})
+    if not ok or type(mapped) ~= 'table' or mapped.is_virtual or mapped.buf ~= bufnr then
+      return false
+    end
+    cur_pos = vim.pos.cursor(bufnr, { mapped.row + 1, mapped.col })
+  else
+    return false
+  end
+
   ---@type lsp.Position?
   local p = ctx.params and ctx.params.position
   if not p then
@@ -52,7 +63,6 @@ local function ctx_is_valid(ctx)
     return false
   end
 
-  local cur_pos = vim.pos.cursor(0)
   local pos = vim.pos.lsp(bufnr, p, enc)
   return cur_pos == pos
 end
@@ -232,6 +242,20 @@ local function get_locations(method, context, opts)
 
   local pos = opts.pos or vim.pos.cursor(0)
   local buf = pos.buf
+  if api.nvim_buf_is_valid(buf) and vim.bo[buf].buftype == 'mbuf' then
+    local ok, mapped = pcall(api.nvim_buf_map_pos, buf, { pos.row, pos.col }, {})
+    if
+      ok
+      and type(mapped) == 'table'
+      and not mapped.is_virtual
+      and mapped.buf
+      and mapped.buf > 0
+      and api.nvim_buf_is_valid(mapped.buf)
+    then
+      buf = mapped.buf
+      pos = vim.pos.cursor(buf, { mapped.row + 1, mapped.col })
+    end
+  end
 
   local clients = lsp.get_clients({ method = method, bufnr = buf })
   if not next(clients) then
@@ -783,6 +807,27 @@ function M.rename(new_name, opts)
 
   opts = opts or {}
   local bufnr = vim._resolve_bufnr(opts.bufnr)
+  local win = api.nvim_get_current_win()
+  if api.nvim_buf_is_valid(bufnr) and vim.bo[bufnr].buftype == 'mbuf' then
+    local row, col = 0, 0
+    local target_win = api.nvim_win_get_buf(win) == bufnr and win or vim.fn.bufwinid(bufnr)
+    if target_win ~= -1 then
+      local cursor = api.nvim_win_get_cursor(target_win)
+      row, col = cursor[1] - 1, cursor[2]
+      win = target_win
+    end
+    local ok, mapped = pcall(api.nvim_buf_map_pos, bufnr, { row, col }, {})
+    if
+      ok
+      and type(mapped) == 'table'
+      and not mapped.is_virtual
+      and mapped.buf
+      and mapped.buf > 0
+      and api.nvim_buf_is_valid(mapped.buf)
+    then
+      bufnr = mapped.buf
+    end
+  end
   local clients = lsp.get_clients({
     bufnr = bufnr,
     name = opts.name,
@@ -796,8 +841,6 @@ function M.rename(new_name, opts)
   if #clients == 0 then
     vim.notify('[LSP] Rename, no matching language servers with rename capability.')
   end
-
-  local win = api.nvim_get_current_win()
 
   -- Compute early to account for cursor movements after going async
   local cword = vim.fn.expand('<cword>')

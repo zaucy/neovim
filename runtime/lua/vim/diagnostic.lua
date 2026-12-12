@@ -457,17 +457,46 @@ end
 ---@param buf integer Buffer number
 ---@param diagnostics vim.Diagnostic.Set[]
 ---@param opts? vim.diagnostic.Opts Display options to pass to |vim.diagnostic.show()|
+--- @param src_buf integer
+--- @return integer[]
+local function get_observing_mbufs(src_buf)
+  local observers = {} --- @type integer[]
+  for _, b in ipairs(api.nvim_list_bufs()) do
+    if b ~= src_buf and api.nvim_buf_is_loaded(b) and vim.bo[b].buftype == 'mbuf' then
+      local ok, groups = pcall(api.nvim_buf_get_mbuf, b, {})
+      if ok and groups then
+        for _, g in ipairs(groups) do
+          if not g.is_virtual and g.buf == src_buf then
+            observers[#observers + 1] = b
+            break
+          end
+        end
+      end
+    end
+  end
+  return observers
+end
+
 function M.set(namespace, buf, diagnostics, opts)
   vim.validate('opts', opts, 'table', true)
   M._store.set(namespace, buf, diagnostics)
   M.show(namespace, buf, nil, opts)
 
+  local resolved = vim._resolve_bufnr(buf)
   api.nvim_exec_autocmds('DiagnosticChanged', {
     modeline = false,
-    buf = vim._resolve_bufnr(buf),
+    buf = resolved,
     -- TODO(lewis6991): should this be deepcopy()'d like they are in vim.diagnostic.get()
     data = { diagnostics = diagnostics },
   })
+
+  for _, mbuf in ipairs(get_observing_mbufs(resolved)) do
+    api.nvim_exec_autocmds('DiagnosticChanged', {
+      modeline = false,
+      buf = mbuf,
+      data = { diagnostics = M.get(mbuf) },
+    })
+  end
 end
 
 --- Get namespace metadata.

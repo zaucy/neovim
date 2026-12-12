@@ -720,7 +720,7 @@ Integer nvim_buf_set_extmark(Buffer buf, Integer ns_id, Integer line, Integer co
       int dummig;
       VirtText jtem = parse_virt_text(a.items[j].data.array, err, &dummig, false);
       kv_push(virt_lines.data.virt_lines,
-              ((struct virt_line){ jtem, virt_lines_flags, virt_lines_overflow }));
+              ((struct virt_line){ jtem, virt_lines_flags, virt_lines_overflow, NULL }));
       if (ERROR_SET(err)) {
         goto error;
       }
@@ -834,21 +834,6 @@ Integer nvim_buf_set_extmark(Buffer buf, Integer ns_id, Integer line, Integer co
       col2 = c;
     }
 
-    if (decor_state.win->w_buffer != b) {
-      int mbuf_r = slice_src_row_to_mbuf_row(decor_state.win->w_buffer, b, r);
-      if (mbuf_r < 0) {
-        return id;
-      }
-      int mbuf_line2 = (line2 == r)
-                       ? mbuf_r
-                       : slice_src_row_to_mbuf_row(decor_state.win->w_buffer, b, line2);
-      if (mbuf_line2 < 0) {
-        mbuf_line2 = mbuf_r;
-      }
-      r = mbuf_r;
-      line2 = mbuf_line2;
-    }
-
     DecorPriority subpriority = 0;
     if (HAS_KEY(opts, set_extmark, _subpriority)) {
       VALIDATE_RANGE((opts->_subpriority >= 0 && opts->_subpriority <= UINT16_MAX),
@@ -856,6 +841,90 @@ Integer nvim_buf_set_extmark(Buffer buf, Integer ns_id, Integer line, Integer co
         goto error;
       });
       subpriority = (DecorPriority)opts->_subpriority;
+    }
+
+    bool clipped_top = false;
+    if (decor_state.win->w_buffer != b) {
+      buf_T *mbuf = decor_state.win->w_buffer;
+      int seg_mbuf_start = 0;
+      int seg_mbuf_end = -1;
+      int seg_src_start = 0;
+      int seg_src_end = -1;
+      bool has_seg = false;
+
+      if (decor_state.provider_src_buf == b) {
+        seg_mbuf_start = decor_state.provider_seg_start;
+        seg_mbuf_end = decor_state.provider_seg_end;
+        seg_src_start = decor_state.provider_seg_src_start;
+        seg_src_end = decor_state.provider_seg_src_end;
+        has_seg = true;
+      } else if (decor_state.row >= 0) {
+        buf_slice_entry_T *e = slice_find_flat(mbuf, (linenr_T)(decor_state.row + 1));
+        if (e != NULL) {
+          buf_group_T *g = &kv_A(mbuf->b_slices->groups, e->group_idx);
+          if (!g->is_virtual && g->src_buf == b) {
+            seg_mbuf_start = (int)(e->slice_start - 1);
+            seg_mbuf_end = (int)(e->slice_end - 1);
+            seg_src_start = (int)(e->src_start - 1);
+            seg_src_end = (int)(e->src_end - 1);
+            has_seg = true;
+          }
+        }
+      }
+      if (!has_seg) {
+        for (size_t gi = 0; gi < kv_size(mbuf->b_slices->groups) && !has_seg; gi++) {
+          buf_group_T *g = &kv_A(mbuf->b_slices->groups, gi);
+          if (g->is_virtual || g->src_buf != b) {
+            continue;
+          }
+          for (size_t ii = 0; ii < kv_size(g->intervals); ii++) {
+            buf_interval_T *it = &kv_A(g->intervals, ii);
+            int s_start = (int)(it->src_start - 1);
+            int s_end = (int)(it->src_end - 1);
+            if (r <= s_end && line2 >= s_start) {
+              seg_mbuf_start = (int)(it->slice_start - 1);
+              seg_mbuf_end = (int)(it->slice_end - 1);
+              seg_src_start = s_start;
+              seg_src_end = s_end;
+              has_seg = true;
+              break;
+            }
+          }
+        }
+      }
+
+      bool is_point = (r == line2 && c == col2);
+      if (!has_seg || r > seg_src_end || line2 < seg_src_start
+          || (!is_point && line2 == seg_src_start && col2 == 0)) {
+        clear_virttext(&virt_text.data.virt_text);
+        clear_virtlines(&virt_lines.data.virt_lines);
+        xfree(url);
+        return (Integer)id;
+      }
+
+      clipped_top = (r < seg_src_start);
+      if (clipped_top) {
+        r = seg_mbuf_start;
+        c = 0;
+      } else {
+        r = seg_mbuf_start + (r - seg_src_start);
+      }
+
+      if (line2 > seg_src_end) {
+        line2 = seg_mbuf_end + 1;
+        col2 = 0;
+      } else {
+        line2 = seg_mbuf_start + (line2 - seg_src_start);
+      }
+    }
+
+    if (clipped_top) {
+      clear_virttext(&virt_text.data.virt_text);
+      clear_virtlines(&virt_lines.data.virt_lines);
+      hl.flags &= (uint16_t)~(kSHUIWatched | kSHUIWatchedOverlay);
+      if (hl.flags & kSHConceal) {
+        hl.flags |= kSHConcealCont;
+      }
     }
 
     if (kv_size(virt_text.data.virt_text)) {
@@ -869,6 +938,8 @@ Integer nvim_buf_set_extmark(Buffer buf, Integer ns_id, Integer line, Integer co
       sh.url = url;
       decor_range_add_sh(&decor_state, r, c, line2, col2, &sh, true, (uint32_t)ns_id, id,
                          subpriority);
+    } else {
+      xfree(url);
     }
   } else {
     if (opts->ephemeral) {
@@ -1154,7 +1225,9 @@ void nvim__buf_set_conceal_provider(Buffer buf, Boolean enabled, Error *err)
     return;
   }
   FOR_ALL_TAB_WINDOWS(tp, wp) {
-    if (wp->w_buffer == b) {
+    if (wp->w_buffer == b
+        || (kv_size(b->b_slice_observers) > 0 && buf_is_slice(wp->w_buffer)
+            && slice_has_source(wp->w_buffer, b))) {
       changed_window_setting(wp);
     }
   }

@@ -100,6 +100,23 @@ typedef struct {
   bool running_decor_provider;
   bool itr_valid;
   bool conceal_only;  ///< Measurement state: omit non-conceal and virtual-position ranges.
+
+  MarkTreeIter src_itr[1];
+  buf_T *last_src_buf;
+  int last_src_row;
+  int src_seg_start;      ///< 0-indexed inclusive mbuf start row of current slice segment
+  int src_seg_end;        ///< 0-indexed inclusive mbuf end row of current slice segment
+  int src_seg_src_start;  ///< 0-indexed inclusive src start row of current slice segment
+  int src_seg_src_end;    ///< 0-indexed inclusive src end row of current slice segment
+  bool src_itr_valid;
+
+  /// Active source-buffer slice segment during a decoration provider callback,
+  /// used to clamp ephemeral source extmarks accurately.
+  buf_T *provider_src_buf;
+  int provider_seg_start;
+  int provider_seg_end;
+  int provider_seg_src_start;
+  int provider_seg_src_end;
 } DecorState;
 
 EXTERN DecorState decor_state INIT( = { 0 });

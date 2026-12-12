@@ -30,6 +30,7 @@
 #include "nvim/option_vars.h"
 #include "nvim/plines.h"
 #include "nvim/pos_defs.h"
+#include "nvim/slice.h"
 #include "nvim/state.h"
 #include "nvim/state_defs.h"
 #include "nvim/types_defs.h"
@@ -95,17 +96,64 @@ static const uint32_t inline_filter[kMTMetaCount] = {[kMTMetaInline] = kMTFilter
 /// 'concealcursor' does not reveal the line. Cheap: does not walk the marktree.
 bool line_has_extconceal(win_T *wp, linenr_T lnum)
 {
-  return lnum > 0 && lnum <= wp->w_buffer->b_ml.ml_line_count && has_extconceal(wp)
-         && !conceal_cursor_reveals_line(wp, lnum);
+  if (lnum <= 0 || lnum > wp->w_buffer->b_ml.ml_line_count
+      || conceal_cursor_reveals_line(wp, lnum)) {
+    return false;
+  }
+  if (!wp->w_p_wrap || wp->w_p_cole <= 0) {
+    return false;
+  }
+  buf_T *buf = wp->w_buffer;
+  if (buf_meta_total(buf, kMTMetaConceal) > 0 || buf->b_conceal_providers > 0) {
+    return true;
+  }
+  if (buf_is_slice(buf)) {
+    buf_T *sb = NULL;
+    int sr = -1;
+    if (slice_get_source_row(buf, (int)lnum - 1, &sb, &sr) && sb != NULL) {
+      return buf_meta_total(sb, kMTMetaConceal) > 0 || sb->b_conceal_providers > 0;
+    }
+  }
+  return false;
 }
 
 /// Whether extmark-conceal (see CharsizeArg.extconceal_off), including marks an `_on_conceal`
 /// provider adds on demand, may change the layout of `wp`.
 bool has_extconceal(win_T *wp)
 {
-  return wp->w_p_wrap && wp->w_p_cole > 0
-         && (buf_meta_total(wp->w_buffer, kMTMetaConceal) > 0
-             || wp->w_buffer->b_conceal_providers > 0);
+  if (!wp->w_p_wrap || wp->w_p_cole <= 0) {
+    return false;
+  }
+  buf_T *buf = wp->w_buffer;
+  if (buf_meta_total(buf, kMTMetaConceal) > 0 || buf->b_conceal_providers > 0) {
+    return true;
+  }
+  if (buf_is_slice(buf)) {
+    for (size_t i = 0; i < kv_size(buf->b_slices->groups); i++) {
+      const buf_group_T *g = &kv_A(buf->b_slices->groups, i);
+      if (!g->is_virtual && g->src_buf != NULL
+          && (buf_meta_total(g->src_buf, kMTMetaConceal) > 0
+              || g->src_buf->b_conceal_providers > 0)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool slice_line_has_inline_virt(const buf_T *buf, linenr_T lnum)
+{
+  if (buf_meta_total(buf, kMTMetaInline) > 0) {
+    return true;
+  }
+  if (buf_is_slice(buf)) {
+    buf_T *sb = NULL;
+    int sr = -1;
+    if (slice_get_source_row(buf, (int)lnum - 1, &sb, &sr) && sb != NULL) {
+      return buf_meta_total(sb, kMTMetaInline) > 0;
+    }
+  }
+  return false;
 }
 
 /// Prepare the structure passed to charsize functions.
@@ -124,9 +172,36 @@ CSType init_charsize_arg(CharsizeArg *csarg, win_T *wp, linenr_T lnum, char *lin
   csarg->use_tabstop = !wp->w_p_list || wp->w_p_lcs_chars.tab1;
 
   if (lnum > 0) {
-    if (marktree_itr_get_filter(wp->w_buffer->b_marktree, lnum - 1, 0, lnum, 0,
-                                inline_filter, csarg->iter)) {
-      csarg->virt_row = lnum - 1;
+    buf_T *buf = wp->w_buffer;
+    if (!buf_is_slice(buf)) {
+      if (marktree_itr_get_filter(buf->b_marktree, lnum - 1, 0, lnum, 0,
+                                  inline_filter, csarg->iter)) {
+        csarg->virt_row = lnum - 1;
+      }
+    } else if (buf_meta_total(buf, kMTMetaInline) > 0) {
+      if (marktree_itr_get_filter(buf->b_marktree, lnum - 1, 0, lnum, 0,
+                                  inline_filter, csarg->iter)) {
+        csarg->virt_row = lnum - 1;
+      } else {
+        csarg->iter->x = NULL;
+        buf_T *sb = NULL;
+        int sr = -1;
+        MarkTreeIter tmp[1] = { 0 };
+        if (slice_get_source_row(buf, (int)lnum - 1, &sb, &sr) && sb != NULL
+            && buf_meta_total(sb, kMTMetaInline) > 0
+            && marktree_itr_get_filter(sb->b_marktree, sr, 0, sr + 1, 0, inline_filter, tmp)) {
+          csarg->virt_row = lnum - 1;
+        }
+      }
+    } else {
+      buf_T *sb = NULL;
+      int sr = -1;
+      if (slice_get_source_row(buf, (int)lnum - 1, &sb, &sr) && sb != NULL
+          && buf_meta_total(sb, kMTMetaInline) > 0
+          && marktree_itr_get_filter(sb->b_marktree, sr, 0, sr + 1, 0,
+                                     inline_filter, csarg->iter)) {
+        csarg->virt_row = lnum - 1;
+      }
     }
   }
 
@@ -164,7 +239,7 @@ CSType init_charsize_arg_skip_cur_text(CharsizeArg *csarg, win_T *wp, linenr_T l
 {
   CSType cstype = init_charsize_arg(csarg, wp, 0, line);
   csarg->skip_cur_text = true;
-  if (lnum > 0 && buf_meta_total(wp->w_buffer, kMTMetaInline) > 0) {
+  if (lnum > 0 && slice_line_has_inline_virt(wp->w_buffer, lnum)) {
     csarg->virt_row = lnum - 1;
     cstype = kCharsizeRegular;
   }
@@ -173,9 +248,8 @@ CSType init_charsize_arg_skip_cur_text(CharsizeArg *csarg, win_T *wp, linenr_T l
 
 /// Total width of inline virtual text at buffer column "col" of row "row", advancing "iter".
 /// Call with non-decreasing "col", like the walks in charsize_regular().
-static int inline_virt_text_width(win_T *wp, MarkTreeIter *iter, int row, int col)
+static int inline_virt_text_width(win_T *wp, buf_T *buf, MarkTreeIter *iter, int row, int col)
 {
-  buf_T *const buf = wp->w_buffer;
   int width = 0;
   while (true) {
     MTKey mark = marktree_itr_current(iter);
@@ -194,6 +268,42 @@ static int inline_virt_text_width(win_T *wp, MarkTreeIter *iter, int row, int co
     marktree_itr_next_filter(buf->b_marktree, iter, row + 1, 0, inline_filter);
   }
   return width;
+}
+
+static void charsize_add_inline_marks(CharsizeArg *csarg, win_T *wp, buf_T *tree_buf,
+                                      MarkTreeIter *iter, int tree_row, int col, colnr_T vcol,
+                                      bool use_tabstop, int *size, int *tab_size)
+{
+  buf_T *buf = wp->w_buffer;
+  while (true) {
+    MTKey mark = marktree_itr_current(iter);
+    if (mark.pos.row != tree_row || mark.pos.col > col) {
+      break;
+    } else if (mark.pos.col == col) {
+      if (!mt_invalid(mark) && ns_in_win(mark.ns, wp)) {
+        DecorInline decor = mt_decor(mark);
+        DecorVirtText *vt = decor.ext ? decor.data.ext.vt : NULL;
+        while (vt) {
+          if (!(vt->flags & kVTIsLines) && vt->pos == kVPosInline) {
+            if (mt_right(mark)) {
+              csarg->cur_text_width_right += vt->width;
+            } else {
+              csarg->cur_text_width_left += vt->width;
+            }
+            *size += vt->width;
+            if (use_tabstop) {
+              // tab size changes because of the inserted text
+              *size -= *tab_size;
+              *tab_size = tabstop_padding(vcol + *size, buf->b_p_ts, buf->b_p_vts_array);
+              *size += *tab_size;
+            }
+          }
+          vt = vt->next;
+        }
+      }
+    }
+    marktree_itr_next_filter(tree_buf->b_marktree, iter, tree_row + 1, 0, inline_filter);
+  }
 }
 
 /// Collects the extmark-conceal of row `row` into `spans`, without invoking `_on_conceal`.
@@ -341,35 +451,30 @@ CharSize charsize_regular(CharsizeArg *csarg, const char *cur, colnr_T const vco
   if (csarg->virt_row >= 0 && !csarg->skip_cur_text) {
     int tab_size = size;
     int col = (int)(cur - line);
-    while (true) {
-      MTKey mark = marktree_itr_current(csarg->iter);
-      if (mark.pos.row != csarg->virt_row || mark.pos.col > col) {
-        break;
-      } else if (mark.pos.col == col) {
-        if (!mt_invalid(mark) && ns_in_win(mark.ns, wp)) {
-          DecorInline decor = mt_decor(mark);
-          DecorVirtText *vt = decor.ext ? decor.data.ext.vt : NULL;
-          while (vt) {
-            if (!(vt->flags & kVTIsLines) && vt->pos == kVPosInline) {
-              if (mt_right(mark)) {
-                csarg->cur_text_width_right += vt->width;
-              } else {
-                csarg->cur_text_width_left += vt->width;
-              }
-              size += vt->width;
-              if (use_tabstop) {
-                // tab size changes because of the inserted text
-                size -= tab_size;
-                tab_size = tabstop_padding(vcol + size, buf->b_p_ts, buf->b_p_vts_array);
-                size += tab_size;
-              }
-            }
-            vt = vt->next;
-          }
+    if (!buf_is_slice(buf)) {
+      charsize_add_inline_marks(csarg, wp, buf, csarg->iter, csarg->virt_row, col, vcol,
+                                use_tabstop, &size, &tab_size);
+    } else if (buf_meta_total(buf, kMTMetaInline) == 0) {
+      buf_T *sb = NULL;
+      int sr = -1;
+      if (slice_get_source_row(buf, csarg->virt_row, &sb, &sr) && sb != NULL
+          && buf_meta_total(sb, kMTMetaInline) > 0) {
+        charsize_add_inline_marks(csarg, wp, sb, csarg->iter, sr, col, vcol,
+                                  use_tabstop, &size, &tab_size);
+      }
+    } else {
+      charsize_add_inline_marks(csarg, wp, buf, csarg->iter, csarg->virt_row, col, vcol,
+                                use_tabstop, &size, &tab_size);
+      buf_T *sb = NULL;
+      int sr = -1;
+      if (slice_get_source_row(buf, csarg->virt_row, &sb, &sr) && sb != NULL
+          && buf_meta_total(sb, kMTMetaInline) > 0) {
+        MarkTreeIter sitr[1] = { 0 };
+        if (marktree_itr_get_filter(sb->b_marktree, sr, col, sr + 1, 0, inline_filter, sitr)) {
+          charsize_add_inline_marks(csarg, wp, sb, sitr, sr, col, vcol,
+                                    use_tabstop, &size, &tab_size);
         }
       }
-      marktree_itr_next_filter(wp->w_buffer->b_marktree, csarg->iter, csarg->virt_row + 1, 0,
-                               inline_filter);
     }
   }
 
@@ -525,8 +630,17 @@ CharSize charsize_regular(CharsizeArg *csarg, const char *cur, colnr_T const vco
     }
     // Inline virtual text widens the word, so count it like the loop above does for one
     // character. Needs its own iterator, since this looks ahead of "csarg->iter".
-    MarkTreeIter virt_iter[1];
-    int has_virt = csarg->virt_row < 0 ? 0 : -1;  // -1: not sought yet
+    MarkTreeIter virt_iter[1] = { 0 };
+    MarkTreeIter src_virt_iter[1] = { 0 };
+    buf_T *src_virt_buf = NULL;
+    int src_virt_row = -1;
+    int has_virt = (csarg->virt_row < 0 || buf_meta_total(buf, kMTMetaInline) == 0) ? 0 : -1;
+    int has_src_virt = 0;
+    if (csarg->virt_row >= 0 && buf_is_slice(buf)
+        && slice_get_source_row(buf, csarg->virt_row, &src_virt_buf, &src_virt_row)
+        && src_virt_buf != NULL && buf_meta_total(src_virt_buf, kMTMetaInline) > 0) {
+      has_src_virt = -1;
+    }
     // Cells hidden since the previous TAB (see CharSize.hidden).
     int lbr_off = csarg->extconceal_off + hidden;
     // Measure from raw vcols once extmark-conceal separates them from displayed vcols.
@@ -546,8 +660,15 @@ CharSize charsize_regular(CharsizeArg *csarg, const char *cur, colnr_T const vco
         has_virt = marktree_itr_get_filter(buf->b_marktree, csarg->virt_row, col,
                                            csarg->virt_row + 1, 0, inline_filter, virt_iter);
       }
-      int const virt_width = has_virt
-                             ? inline_virt_text_width(wp, virt_iter, csarg->virt_row, col) : 0;
+      if (has_src_virt < 0) {
+        has_src_virt = marktree_itr_get_filter(src_virt_buf->b_marktree, src_virt_row, col,
+                                               src_virt_row + 1, 0, inline_filter, src_virt_iter);
+      }
+      int virt_width = has_virt
+                       ? inline_virt_text_width(wp, buf, virt_iter, csarg->virt_row, col) : 0;
+      if (has_src_virt) {
+        virt_width += inline_virt_text_width(wp, src_virt_buf, src_virt_iter, src_virt_row, col);
+      }
 
       // Size at the raw vcol (where TABs get their tab stops), and the size this walk counts.
       int const raw_w = spans == NULL ? 0
@@ -1131,7 +1252,7 @@ void getvcols(win_T *wp, pos_T *pos1, pos_T *pos2, colnr_T *left, colnr_T *right
 bool win_may_fill(win_T *wp)
 {
   return ((wp->w_p_diff && diffopt_filler())
-          || buf_meta_total(wp->w_buffer, kMTMetaLines));
+          || buf_or_sources_have_meta(wp->w_buffer, kMTMetaLines));
 }
 
 /// Return the number of filler lines above "lnum".

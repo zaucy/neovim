@@ -204,34 +204,85 @@ function M.get_diagnostics(bufnr, opts, clamp)
   end
 
   local resolved = bufnr and vim._resolve_bufnr(bufnr)
-  if resolved and vim.api.nvim_buf_is_valid(resolved) and vim.bo[resolved].buftype == 'mbuf' then
-    local groups = vim.api.nvim_buf_get_mbuf(resolved)
-    for _, group in ipairs(groups) do
-      local src_buf = group.buf
-      if vim.api.nvim_buf_is_valid(src_buf) then
-        local src_diags = M.get_diagnostics(src_buf, {
-          namespace = opts.namespace,
-          severity = opts.severity,
-          enabled = opts.enabled,
-        }, clamp)
-        for _, s in ipairs(group.slices) do
-          for _, d in ipairs(src_diags) do
-            local d_lnum = d.lnum + 1
-            if d_lnum >= s.src_start and d_lnum <= s.src_end then
-              local mapped_lnum = s.slice_start - 1 + (d.lnum - (s.src_start - 1))
-              local mapped_end_lnum = d.end_lnum and (s.slice_start - 1 + (d.end_lnum - (s.src_start - 1))) or mapped_lnum
-              if not opts.lnum or (opts.lnum >= mapped_lnum and opts.lnum <= mapped_end_lnum) then
-                local md = vim.deepcopy(d, true)
-                md.bufnr = resolved
-                md.lnum = mapped_lnum
-                md.end_lnum = mapped_end_lnum
-                table.insert(diagnostics, md)
+  if resolved and api.nvim_buf_is_valid(resolved) and vim.bo[resolved].buftype == 'mbuf' then
+    local shared = require('vim.diagnostic._shared')
+    local ok, groups = pcall(api.nvim_buf_get_mbuf, resolved, {})
+    local max_mbuf_row = clamp and api.nvim_buf_is_loaded(resolved)
+        and math.max(buf_line_count[resolved] - 1, 0)
+      or nil
+
+    if ok and groups then
+      for _, group in ipairs(groups) do
+        local src_buf = not group.is_virtual and group.buf or 0
+        if src_buf > 0 and api.nvim_buf_is_valid(src_buf) then
+          local src_diags = M.get_diagnostics(src_buf, {
+            namespace = opts.namespace,
+            severity = opts.severity,
+          }, false)
+          for _, s in ipairs(group.slices or {}) do
+            local slice_src_last = s.src_end - 1
+            if slice_src_last >= s.src_start then
+              for _, d in ipairs(src_diags) do
+                local enabled_ok = true
+                if opts.enabled ~= nil then
+                  local is_en = vim.diagnostic.is_enabled({ bufnr = resolved, ns_id = d.namespace })
+                    and vim.diagnostic.is_enabled({ bufnr = src_buf, ns_id = d.namespace })
+                  enabled_ok = (is_en and opts.enabled) or (not is_en and not opts.enabled)
+                end
+                if enabled_ok then
+                  local lnum, col, end_lnum, end_col = shared.get_logical_pos(d)
+                  end_lnum = end_lnum or lnum
+                  if end_lnum >= s.src_start and lnum <= slice_src_last then
+                    local clipped_start = math.max(lnum, s.src_start)
+                    local clipped_end = math.min(end_lnum, slice_src_last)
+                    local mapped_lnum = s.slice_start + (clipped_start - s.src_start)
+                    local mapped_end_lnum = s.slice_start + (clipped_end - s.src_start)
+                    local mapped_col = lnum < s.src_start and 0 or (col or 0)
+                    local mapped_end_col = end_lnum > slice_src_last and 0 or (end_col or mapped_col)
+
+                    if max_mbuf_row then
+                      mapped_lnum = math.max(math.min(mapped_lnum, max_mbuf_row), 0)
+                      mapped_end_lnum = math.max(math.min(mapped_end_lnum, max_mbuf_row), 0)
+                      mapped_col = math.max(mapped_col, 0)
+                      mapped_end_col = math.max(mapped_end_col, 0)
+                    end
+
+                    if
+                      not opts.lnum
+                      or (opts.lnum >= mapped_lnum and opts.lnum <= mapped_end_lnum)
+                    then
+                      local md = vim.deepcopy(d, true)
+                      md.bufnr = resolved
+                      md.lnum = mapped_lnum
+                      md.end_lnum = mapped_end_lnum
+                      md.col = mapped_col
+                      md.end_col = mapped_end_col
+                      md._extmark_id = nil
+                      table.insert(diagnostics, md)
+                    end
+                  end
+                end
               end
             end
           end
         end
       end
     end
+
+    -- Include any diagnostics set directly on the multibuffer itself.
+    local own_cache = rawget(diagnostic_cache, resolved)
+    if own_cache then
+      if not namespace then
+        for _, diags in pairs(own_cache) do
+          add_all_diags(resolved, diags)
+        end
+      else
+        for _, iter_namespace in ipairs(namespace) do
+          add_all_diags(resolved, own_cache[iter_namespace] or {})
+        end
+      end
+    end
+
     return diagnostics
   end
 

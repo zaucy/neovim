@@ -31,6 +31,8 @@
 #include "nvim/sign.h"
 #include "nvim/slice.h"
 
+typedef kvec_t(SignItem) SignItemVec;
+
 #include "decoration.c.generated.h"
 
 static uint32_t decor_freelist = UINT32_MAX;
@@ -92,6 +94,35 @@ void bufhl_add_hl_pos_offset(buf_T *buf, int src_id, int hl_id, lpos_T pos_start
   }
 }
 
+/// Return true if `buf` (or any live source buffer of `buf` when `buf` is a multibuffer)
+/// has at least one extmark counted in `meta`.
+bool buf_or_sources_have_meta(const buf_T *buf, MetaIndex meta)
+{
+  if (buf == NULL) {
+    return false;
+  }
+  if (buf_meta_total(buf, meta) > 0) {
+    return true;
+  }
+  if (buf_is_slice(buf)) {
+    for (size_t i = 0; i < kv_size(buf->b_slices->groups); i++) {
+      const buf_group_T *g = &kv_A(buf->b_slices->groups, i);
+      if (!g->is_virtual && g->src_buf != NULL && buf_meta_total(g->src_buf, meta) > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// Return true if `buf` (or any live source buffer of `buf` when `buf` is a multibuffer)
+/// has any sign text or sign highlight extmarks.
+bool buf_or_sources_have_signs(const buf_T *buf)
+{
+  return buf_or_sources_have_meta(buf, kMTMetaSignHL)
+         || buf_or_sources_have_meta(buf, kMTMetaSignText);
+}
+
 void decor_redraw(buf_T *buf, int row1, int row2, int col1, DecorInline decor)
 {
   if (decor.ext) {
@@ -104,6 +135,28 @@ void decor_redraw(buf_T *buf, int row1, int row2, int col1, DecorInline decor)
         // changed_lines_redraw_buf(buf, vt_lnum, vt_lnum + 1, 0);
         colnr_T vt_col = vt->flags & kVTIsLines ? 0 : col1;
         changed_lines_invalidate_buf(buf, vt_lnum, vt_col, vt_lnum + 1, 0);
+
+        // Propagate geometry invalidation to observing multibuffers.
+        linenr_T src_lnum = row1 + 1;
+        for (size_t oi = 0; oi < kv_size(buf->b_slice_observers); oi++) {
+          buf_T *sbuf = kv_A(buf->b_slice_observers, oi);
+          if (sbuf == NULL || sbuf == buf || !buf_is_slice(sbuf)) {
+            continue;
+          }
+          for (size_t gi = 0; gi < kv_size(sbuf->b_slices->groups); gi++) {
+            const buf_group_T *g = &kv_A(sbuf->b_slices->groups, gi);
+            if (g->is_virtual || g->src_buf != buf) {
+              continue;
+            }
+            for (size_t ii = 0; ii < kv_size(g->intervals); ii++) {
+              const buf_interval_T *it = &kv_A(g->intervals, ii);
+              if (src_lnum >= it->src_start && src_lnum <= it->src_end) {
+                linenr_T mb_lnum = it->slice_start + (src_lnum - it->src_start) + below;
+                changed_lines_invalidate_buf(sbuf, mb_lnum, vt_col, mb_lnum + 1, 0);
+              }
+            }
+          }
+        }
       }
       vt = vt->next;
     }
@@ -117,13 +170,6 @@ void decor_redraw(buf_T *buf, int row1, int row2, int col1, DecorInline decor)
   } else {
     decor_redraw_sh(buf, row1, row2, decor_sh_from_inline(decor.data.hl));
   }
-
-  for (size_t i = 0; i < kv_size(buf->b_slice_observers); i++) {
-    buf_T *sbuf = kv_A(buf->b_slice_observers, i);
-    if (sbuf != NULL && sbuf != buf) {
-      redraw_buf_later(sbuf, UPD_NOT_VALID);
-    }
-  }
 }
 
 void decor_redraw_sh(buf_T *buf, int row1, int row2, DecorSignHighlight sh)
@@ -135,6 +181,38 @@ void decor_redraw_sh(buf_T *buf, int row1, int row2, DecorSignHighlight sh)
       if (sh.flags & (kSHConceal | kSHConcealOff)) {
         // Extmark-conceal may change the height of the lines.
         changed_lines_invalidate_buf(buf, row1 + 1, 0, row2 + 2, 0);
+
+        for (size_t oi = 0; oi < kv_size(buf->b_slice_observers); oi++) {
+          buf_T *sbuf = kv_A(buf->b_slice_observers, oi);
+          if (sbuf == NULL || sbuf == buf || !buf_is_slice(sbuf)) {
+            continue;
+          }
+          linenr_T s1 = row1 + 1;
+          linenr_T s2 = row2 + 1;
+          for (size_t gi = 0; gi < kv_size(sbuf->b_slices->groups); gi++) {
+            const buf_group_T *g = &kv_A(sbuf->b_slices->groups, gi);
+            if (g->is_virtual || g->src_buf != buf) {
+              continue;
+            }
+            for (size_t ii = 0; ii < kv_size(g->intervals); ii++) {
+              const buf_interval_T *it = &kv_A(g->intervals, ii);
+              if (it->src_end >= s1 && it->src_start <= s2) {
+                linenr_T mb_s = it->slice_start + (MAX(s1, it->src_start) - it->src_start);
+                linenr_T mb_e = it->slice_start + (MIN(s2, it->src_end) - it->src_start);
+                changed_lines_invalidate_buf(sbuf, mb_s, 0, mb_e + 1, 0);
+              }
+            }
+          }
+        }
+      }
+      if ((sh.flags & kSHIsSign) && sh.text[0] != NUL && kv_size(buf->b_slice_observers) > 0) {
+        // Sign text changes can change 'signcolumn=auto' width even when offscreen.
+        for (size_t oi = 0; oi < kv_size(buf->b_slice_observers); oi++) {
+          buf_T *sbuf = kv_A(buf->b_slice_observers, oi);
+          if (sbuf != NULL && sbuf != buf) {
+            redraw_buf_later(sbuf, UPD_VALID);
+          }
+        }
       }
     }
   }
@@ -142,7 +220,9 @@ void decor_redraw_sh(buf_T *buf, int row1, int row2, DecorSignHighlight sh)
     FOR_ALL_WINDOWS_IN_TAB(wp, curtab) {
       // TODO(luukvbaal): redraw only unconcealed lines, and scroll lines below
       // it up or down. Also when opening/closing a fold.
-      if (wp->w_buffer == buf) {
+      if (wp->w_buffer == buf
+          || (kv_size(buf->b_slice_observers) > 0 && buf_is_slice(wp->w_buffer)
+              && slice_has_source(wp->w_buffer, buf))) {
         changed_window_setting(wp);
       }
     }
@@ -211,7 +291,9 @@ void buf_put_decor(buf_T *buf, DecorInline decor, int row, int row2)
 static void may_force_numberwidth_recompute(buf_T *buf, bool unplace)
 {
   FOR_ALL_TAB_WINDOWS(tp, wp) {
-    if (wp->w_buffer == buf
+    if ((wp->w_buffer == buf
+         || (kv_size(buf->b_slice_observers) > 0 && buf_is_slice(wp->w_buffer)
+             && slice_has_source(wp->w_buffer, buf)))
         && wp->w_minscwidth == SCL_NUM
         && (wp->w_p_nu || wp->w_p_rnu)
         && (unplace || wp->w_nrwidth_width < 2)) {
@@ -334,11 +416,14 @@ static void decor_free_inner(DecorVirtText *vt, uint32_t first_idx)
 /// marktree in a public API function (i e any change which adds or deletes marks).
 void decor_state_invalidate(buf_T *buf)
 {
-  if (decor_state.win && (decor_state.win->w_buffer == buf
-                          || (kv_size(buf->b_slice_observers) > 0
-                              && buf_is_slice(decor_state.win->w_buffer)
-                              && slice_has_source(decor_state.win->w_buffer, buf)))) {
-    decor_state.itr_valid = false;
+  if (decor_state.win) {
+    if (decor_state.win->w_buffer == buf) {
+      decor_state.itr_valid = false;
+    }
+    if (kv_size(buf->b_slice_observers) > 0 && buf_is_slice(decor_state.win->w_buffer)
+        && slice_has_source(decor_state.win->w_buffer, buf)) {
+      decor_state.src_itr_valid = false;
+    }
   }
 }
 
@@ -490,9 +575,16 @@ bool decor_redraw_reset(win_T *wp, DecorState *state)
   for (int pos_i = 0; pos_i < 2; pos_i++) {
     for (int i = beg_pos[pos_i]; i < end_pos[pos_i]; i++) {
       DecorRange *const r = &slots[indices[i]].range;
-      if (r->owned && r->kind == kDecorKindVirtText) {
-        clear_virttext(&r->data.vt->data.virt_text);
-        xfree(r->data.vt);
+      if (r->owned) {
+        if (r->kind == kDecorKindVirtText) {
+          clear_virttext(&r->data.vt->data.virt_text);
+          xfree(r->data.vt);
+        } else if (r->kind == kDecorKindVirtLines) {
+          clear_virtlines(&r->data.vt->data.virt_lines);
+          xfree(r->data.vt);
+        } else if (r->kind == kDecorKindHighlight) {
+          xfree((void *)r->data.sh.url);
+        }
       }
     }
   }
@@ -503,8 +595,14 @@ bool decor_redraw_reset(win_T *wp, DecorState *state)
   state->current_end = 0;
   state->future_begin = 0;
   state->new_range_ordering = 0;
+  state->last_src_buf = NULL;
+  state->last_src_row = -1;
+  state->src_seg_start = -1;
+  state->src_itr->x = NULL;
+  state->src_itr_valid = false;
+  state->provider_src_buf = NULL;
 
-  return wp->w_buffer->b_marktree->n_keys;
+  return wp->w_buffer->b_marktree->n_keys > 0;
 }
 
 /// @return true if decor has a virtual position (virtual text or ui_watched)
@@ -606,7 +704,20 @@ bool decor_has_more_decorations(DecorState *state, int row)
   }
 
   MTKey k = marktree_itr_current(state->itr);
-  return (k.pos.row >= 0 && k.pos.row <= row);
+  if (k.pos.row >= 0 && k.pos.row <= row) {
+    return true;
+  }
+
+  if (state->last_src_buf != NULL) {
+    if (!state->src_itr_valid) {
+      return state->last_src_buf->b_marktree->n_keys > 0;
+    }
+    MTKey sk = marktree_itr_current(state->src_itr);
+    if (sk.pos.row >= 0 && sk.pos.row <= state->last_src_row) {
+      return true;
+    }
+  }
+  return false;
 }
 
 static void decor_range_add_from_inline(DecorState *state, int start_row, int start_col,
@@ -730,74 +841,140 @@ void decor_range_add_sh(DecorState *state, int start_row, int start_col, int end
   }
 }
 
+static void slice_decor_add_clamped(DecorState *state, int src_start_r, int start_c,
+                                    int src_end_r, int end_c, DecorInline decor, uint32_t ns,
+                                    uint32_t mark_id)
+{
+  bool clipped_top = (src_start_r < state->src_seg_src_start);
+  int start_r;
+  if (clipped_top) {
+    start_r = state->src_seg_start;
+    start_c = 0;
+  } else {
+    start_r = state->src_seg_start + (src_start_r - state->src_seg_src_start);
+  }
+
+  int end_r;
+  if (src_end_r > state->src_seg_src_end) {
+    // Clamp past-end-of-slice marks to (seg_end + 1, 0): covers the entire last line
+    // of the slice (including hl_eol) and expires cleanly at column 0 of the next row
+    // without bleeding or duplicating into subsequent slices.
+    end_r = state->src_seg_end + 1;
+    end_c = 0;
+  } else {
+    end_r = state->src_seg_start + (src_end_r - state->src_seg_src_start);
+  }
+
+  if (end_r < start_r || (end_r == start_r && end_c < start_c)) {
+    return;
+  }
+
+  if (!clipped_top) {
+    decor_range_add_from_inline(state, start_r, start_c, end_r, end_c,
+                                decor, false, ns, mark_id);
+    return;
+  }
+
+  // Mark started before this slice interval: strip line-anchored decorations
+  // (virt_text, virt_lines, signs, ui_watched) and keep range-spanning highlights/conceal/spell/url.
+  if (decor.ext) {
+    uint32_t idx = decor.data.ext.sh_idx;
+    while (idx != DECOR_ID_INVALID) {
+      DecorSignHighlight sh = kv_A(decor_items, idx);
+      idx = sh.next;
+      if (sh.flags & kSHIsSign) {
+        continue;
+      }
+      sh.flags &= (uint16_t)~(kSHUIWatched | kSHUIWatchedOverlay);
+      if (sh.flags & kSHConceal) {
+        sh.flags |= kSHConcealCont;
+      }
+      decor_range_add_sh(state, start_r, start_c, end_r, end_c, &sh, false, ns, mark_id, 0);
+    }
+  } else {
+    DecorSignHighlight sh = decor_sh_from_inline(decor.data.hl);
+    if (!(sh.flags & kSHIsSign)) {
+      sh.flags &= (uint16_t)~(kSHUIWatched | kSHUIWatchedOverlay);
+      if (sh.flags & kSHConceal) {
+        sh.flags |= kSHConcealCont;
+      }
+      decor_range_add_sh(state, start_r, start_c, end_r, end_c, &sh, false, ns, mark_id, 0);
+    }
+  }
+}
+
 static void slice_decor_add_source_marks(win_T *wp, int row, DecorState *state)
 {
-  buf_T *src_buf = NULL;
-  int src_row = -1;
-  if (!slice_get_source_row(wp->w_buffer, row, &src_buf, &src_row) || src_buf == NULL) {
-    return;
-  }
-  if (src_buf->b_marktree->n_keys == 0) {
-    return;
-  }
-
   linenr_T lnum = (linenr_T)(row + 1);
-  buf_interval_T *it = slice_find_interval(wp->w_buffer, lnum, NULL);
+  buf_slice_entry_T *e = slice_find_flat(wp->w_buffer, lnum);
+  if (e == NULL) {
+    state->last_src_buf = NULL;
+    state->last_src_row = -1;
+    state->src_seg_start = -1;
+    state->src_itr->x = NULL;
+    state->src_itr_valid = false;
+    return;
+  }
 
-  // If this line is the top_row or the first line of an interval,
-  // query for overlapping marks that started on an earlier line in src_buf.
-  if (row == state->top_row || (it != NULL && lnum == it->slice_start)) {
-    MarkTreeIter ov_itr[1] = { 0 };
-    if (marktree_itr_get_overlap(src_buf->b_marktree, src_row, 0, ov_itr)) {
+  buf_group_T *g = &kv_A(wp->w_buffer->b_slices->groups, e->group_idx);
+  if (g->is_virtual || g->src_buf == NULL || g->src_buf->b_ml.ml_mfp == NULL) {
+    state->last_src_buf = NULL;
+    state->last_src_row = -1;
+    state->src_seg_start = -1;
+    state->src_itr->x = NULL;
+    state->src_itr_valid = false;
+    return;
+  }
+
+  buf_T *src_buf = g->src_buf;
+  int seg_mbuf_start = (int)(e->slice_start - 1);
+  int seg_mbuf_end = (int)(e->slice_end - 1);
+  int seg_src_start = (int)(e->src_start - 1);
+  int seg_src_end = (int)(e->src_end - 1);
+  int src_row = seg_src_start + (row - seg_mbuf_start);
+
+  buf_T *prev_src_buf = state->last_src_buf;
+  int prev_src_row = state->last_src_row;
+  int prev_seg_start = state->src_seg_start;
+  int prev_col_last = state->col_last;
+
+  state->last_src_buf = src_buf;
+  state->last_src_row = src_row;
+  state->src_seg_start = seg_mbuf_start;
+  state->src_seg_end = seg_mbuf_end;
+  state->src_seg_src_start = seg_src_start;
+  state->src_seg_src_end = seg_src_end;
+
+  if (src_buf->b_marktree->n_keys == 0) {
+    state->src_itr->x = NULL;
+    state->src_itr_valid = true;
+    return;
+  }
+
+  bool entered_new_seg = (src_buf != prev_src_buf || seg_mbuf_start != prev_seg_start
+                          || row == seg_mbuf_start || prev_src_row < seg_src_start
+                          || prev_src_row >= src_row);
+  bool skipped_in_seg = (!entered_new_seg && (src_row > prev_src_row + 1 || !state->src_itr_valid));
+
+  if (entered_new_seg || skipped_in_seg) {
+    if (marktree_itr_get_overlap(src_buf->b_marktree, src_row, 0, state->src_itr)) {
       MTPair pair;
-      while (marktree_itr_step_overlap(src_buf->b_marktree, ov_itr, &pair)) {
+      while (marktree_itr_step_overlap(src_buf->b_marktree, state->src_itr, &pair)) {
         MTKey m = pair.start;
         if (mt_invalid(m) || !mt_decor_any(m) || !ns_in_win(m.ns, wp)) {
           continue;
         }
-        int start_r = slice_src_row_to_mbuf_row(wp->w_buffer, src_buf, pair.start.pos.row);
-        int start_c = pair.start.pos.col;
-        if (start_r < 0) {
-          start_r = row;
-          start_c = 0;
+        if (skipped_in_seg
+            && (pair.start.pos.row < prev_src_row
+                || (pair.start.pos.row == prev_src_row && pair.start.pos.col <= prev_col_last))) {
+          continue;
         }
-        int end_r = (pair.end_pos.row == src_row)
-                    ? row
-                    : slice_src_row_to_mbuf_row(wp->w_buffer, src_buf, pair.end_pos.row);
-        int end_c = pair.end_pos.col;
-        if (end_r < 0) {
-          end_r = (it != NULL) ? (int)(it->slice_end - 1) : row;
-          end_c = MAXCOL;
-        }
-        decor_range_add_from_inline(state, start_r, start_c, end_r, end_c,
-                                    mt_decor(m), false, m.ns, m.id);
+        slice_decor_add_clamped(state, pair.start.pos.row, pair.start.pos.col,
+                                pair.end_pos.row, pair.end_pos.col,
+                                mt_decor(m), m.ns, m.id);
       }
     }
-  }
-
-  // Now add all marks that start on src_row
-  MarkTreeIter itr[1] = { 0 };
-  if (marktree_itr_get(src_buf->b_marktree, src_row, 0, itr)) {
-    while (itr->x) {
-      MTKey mark = marktree_itr_current(itr);
-      if (mark.pos.row < 0 || mark.pos.row != src_row) {
-        break;
-      }
-      if (!mt_invalid(mark) && !mt_end(mark) && mt_decor_any(mark) && ns_in_win(mark.ns, wp)) {
-        MTPos endpos = marktree_get_altpos(src_buf->b_marktree, mark, NULL);
-        int end_r = (endpos.row == src_row)
-                    ? row
-                    : slice_src_row_to_mbuf_row(wp->w_buffer, src_buf, endpos.row);
-        int end_c = endpos.col;
-        if (end_r < 0) {
-          end_r = (it != NULL) ? (int)(it->slice_end - 1) : row;
-          end_c = MAXCOL;
-        }
-        decor_range_add_from_inline(state, row, mark.pos.col, end_r, end_c,
-                                    mt_decor(mark), false, mark.ns, mark.id);
-      }
-      marktree_itr_next(src_buf->b_marktree, itr);
-    }
+    state->src_itr_valid = true;
   }
 }
 
@@ -863,6 +1040,36 @@ int decor_redraw_col_impl(win_T *wp, int col, int win_col, bool hidden, DecorSta
 
 next_mark:
     marktree_itr_next(buf->b_marktree, state->itr);
+  }
+
+  if (state->last_src_buf != NULL && buf_is_slice(buf)) {
+    buf_T *const src_buf = state->last_src_buf;
+    int const src_row = state->last_src_row;
+    if (!state->src_itr_valid) {
+      marktree_itr_get(src_buf->b_marktree, src_row, state->col_last + 1, state->src_itr);
+      state->src_itr_valid = true;
+    }
+
+    while (true) {
+      MTKey mark = marktree_itr_current(state->src_itr);
+      if (mark.pos.row < 0 || mark.pos.row > src_row) {
+        break;
+      } else if (mark.pos.row == src_row && mark.pos.col > col) {
+        col_last = MIN(col_last, mark.pos.col - 1);
+        break;
+      }
+
+      if (mt_invalid(mark) || mt_end(mark) || !mt_decor_any(mark) || !ns_in_win(mark.ns, wp)) {
+        goto next_src_mark;
+      }
+
+      MTPos endpos = marktree_get_altpos(src_buf->b_marktree, mark, NULL);
+      slice_decor_add_clamped(state, mark.pos.row, mark.pos.col, endpos.row, endpos.col,
+                              mt_decor(mark), mark.ns, mark.id);
+
+next_src_mark:
+      marktree_itr_next(src_buf->b_marktree, state->src_itr);
+    }
   }
 
   int *const indices = state->ranges_i.items;
@@ -1124,37 +1331,15 @@ int sign_item_cmp(const void *p1, const void *p2)
 static const uint32_t sign_filter[kMTMetaCount] = {[kMTMetaSignText] = kMTFilterSelect,
                                                    [kMTMetaSignHL] = kMTFilterSelect };
 
-/// Return the signs and highest priority sign attributes on a row.
-///
-/// @param[out] sattrs Output array for sign text and texthl id
-/// @param[out] line_id Highest priority linehl id
-/// @param[out] cul_id Highest priority culhl id
-/// @param[out] num_id Highest priority numhl id
-void decor_redraw_signs(win_T *wp, buf_T *buf, int row, SignTextAttrs sattrs[], int *line_id,
-                        int *cul_id, int *num_id)
+static void decor_collect_signs_for_row(win_T *wp, buf_T *buf, int row, SignItemVec *signs,
+                                        int *num_text)
 {
-  if (!buf_has_signs(buf)) {
-    return;
-  }
-
-  if (buf_is_slice(buf)) {
-    buf_T *src_buf = NULL;
-    int src_row = -1;
-    if (!slice_get_source_row(buf, row, &src_buf, &src_row) || src_buf == NULL) {
-      return;
-    }
-    buf = src_buf;
-    row = src_row;
-  }
-
-  if (!buf_has_signs(buf)) {
+  if (row < 0 || !buf_has_signs(buf)) {
     return;
   }
 
   MTPair pair;
-  int num_text = 0;
   MarkTreeIter itr[1] = { 0 };
-  kvec_t(SignItem) signs = KV_INITIAL_VALUE;
   // TODO(bfredl): integrate with main decor loop.
   if (!marktree_itr_get_overlap(buf->b_marktree, row, 0, itr)) {
     return;
@@ -1162,8 +1347,8 @@ void decor_redraw_signs(win_T *wp, buf_T *buf, int row, SignTextAttrs sattrs[], 
   while (marktree_itr_step_overlap(buf->b_marktree, itr, &pair)) {
     if (!mt_invalid(pair.start) && mt_decor_sign(pair.start) && ns_in_win(pair.start.ns, wp)) {
       DecorSignHighlight *sh = decor_find_sign(mt_decor(pair.start));
-      num_text += (sh->text[0] != NUL);
-      kv_push(signs, ((SignItem){ sh, pair.start.id }));
+      *num_text += (sh->text[0] != NUL);
+      kv_push(*signs, ((SignItem){ sh, pair.start.id }));
     }
   }
 
@@ -1176,11 +1361,38 @@ void decor_redraw_signs(win_T *wp, buf_T *buf, int row, SignTextAttrs sattrs[], 
     }
     if (!mt_invalid(mark) && !mt_end(mark) && mt_decor_sign(mark) && ns_in_win(mark.ns, wp)) {
       DecorSignHighlight *sh = decor_find_sign(mt_decor(mark));
-      num_text += (sh->text[0] != NUL);
-      kv_push(signs, ((SignItem){ sh, mark.id }));
+      *num_text += (sh->text[0] != NUL);
+      kv_push(*signs, ((SignItem){ sh, mark.id }));
     }
 
     marktree_itr_next_filter(buf->b_marktree, itr, row + 1, 0, sign_filter);
+  }
+}
+
+/// Return the signs and highest priority sign attributes on a row.
+///
+/// @param[out] sattrs Output array for sign text and texthl id
+/// @param[out] line_id Highest priority linehl id
+/// @param[out] cul_id Highest priority culhl id
+/// @param[out] num_id Highest priority numhl id
+void decor_redraw_signs(win_T *wp, buf_T *buf, int row, SignTextAttrs sattrs[], int *line_id,
+                        int *cul_id, int *num_id)
+{
+  if (row < 0) {
+    return;
+  }
+
+  int num_text = 0;
+  SignItemVec signs = KV_INITIAL_VALUE;
+
+  decor_collect_signs_for_row(wp, buf, row, &signs, &num_text);
+
+  if (buf_is_slice(buf)) {
+    buf_T *src_buf = NULL;
+    int src_row = -1;
+    if (slice_get_source_row(buf, row, &src_buf, &src_row) && src_buf != NULL) {
+      decor_collect_signs_for_row(wp, src_buf, src_row, &signs, &num_text);
+    }
   }
 
   if (kv_size(signs)) {
@@ -1301,6 +1513,12 @@ void buf_signcols_count_range(buf_T *buf, int row1, int row2, int add, TriState 
 void decor_redraw_end(DecorState *state)
 {
   state->win = NULL;
+  state->last_src_buf = NULL;
+  state->last_src_row = -1;
+  state->src_seg_start = -1;
+  state->src_itr->x = NULL;
+  state->src_itr_valid = false;
+  state->provider_src_buf = NULL;
 }
 
 bool decor_redraw_eol(win_T *wp, DecorState *state, int *eol_attr, int eol_col)
@@ -1338,7 +1556,8 @@ static inline bool decor_virt_line_wrap(win_T *wp, VirtLineOverflow overflow)
 /// @param skip_cells Cell offset for the target_row. Pass NULL when only the row count is needed.
 ///
 /// @return Number of rows occupied by the virtual line.
-int decor_virt_line_rows(win_T *wp, const struct virt_line *vl, int target_row, int *skip_cells)
+int decor_virt_line_rows_buf(win_T *wp, buf_T *buf, const struct virt_line *vl, int target_row,
+                             int *skip_cells)
 {
   if (skip_cells != NULL) {
     *skip_cells = 0;
@@ -1351,7 +1570,7 @@ int decor_virt_line_rows(win_T *wp, const struct virt_line *vl, int target_row, 
     return 1;
   }
   VirtText vt = vl->line;
-  buf_T *buf = wp->w_buffer;
+  buf_T *ts_buf = buf != NULL ? buf : (vl->owner_buf != NULL ? vl->owner_buf : wp->w_buffer);
   int vcol = 0;
   int row_cells = 0;
   int row = 0;
@@ -1364,7 +1583,7 @@ int decor_virt_line_rows(win_T *wp, const struct virt_line *vl, int target_row, 
       int bytes_to_next_char = utfc_ptr2len(virt_str);
       // Need to compute cell width due to TAB & double width cell chars
       int cells = (*virt_str == TAB)
-                  ? tabstop_padding(vcol, buf->b_p_ts, buf->b_p_vts_array)
+                  ? tabstop_padding(vcol, ts_buf->b_p_ts, ts_buf->b_p_vts_array)
                   : utf_ptr2cells(virt_str);
       virt_str += bytes_to_next_char;
       // Wrap before total row cell length would exceed the window size
@@ -1384,23 +1603,76 @@ int decor_virt_line_rows(win_T *wp, const struct virt_line *vl, int target_row, 
   return row + 1;
 }
 
+int decor_virt_line_rows(win_T *wp, const struct virt_line *vl, int target_row, int *skip_cells)
+{
+  return decor_virt_line_rows_buf(wp, vl->owner_buf ? vl->owner_buf : wp->w_buffer, vl,
+                                  target_row, skip_cells);
+}
+
+static int decor_virt_lines_emit_row(win_T *wp, buf_T *owner_buf, int mrow, bool want_above,
+                                     int *num_below, VirtLines *lines)
+{
+  if (owner_buf == NULL || mrow < 0 || !buf_meta_total(owner_buf, kMTMetaLines)) {
+    return 0;
+  }
+  MarkTreeIter itr[1] = { 0 };
+  if (!marktree_itr_get_filter(owner_buf->b_marktree, mrow, 0, mrow + 1, 0, lines_filter, itr)) {
+    return 0;
+  }
+
+  int n_virt_lines = 0;
+  while (true) {
+    MTKey mark = marktree_itr_current(itr);
+    if (mark.pos.row < 0 || mark.pos.row > mrow) {
+      break;
+    }
+    DecorVirtText *vt = mt_decor_virt(mark);
+    if (mark.pos.row == mrow && !mt_invalid(mark) && ns_in_win(mark.ns, wp)) {
+      while (vt) {
+        VirtLines virt_lines = vt->data.virt_lines;
+        if ((vt->flags & kVTIsLines) && kv_size(virt_lines) > 0) {
+          bool above = (vt->flags & kVTLinesAbove) != 0;
+          if (above == want_above) {
+            if (decor_virt_line_wrap(wp, kv_A(virt_lines, 0).overflow)) {
+              for (int i = 0; i < (int)kv_size(virt_lines); i++) {
+                int rows = decor_virt_line_rows_buf(wp, owner_buf, &kv_A(virt_lines, i), 0, NULL);
+                n_virt_lines += rows;
+                if (num_below && !above) {
+                  (*num_below) += rows;
+                }
+              }
+            } else {
+              n_virt_lines += (int)kv_size(virt_lines);
+              if (num_below && !above) {
+                (*num_below) += (int)kv_size(virt_lines);
+              }
+            }
+            if (lines) {
+              for (size_t i = 0; i < kv_size(virt_lines); i++) {
+                struct virt_line vl_copy = kv_A(virt_lines, i);
+                vl_copy.owner_buf = owner_buf;
+                kv_push(*lines, vl_copy);
+              }
+            }
+          }
+        }
+        vt = vt->next;
+      }
+    }
+    if (!marktree_itr_next_filter(owner_buf->b_marktree, itr, mrow + 1, 0, lines_filter)) {
+      break;
+    }
+  }
+  return n_virt_lines;
+}
+
 /// @param apply_folds Only count virtual lines that are not in folds.
 /// @return Number of rows occupied by the virtual lines.
 int decor_virt_lines(win_T *wp, int start_row, int end_row, int *num_below, VirtLines *lines,
                      bool apply_folds)
 {
   buf_T *buf = wp->w_buffer;
-  bool has_virt = buf_meta_total(buf, kMTMetaLines) > 0;
-  if (!has_virt && buf_is_slice(buf)) {
-    for (size_t i = 0; i < kv_size(buf->b_slices->groups); i++) {
-      buf_T *sb = kv_A(buf->b_slices->groups, i).src_buf;
-      if (sb != NULL && buf_meta_total(sb, kMTMetaLines) > 0) {
-        has_virt = true;
-        break;
-      }
-    }
-  }
-  if (!has_virt) {
+  if (!buf_or_sources_have_meta(buf, kMTMetaLines)) {
     // Only pay for what you use: in case virt_lines feature is not active
     // in a buffer, plines do not need to access the marktree at all
     return 0;
@@ -1408,106 +1680,87 @@ int decor_virt_lines(win_T *wp, int start_row, int end_row, int *num_below, Virt
 
   assert(start_row >= 0);
 
-  int n_virt_lines = 0;
-
-  if (buf_meta_total(buf, kMTMetaLines)) {
+  if (!buf_is_slice(buf)) {
     MarkTreeIter itr[1] = { 0 };
-    if (marktree_itr_get_filter(buf->b_marktree, MAX(start_row - 1, 0), 0, end_row, 0,
-                                lines_filter, itr)) {
-      while (true) {
-        MTKey mark = marktree_itr_current(itr);
-        DecorVirtText *vt = mt_decor_virt(mark);
-        if (!mt_invalid(mark) && ns_in_win(mark.ns, wp)) {
-          while (vt) {
-            VirtLines virt_lines = vt->data.virt_lines;
-            if ((vt->flags & kVTIsLines) && kv_size(virt_lines) > 0) {
-              bool above = vt->flags & kVTLinesAbove;
-              int mrow = mark.pos.row;
-              int draw_row = mrow + (above ? 0 : 1);
-              if (draw_row >= start_row && draw_row < end_row
-                  && (!apply_folds || !(hasFolding(wp, mrow + 1, NULL, NULL)
-                                        || decor_conceal_line(wp, mrow, false)))) {
-                // All virtual lines from the same extmark have the same overflow flag.
-                if (decor_virt_line_wrap(wp, kv_A(virt_lines, 0).overflow)) {
-                  // Iterates over each virtual line summing number of rows.
-                  // Rows belonging to previous line are accumulated in num_below.
-                  for (int i = 0; i < (int)kv_size(virt_lines); i++) {
-                    int rows = decor_virt_line_rows(wp, &kv_A(virt_lines, i), 0, NULL);
-                    n_virt_lines += rows;
-                    if (num_below && !above) {
-                      (*num_below) += rows;
-                    }
-                  }
-                } else {
-                  // If virtual lines don't wrap there is no need to iterate over them.
-                  n_virt_lines += (int)kv_size(virt_lines);
+    if (!marktree_itr_get_filter(buf->b_marktree, MAX(start_row - 1, 0), 0, end_row, 0,
+                                 lines_filter, itr)) {
+      return 0;
+    }
+
+    int n_virt_lines = 0;
+    while (true) {
+      MTKey mark = marktree_itr_current(itr);
+      DecorVirtText *vt = mt_decor_virt(mark);
+      if (!mt_invalid(mark) && ns_in_win(mark.ns, wp)) {
+        while (vt) {
+          VirtLines virt_lines = vt->data.virt_lines;
+          if ((vt->flags & kVTIsLines) && kv_size(virt_lines) > 0) {
+            bool above = vt->flags & kVTLinesAbove;
+            int mrow = mark.pos.row;
+            int draw_row = mrow + (above ? 0 : 1);
+            if (draw_row >= start_row && draw_row < end_row
+                && (!apply_folds || !(hasFolding(wp, mrow + 1, NULL, NULL)
+                                      || decor_conceal_line(wp, mrow, false)))) {
+              // All virtual lines from the same extmark have the same overflow flag.
+              if (decor_virt_line_wrap(wp, kv_A(virt_lines, 0).overflow)) {
+                // Iterates over each virtual line summing number of rows.
+                // Rows belonging to previous line are accumulated in num_below.
+                for (int i = 0; i < (int)kv_size(virt_lines); i++) {
+                  int rows = decor_virt_line_rows(wp, &kv_A(virt_lines, i), 0, NULL);
+                  n_virt_lines += rows;
                   if (num_below && !above) {
-                    (*num_below) += (int)kv_size(virt_lines);
+                    (*num_below) += rows;
                   }
                 }
-                if (lines) {
-                  kv_splice(*lines, virt_lines);
+              } else {
+                // If virtual lines don't wrap there is no need to iterate over them.
+                n_virt_lines += (int)kv_size(virt_lines);
+                if (num_below && !above) {
+                  (*num_below) += (int)kv_size(virt_lines);
                 }
               }
+              if (lines) {
+                kv_splice(*lines, virt_lines);
+              }
             }
-            vt = vt->next;
           }
-        }
-
-        if (!marktree_itr_next_filter(buf->b_marktree, itr, end_row, 0, lines_filter)) {
-          break;
+          vt = vt->next;
         }
       }
+
+      if (!marktree_itr_next_filter(buf->b_marktree, itr, end_row, 0, lines_filter)) {
+        break;
+      }
     }
+    return n_virt_lines;
   }
 
-  if (buf_is_slice(buf)) {
-    for (int r = start_row; r < end_row; r++) {
+  // Multibuffer: for each draw position `r`, emit in strict order:
+  // 1) below (!above) marks of `r - 1` (source buffer, then mbuf), counted in `num_below`
+  //    — works at EOF sentinel `r == ml_line_count` too.
+  // 2) above marks of `r` (mbuf, then source buffer).
+  int n_virt_lines = 0;
+  for (int r = start_row; r < end_row; r++) {
+    int prev_r = r - 1;
+    if (prev_r >= 0 && prev_r < buf->b_ml.ml_line_count
+        && (!apply_folds || !(hasFolding(wp, prev_r + 1, NULL, NULL)
+                              || decor_conceal_line(wp, prev_r, false)))) {
+      buf_T *prev_sb = NULL;
+      int prev_sr = -1;
+      if (slice_get_source_row(buf, prev_r, &prev_sb, &prev_sr) && prev_sb != NULL) {
+        n_virt_lines += decor_virt_lines_emit_row(wp, prev_sb, prev_sr, false, num_below, lines);
+      }
+      n_virt_lines += decor_virt_lines_emit_row(wp, buf, prev_r, false, num_below, lines);
+    }
+
+    if (r >= 0 && r < buf->b_ml.ml_line_count
+        && (!apply_folds || !(hasFolding(wp, r + 1, NULL, NULL)
+                              || decor_conceal_line(wp, r, false)))) {
+      n_virt_lines += decor_virt_lines_emit_row(wp, buf, r, true, num_below, lines);
       buf_T *sb = NULL;
       int sr = -1;
-      if (slice_get_source_row(buf, r, &sb, &sr) && sb != NULL
-          && buf_meta_total(sb, kMTMetaLines)) {
-        MarkTreeIter sitr[1] = { 0 };
-        if (marktree_itr_get_filter(sb->b_marktree, MAX(sr - 1, 0), 0, sr + 1, 0,
-                                    lines_filter, sitr)) {
-          while (true) {
-            MTKey mark = marktree_itr_current(sitr);
-            DecorVirtText *vt = mt_decor_virt(mark);
-            if (!mt_invalid(mark) && ns_in_win(mark.ns, wp)) {
-              while (vt) {
-                VirtLines virt_lines = vt->data.virt_lines;
-                if ((vt->flags & kVTIsLines) && kv_size(virt_lines) > 0) {
-                  bool above = vt->flags & kVTLinesAbove;
-                  int mrow = mark.pos.row;
-                  int draw_row = mrow + (above ? 0 : 1);
-                  if (draw_row == sr + (above ? 0 : 1)) {
-                    if (decor_virt_line_wrap(wp, kv_A(virt_lines, 0).overflow)) {
-                      for (int i = 0; i < (int)kv_size(virt_lines); i++) {
-                        int rows = decor_virt_line_rows(wp, &kv_A(virt_lines, i), 0, NULL);
-                        n_virt_lines += rows;
-                        if (num_below && !above) {
-                          (*num_below) += rows;
-                        }
-                      }
-                    } else {
-                      n_virt_lines += (int)kv_size(virt_lines);
-                      if (num_below && !above) {
-                        (*num_below) += (int)kv_size(virt_lines);
-                      }
-                    }
-                    if (lines) {
-                      kv_splice(*lines, virt_lines);
-                    }
-                  }
-                }
-                vt = vt->next;
-              }
-            }
-            if (!marktree_itr_next_filter(sb->b_marktree, sitr, sr + 1, 0, lines_filter)) {
-              break;
-            }
-          }
-        }
+      if (slice_get_source_row(buf, r, &sb, &sr) && sb != NULL) {
+        n_virt_lines += decor_virt_lines_emit_row(wp, sb, sr, true, num_below, lines);
       }
     }
   }

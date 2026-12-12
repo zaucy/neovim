@@ -1150,6 +1150,37 @@ end
 ---
 ---@param filter? vim.lsp.get_clients.Filter
 ---@return vim.lsp.Client[]: List of |vim.lsp.Client| objects
+--- Resolve an `mbuf` handle to the live backing source buffer at its cursor position.
+---@param bufnr integer
+---@return integer
+local function resolve_mbuf_bufnr(bufnr)
+  if bufnr and api.nvim_buf_is_valid(bufnr) and vim.bo[bufnr].buftype == 'mbuf' then
+    local row, col = 0, 0
+    if api.nvim_get_current_buf() == bufnr then
+      local cur = api.nvim_win_get_cursor(0)
+      row, col = cur[1] - 1, cur[2]
+    else
+      local win = vim.fn.bufwinid(bufnr)
+      if win ~= -1 then
+        local cur = api.nvim_win_get_cursor(win)
+        row, col = cur[1] - 1, cur[2]
+      end
+    end
+    local ok, mapped = pcall(api.nvim_buf_map_pos, bufnr, { row, col }, {})
+    if
+      ok
+      and type(mapped) == 'table'
+      and not mapped.is_virtual
+      and mapped.buf
+      and mapped.buf > 0
+      and api.nvim_buf_is_valid(mapped.buf)
+    then
+      return mapped.buf
+    end
+  end
+  return bufnr
+end
+
 function lsp.get_clients(filter)
   validate('filter', filter, 'table', true)
 
@@ -1157,7 +1188,7 @@ function lsp.get_clients(filter)
 
   local clients = {} --- @type vim.lsp.Client[]
 
-  local bufnr = filter.bufnr and vim._resolve_bufnr(filter.bufnr)
+  local bufnr = filter.bufnr and resolve_mbuf_bufnr(vim._resolve_bufnr(filter.bufnr))
 
   for _, client in pairs(lsp.client._all) do
     if
@@ -1165,7 +1196,7 @@ function lsp.get_clients(filter)
       and (filter.id == nil or client.id == filter.id)
       and (filter.bufnr == nil or client.attached_buffers[bufnr])
       and (filter.name == nil or client.name == filter.name)
-      and (filter.method == nil or client:supports_method(filter.method, filter.bufnr))
+      and (filter.method == nil or client:supports_method(filter.method, bufnr))
       and (filter._uninitialized or client.initialized)
     then
       clients[#clients + 1] = client
@@ -1233,7 +1264,7 @@ function lsp.buf_request(bufnr, method, params, handler, on_unsupported)
   validate('handler', handler, 'function', true)
   validate('on_unsupported', on_unsupported, 'function', true)
 
-  bufnr = vim._resolve_bufnr(bufnr)
+  bufnr = resolve_mbuf_bufnr(vim._resolve_bufnr(bufnr))
   local method_supported = false
   local clients = lsp.get_clients({ bufnr = bufnr })
   local client_request_ids = {} --- @type table<integer,integer>
@@ -1289,6 +1320,7 @@ end
 --- a `client_id:result` map.
 ---@return function cancel Function that cancels all requests.
 function lsp.buf_request_all(bufnr, method, params, handler)
+  bufnr = resolve_mbuf_bufnr(vim._resolve_bufnr(bufnr))
   local results = {} --- @type table<integer,{err: lsp.ResponseError?, result: any, context: lsp.HandlerContext}>
   local remaining --- @type integer?
 

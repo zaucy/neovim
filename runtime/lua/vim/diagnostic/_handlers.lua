@@ -320,12 +320,155 @@ local function get_virt_text_chunks(line_diags, opts)
   end
 end
 
+--- Resolve the 0-indexed cursor line for `bufnr`, translating through an active `mbuf` window.
+--- @param bufnr integer
+--- @return integer
+local function get_cursor_lnum_for_buf(bufnr)
+  local cur_buf = api.nvim_get_current_buf()
+  local cursor = api.nvim_win_get_cursor(0)
+  if cur_buf ~= bufnr and api.nvim_buf_is_valid(cur_buf) and vim.bo[cur_buf].buftype == 'mbuf' then
+    local ok, mapped = pcall(api.nvim_buf_map_pos, cur_buf, { cursor[1] - 1, cursor[2] }, {})
+    if ok and type(mapped) == 'table' and not mapped.is_virtual and mapped.buf == bufnr then
+      return mapped.row
+    end
+    return -1
+  end
+  return cursor[1] - 1
+end
+
+--- @param diagnostics table<integer, vim.Diagnostic[]>
+--- @param lnum integer
+--- @return vim.Diagnostic[]
+local function diagnostics_at_lnum(diagnostics, lnum)
+  if lnum < 0 then
+    return {}
+  end
+  if diagnostics[lnum] ~= nil then
+    return diagnostics[lnum]
+  end
+
+  local cursor_diagnostics = {} --- @type vim.Diagnostic[]
+  for _, line_diags in pairs(diagnostics) do
+    for _, diag in ipairs(line_diags) do
+      if diag.end_lnum and lnum >= diag.lnum and lnum <= diag.end_lnum then
+        cursor_diagnostics[#cursor_diagnostics + 1] = diag
+      end
+    end
+  end
+  return cursor_diagnostics
+end
+
+--- @type table<integer, table<integer, { on_hold: fun(), on_move: fun() }>>
+local mbuf_hold_hooks = {}
+--- @type table<integer, table<integer, { src_buf: integer, mbuf_line: integer, on_move: fun() }>>
+local active_mbuf_holds = {}
+--- @type integer?
+local mbuf_hold_augroup = nil
+
+local function ensure_mbuf_hold_autocmds()
+  if mbuf_hold_augroup then
+    return
+  end
+  mbuf_hold_augroup = api.nvim_create_augroup('nvim.diagnostic.mbuf_hold', { clear = true })
+
+  nvim_on('CursorHold', mbuf_hold_augroup, {}, function(ev)
+    local mbuf = ev.buf
+    if not api.nvim_buf_is_valid(mbuf) or vim.bo[mbuf].buftype ~= 'mbuf' then
+      return
+    end
+    local cursor = api.nvim_win_get_cursor(0)
+    local ok, mapped = pcall(api.nvim_buf_map_pos, mbuf, { cursor[1] - 1, cursor[2] }, {})
+    if
+      not ok
+      or type(mapped) ~= 'table'
+      or mapped.is_virtual
+      or not mapped.buf
+      or mapped.buf <= 0
+    then
+      return
+    end
+    local src_buf = mapped.buf
+    for augroup, by_buf in pairs(mbuf_hold_hooks) do
+      local hook = by_buf[src_buf]
+      if hook then
+        hook.on_hold()
+        active_mbuf_holds[mbuf] = active_mbuf_holds[mbuf] or {}
+        active_mbuf_holds[mbuf][augroup] = {
+          src_buf = src_buf,
+          mbuf_line = cursor[1],
+          on_move = hook.on_move,
+        }
+      end
+    end
+  end)
+
+  nvim_on('CursorMoved', mbuf_hold_augroup, {}, function(ev)
+    local mbuf = ev.buf
+    local active = active_mbuf_holds[mbuf]
+    if not active then
+      return
+    end
+    local move_line = api.nvim_win_get_cursor(0)[1]
+    for augroup, entry in pairs(active) do
+      if move_line ~= entry.mbuf_line then
+        active[augroup] = nil
+        if api.nvim_buf_is_valid(entry.src_buf) then
+          entry.on_move()
+        end
+      end
+    end
+    if not next(active) then
+      active_mbuf_holds[mbuf] = nil
+    end
+  end)
+
+  nvim_on('BufWipeout', mbuf_hold_augroup, {}, function(ev)
+    local buf = ev.buf
+    local active = active_mbuf_holds[buf]
+    if active then
+      active_mbuf_holds[buf] = nil
+      for _, entry in pairs(active) do
+        if api.nvim_buf_is_valid(entry.src_buf) then
+          pcall(entry.on_move)
+        end
+      end
+    end
+    for augroup, by_buf in pairs(mbuf_hold_hooks) do
+      by_buf[buf] = nil
+      if not next(by_buf) then
+        mbuf_hold_hooks[augroup] = nil
+      end
+    end
+  end)
+end
+
+--- @param augroup integer
+--- @param buf integer
+local function clear_mbuf_hold_hook(augroup, buf)
+  local by_buf = mbuf_hold_hooks[augroup]
+  if by_buf then
+    by_buf[buf] = nil
+    if not next(by_buf) then
+      mbuf_hold_hooks[augroup] = nil
+    end
+  end
+  for mbuf, active in pairs(active_mbuf_holds) do
+    local entry = active[augroup]
+    if entry and entry.src_buf == buf then
+      active[augroup] = nil
+      if not next(active) then
+        active_mbuf_holds[mbuf] = nil
+      end
+    end
+  end
+end
+
 --- @param namespace integer
 --- @param bufnr integer
 --- @param diagnostics table<integer, vim.Diagnostic[]>
 --- @param opts vim.diagnostic.Opts.VirtualText
 local function render_virtual_text(namespace, bufnr, diagnostics, opts)
-  local lnum = api.nvim_win_get_cursor(0)[1] - 1
+  local lnum = get_cursor_lnum_for_buf(bufnr)
   local buf_len = api.nvim_buf_line_count(bufnr)
   api.nvim_buf_clear_namespace(bufnr, namespace, 0, -1)
 
@@ -388,9 +531,29 @@ local function on_line_hold(buf, augroup, on_hold, on_move)
       end
     end)
   end)
+
+  ensure_mbuf_hold_autocmds()
+  mbuf_hold_hooks[augroup] = mbuf_hold_hooks[augroup] or {}
+  mbuf_hold_hooks[augroup][buf] = { on_hold = on_hold, on_move = on_move }
+
   -- When first loading a buffer CursorHold is emitted before this fn is executed.
   -- So retriggering it once to have proper initial render.
-  api.nvim_exec_autocmds('CursorHold', { buf = buf, group = augroup })
+  local cur_buf = api.nvim_get_current_buf()
+  if cur_buf ~= buf and api.nvim_buf_is_valid(cur_buf) and vim.bo[cur_buf].buftype == 'mbuf' then
+    on_hold()
+    local cursor = api.nvim_win_get_cursor(0)
+    local ok, mapped = pcall(api.nvim_buf_map_pos, cur_buf, { cursor[1] - 1, cursor[2] }, {})
+    if ok and type(mapped) == 'table' and not mapped.is_virtual and mapped.buf == buf then
+      active_mbuf_holds[cur_buf] = active_mbuf_holds[cur_buf] or {}
+      active_mbuf_holds[cur_buf][augroup] = {
+        src_buf = buf,
+        mbuf_line = cursor[1],
+        on_move = on_move,
+      }
+    end
+  else
+    api.nvim_exec_autocmds('CursorHold', { buf = buf, group = augroup })
+  end
 end
 
 M.virtual_text = {}
@@ -433,6 +596,7 @@ function M.virtual_text.show(namespace, bufnr, diagnostics, opts)
   end
 
   api.nvim_clear_autocmds({ group = ns.user_data.virt_text_augroup, buf = bufnr })
+  clear_mbuf_hold_hook(ns.user_data.virt_text_augroup, bufnr)
 
   local line_diagnostics = diagnostic_shared.diagnostic_lines(diagnostics, true)
 
@@ -462,6 +626,9 @@ function M.virtual_text.hide(namespace, bufnr)
   local ns = diagnostic.get_namespace(namespace)
   if ns.user_data.virt_text_ns then
     clear_extmarks(bufnr, ns.user_data.virt_text_ns)
+    if ns.user_data.virt_text_augroup then
+      clear_mbuf_hold_hook(ns.user_data.virt_text_augroup, bufnr)
+    end
     if api.nvim_buf_is_valid(bufnr) then
       api.nvim_clear_autocmds({ group = ns.user_data.virt_text_augroup, buf = bufnr })
     end
@@ -691,6 +858,7 @@ function M.virtual_lines.show(namespace, bufnr, diagnostics, opts)
   end
 
   api.nvim_clear_autocmds({ group = ns.user_data.virt_lines_augroup, buf = bufnr })
+  clear_mbuf_hold_hook(ns.user_data.virt_lines_augroup, bufnr)
 
   diagnostics =
     diagnostic_shared.reformat_diagnostics(vopts.format or format_virtual_lines, diagnostics)
@@ -707,7 +875,7 @@ function M.virtual_lines.show(namespace, bufnr, diagnostics, opts)
       render_virtual_lines(
         ns.user_data.virt_lines_ns,
         bufnr,
-        diagnostic_shared.diagnostics_at_cursor(line_diagnostics),
+        diagnostics_at_lnum(line_diagnostics, get_cursor_lnum_for_buf(bufnr)),
         vopts
       )
     end, function()
@@ -726,6 +894,9 @@ function M.virtual_lines.hide(namespace, bufnr)
   local ns = diagnostic.get_namespace(namespace)
   if ns.user_data.virt_lines_ns then
     clear_extmarks(bufnr, ns.user_data.virt_lines_ns)
+    if ns.user_data.virt_lines_augroup then
+      clear_mbuf_hold_hook(ns.user_data.virt_lines_augroup, bufnr)
+    end
     if api.nvim_buf_is_valid(bufnr) then
       api.nvim_clear_autocmds({ group = ns.user_data.virt_lines_augroup, buf = bufnr })
     end

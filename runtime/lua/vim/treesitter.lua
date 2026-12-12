@@ -333,6 +333,15 @@ function M.get_captures(buf, start, stop)
     start_row, start_col = start[1], start[2]
   end
 
+  if vim.bo[buf].buftype == 'mbuf' and stop == nil then
+    local ok, mapped = pcall(api.nvim_buf_map_pos, buf, { start_row, start_col }, {})
+    if not ok or type(mapped) ~= 'table' or mapped.is_virtual or not mapped.buf or mapped.buf <= 0 then
+      return {}
+    end
+    buf = mapped.buf
+    start_row, start_col = mapped.row, mapped.col
+  end
+
   if stop == nil then
     end_row = type(start) == 'number' and start_row + 1 or start_row
     end_col = type(start) == 'number' and 0 or start_col + 1
@@ -409,8 +418,18 @@ function M.get_captures_at_cursor(win)
   win = win or 0
   local bufnr = api.nvim_win_get_buf(win)
   local cursor = api.nvim_win_get_cursor(win)
+  local row, col = cursor[1] - 1, cursor[2]
 
-  local data = M.get_captures(bufnr, { cursor[1] - 1, cursor[2] })
+  if vim.bo[bufnr].buftype == 'mbuf' then
+    local ok, mapped = pcall(api.nvim_buf_map_pos, bufnr, { row, col }, {})
+    if not ok or type(mapped) ~= 'table' or mapped.is_virtual or not mapped.buf or mapped.buf <= 0 then
+      return {}
+    end
+    bufnr = mapped.buf
+    row, col = mapped.row, mapped.col
+  end
+
+  local data = M.get_captures(bufnr, { row, col })
 
   local captures = {}
 
@@ -477,6 +496,15 @@ function M.get_node(opts)
   end
 
   assert(row >= 0 and col >= 0, 'Invalid position: row and col must be non-negative')
+
+  if vim.bo[bufnr].buftype == 'mbuf' then
+    local ok, mapped = pcall(api.nvim_buf_map_pos, bufnr, { row, col }, {})
+    if not ok or type(mapped) ~= 'table' or mapped.is_virtual or not mapped.buf or mapped.buf <= 0 then
+      return nil
+    end
+    bufnr = mapped.buf
+    row, col = mapped.row, mapped.col
+  end
 
   local ts_range = { row, col, row, col }
 

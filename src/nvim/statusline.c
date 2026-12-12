@@ -752,6 +752,8 @@ void draw_tabline(void)
   redraw_tabline = false;
 }
 
+static bool statuscol_width_probe = false;
+
 /// Build the 'statuscolumn' string for line "lnum". When "relnum" == -1,
 /// the v:lnum and v:relnum variables don't have to be updated.
 ///
@@ -760,11 +762,7 @@ int build_statuscol_str(win_T *wp, linenr_T lnum, int relnum, int virtnum, CharB
                         statuscol_T *stcp)
 {
   if (relnum >= 0) {
-    linenr_T v_lnum = lnum;
-    if (buf_is_slice(wp->w_buffer)) {
-      v_lnum = slice_get_source_lnum(wp->w_buffer, lnum);
-    }
-    set_vim_var_nr(VV_LNUM, v_lnum);
+    set_vim_var_nr(VV_LNUM, lnum);
     set_vim_var_nr(VV_RELNUM, relnum);
   }
   set_vim_var_nr(VV_VIRTNUM, virtnum);
@@ -783,6 +781,18 @@ int build_statuscol_str(win_T *wp, linenr_T lnum, int relnum, int virtnum, CharB
     stl_fill_click_defs(click_defs->def, clickrec, buf.data, width, false);
   }
 
+  return width;
+}
+
+/// Like build_statuscol_str(), used for synthetic max-line-number width probing so
+/// slice-buffer `%l` formats the probe line count directly without remapping.
+int build_statuscol_str_probe(win_T *wp, linenr_T lnum, int relnum, int virtnum, CharBuf buf,
+                              statuscol_T *stcp)
+{
+  bool saved = statuscol_width_probe;
+  statuscol_width_probe = true;
+  int width = build_statuscol_str(wp, lnum, relnum, virtnum, buf, stcp);
+  statuscol_width_probe = saved;
   return width;
 }
 
@@ -1633,7 +1643,18 @@ int build_stl_str_hl(win_T *wp, CharBuf out, char *fmt, OptIndex opt_idx, int op
           goto stcsign;
         }
         int relnum = (int)get_vim_var_nr(VV_RELNUM);
-        num = (!wp->w_p_rnu || (wp->w_p_nu && relnum == 0)) ? (int)get_vim_var_nr(VV_LNUM) : relnum;
+        linenr_T v_lnum = (linenr_T)get_vim_var_nr(VV_LNUM);
+        if (buf_is_slice(wp->w_buffer) && !statuscol_width_probe
+            && !slice_show_lnum(wp->w_buffer, v_lnum)) {
+          break;
+        }
+        if (!wp->w_p_rnu || (wp->w_p_nu && relnum == 0)) {
+          num = (buf_is_slice(wp->w_buffer) && !statuscol_width_probe)
+                ? (int)slice_get_source_lnum(wp->w_buffer, v_lnum)
+                : (int)v_lnum;
+        } else {
+          num = relnum;
+        }
         left_align_num = wp->w_p_rnu && wp->w_p_nu && relnum == 0;
         if (!left_align_num) {
           stl_items[curitem].type = Separate;

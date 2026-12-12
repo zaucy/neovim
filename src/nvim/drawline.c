@@ -700,7 +700,8 @@ static void draw_lnum_col(win_T *wp, winlinevars_T *wlv)
           && (wp->w_skipcol == 0 || wlv->row > 0 || (wp->w_p_nu && wp->w_p_rnu))) {
         char buf[32];
         get_line_number_str(wp, wlv->lnum, buf, sizeof(buf));
-        if (wp->w_skipcol > 0 && wlv->startrow == 0) {
+        if (wp->w_skipcol > 0 && wlv->startrow == 0
+            && (!buf_is_slice(wp->w_buffer) || slice_show_lnum(wp->w_buffer, wlv->lnum))) {
           for (char *c = buf; *c == ' '; c++) {
             *c = '-';
           }
@@ -757,8 +758,8 @@ static void draw_statuscol(win_T *wp, winlinevars_T *wlv, int col_rows, statusco
   // Add potentially truncated width and rebuild before drawing anything.
   if (wp->w_statuscol_line_count != wp->w_nrwidth_line_count) {
     wp->w_statuscol_line_count = wp->w_nrwidth_line_count;
-    int width = build_statuscol_str(wp, wp->w_nrwidth_line_count,
-                                    wp->w_nrwidth_line_count, 0, outbuf, stcp);
+    int width = build_statuscol_str_probe(wp, wp->w_nrwidth_line_count,
+                                          wp->w_nrwidth_line_count, 0, outbuf, stcp);
     if (width > stcp->width) {
       int addwidth = MIN(width - stcp->width, MAX_STCWIDTH - stcp->width);
       wp->w_nrwidth += addwidth;
@@ -1355,13 +1356,15 @@ int win_line(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows, b
   };
 
   buf_T *buf = wp->w_buffer;
-  synblock_T *save_w_s = wp->w_s;
+  buf_T *syn_buf_line = buf;
+  synblock_T *syn_block_line = wp->w_s;
   linenr_T syn_lnum = lnum;
   if (buf_is_slice(buf)) {
     buf_T *sb = NULL;
     int sr = -1;
     if (slice_get_source_row(buf, (int)lnum - 1, &sb, &sr) && sb != NULL) {
-      wp->w_s = &sb->b_s;
+      syn_buf_line = sb;
+      syn_block_line = &sb->b_s;
       syn_lnum = (linenr_T)(sr + 1);
     }
   }
@@ -1376,17 +1379,18 @@ int win_line(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows, b
     // To speed up the loop below, set extra_check when there is linebreak,
     // trailing white space and/or syntax processing to be done.
     extra_check = wp->w_p_lbr;
-    if (syntax_present(wp) && !wp->w_s->b_syn_error && !wp->w_s->b_syn_slow && !has_foldtext) {
+    if (syntax_present_block(syn_block_line) && !syn_block_line->b_syn_error
+        && !syn_block_line->b_syn_slow && !has_foldtext) {
       // Prepare for syntax highlighting in this line.  When there is an
       // error, stop syntax highlighting.
       int save_did_emsg = did_emsg;
       did_emsg = false;
-      syntax_start(wp, syn_lnum);
+      syntax_start_buf(wp, syn_buf_line, syn_block_line, syn_lnum);
       if (did_emsg) {
-        wp->w_s->b_syn_error = true;
+        syn_block_line->b_syn_error = true;
       } else {
         did_emsg = save_did_emsg;
-        if (!wp->w_s->b_syn_slow) {
+        if (!syn_block_line->b_syn_slow) {
           has_syntax = true;
           extra_check = true;
         }
@@ -1732,7 +1736,7 @@ int win_line(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows, b
 
       // Need to restart syntax highlighting for this line.
       if (has_syntax) {
-        syntax_start(wp, syn_lnum);
+        syntax_start_buf(wp, syn_buf_line, syn_block_line, syn_lnum);
       }
     }
   }
@@ -1784,8 +1788,15 @@ int win_line(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows, b
     extra_check = true;
   }
 
-  const bool may_have_inline_virt
-    = !has_foldtext && buf_meta_total(wp->w_buffer, kMTMetaInline) > 0;
+  bool has_inline_virt = buf_meta_total(wp->w_buffer, kMTMetaInline) > 0;
+  if (!has_inline_virt && buf_is_slice(wp->w_buffer)) {
+    buf_T *sb = NULL;
+    int sr = -1;
+    if (slice_get_source_row(wp->w_buffer, (int)lnum - 1, &sb, &sr) && sb != NULL) {
+      has_inline_virt = buf_meta_total(sb, kMTMetaInline) > 0;
+    }
+  }
+  const bool may_have_inline_virt = !has_foldtext && has_inline_virt;
   const bool conceal_enabled = wp->w_p_cole > 0 && !conceal_cursor_reveals_line(wp, lnum);
   bool has_virt_line = false;
   int virt_line_flags = 0;
@@ -2368,13 +2379,13 @@ int win_line(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows, b
           decor_attr = get_syntax_attr(v - 1, spv->spv_has_spell ? &can_spell : NULL, false);
 
           if (did_emsg) {
-            wp->w_s->b_syn_error = true;
+            syn_block_line->b_syn_error = true;
             has_syntax = false;
           } else {
             did_emsg = save_did_emsg;
           }
 
-          if (wp->w_s->b_syn_slow) {
+          if (syn_block_line->b_syn_slow) {
             has_syntax = false;
           }
 
@@ -3388,7 +3399,9 @@ end_check:
         if (virt_row_scroll) {
           virt_line_skip_cells = wp->w_leftcol;
         }
-        draw_virt_text_item(buf,
+        buf_T *vl_buf = kv_A(virt_lines, virt_line_index).owner_buf
+                        ? kv_A(virt_lines, virt_line_index).owner_buf : buf;
+        draw_virt_text_item(vl_buf,
                             (virt_line_flags & kVLLeftcol) ? 0 : win_col_offset,
                             kv_A(virt_lines, virt_line_index).line,
                             kHlModeReplace,
@@ -3457,7 +3470,6 @@ end_check:
   kv_destroy(virt_lines);
   kv_destroy(conceal_spans);
   xfree(foldtext_free);
-  wp->w_s = save_w_s;
   return wlv.row;
 }
 

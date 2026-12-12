@@ -1900,6 +1900,31 @@ function M.symbols_to_items(symbols, bufnr, position_encoding)
   return items
 end
 
+--- Resolve an `mbuf` buffer and 0-indexed `(row, col)` to its live backing source buffer.
+---@param buf integer
+---@param row integer 0-indexed row
+---@param col integer 0-indexed col
+---@return integer buf
+---@return integer row
+---@return integer col
+---@return boolean mapped
+local function resolve_mbuf_pos(buf, row, col)
+  if buf and api.nvim_buf_is_valid(buf) and vim.bo[buf].buftype == 'mbuf' then
+    local ok, mapped = pcall(api.nvim_buf_map_pos, buf, { row, col }, {})
+    if
+      ok
+      and type(mapped) == 'table'
+      and not mapped.is_virtual
+      and mapped.buf
+      and mapped.buf > 0
+      and api.nvim_buf_is_valid(mapped.buf)
+    then
+      return mapped.buf, mapped.row, mapped.col, true
+    end
+  end
+  return buf, row, col, false
+end
+
 --- Creates a `TextDocumentPositionParams` object for the current buffer and cursor position.
 ---
 ---@param win integer?: |window-ID| or 0 for current, defaults to current
@@ -1908,8 +1933,19 @@ end
 ---@see https://microsoft.github.io/language-server-protocol/specifications/specification-current/#textDocumentPositionParams
 function M.make_position_params(win, position_encoding)
   win = win or 0
+  local buf = api.nvim_win_get_buf(win)
+  if vim.bo[buf].buftype == 'mbuf' then
+    local cursor = api.nvim_win_get_cursor(win)
+    local src_buf, src_row, src_col, mapped = resolve_mbuf_pos(buf, cursor[1] - 1, cursor[2])
+    if mapped then
+      return {
+        textDocument = M.make_text_document_params(src_buf),
+        position = vim.pos.cursor(src_buf, { src_row + 1, src_col }):to_lsp(position_encoding),
+      }
+    end
+  end
   return {
-    textDocument = M.make_text_document_params(api.nvim_win_get_buf(win)),
+    textDocument = M.make_text_document_params(buf),
     position = vim.pos.cursor(win):to_lsp(position_encoding),
   }
 end
@@ -1925,7 +1961,19 @@ end
 function M.make_range_params(win, position_encoding)
   win = win or 0
   local buf = api.nvim_win_get_buf(win)
-  local position = vim.pos.cursor(buf, api.nvim_win_get_cursor(win)):to_lsp(position_encoding)
+  local cursor = api.nvim_win_get_cursor(win)
+  local position
+  if vim.bo[buf].buftype == 'mbuf' then
+    local src_buf, src_row, src_col, mapped = resolve_mbuf_pos(buf, cursor[1] - 1, cursor[2])
+    if mapped then
+      buf = src_buf
+      position = vim.pos.cursor(buf, { src_row + 1, src_col }):to_lsp(position_encoding)
+    else
+      position = vim.pos.cursor(buf, cursor):to_lsp(position_encoding)
+    end
+  else
+    position = vim.pos.cursor(buf, cursor):to_lsp(position_encoding)
+  end
   return {
     textDocument = M.make_text_document_params(buf),
     range = { start = position, ['end'] = position },
@@ -1950,6 +1998,35 @@ function M.make_given_range_params(start_pos, end_pos, bufnr, position_encoding)
   bufnr = vim._resolve_bufnr(bufnr)
   local start_row, start_col = unpack(start_pos or api.nvim_buf_get_mark(bufnr, '<'))
   local end_row, end_col = unpack(end_pos or api.nvim_buf_get_mark(bufnr, '>'))
+  if api.nvim_buf_is_valid(bufnr) and vim.bo[bufnr].buftype == 'mbuf' and start_row > 0 then
+    local orig_bufnr = bufnr
+    local orig_start_row = start_row
+    local sb, sr, sc, ok_s = resolve_mbuf_pos(orig_bufnr, start_row - 1, math.max(start_col or 0, 0))
+    if ok_s then
+      local eb, er, ec, ok_e =
+        resolve_mbuf_pos(orig_bufnr, math.max((end_row or start_row) - 1, 0), math.max(end_col or 0, 0))
+      bufnr = sb
+      start_row = sr + 1
+      start_col = sc
+      if ok_e and eb == sb then
+        end_row = er + 1
+        end_col = ec
+      else
+        local ok_info, info = pcall(api.nvim_buf_get_slice_info, orig_bufnr, orig_start_row - 1, {})
+        if ok_info and type(info) == 'table' and info.src_end and info.src_end > 0 then
+          local last_row = info.src_end - 1
+          local last_line = api.nvim_buf_get_lines(sb, last_row, last_row + 1, false)[1] or ''
+          return {
+            textDocument = M.make_text_document_params(sb),
+            range = vim.range(sb, sr, sc, last_row, #last_line):to_lsp(position_encoding),
+          }
+        else
+          end_row = start_row
+          end_col = start_col
+        end
+      end
+    end
+  end
   return {
     textDocument = M.make_text_document_params(bufnr),
     range = vim.range.mark(bufnr, start_row, start_col, end_row, end_col):to_lsp(position_encoding),

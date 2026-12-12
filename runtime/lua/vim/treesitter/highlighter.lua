@@ -689,7 +689,32 @@ function TSHighlighter._on_start()
   local buf_conceal = {} ---@type table<integer, boolean>
   for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
     local buf = api.nvim_win_get_buf(win)
-    if TSHighlighter.active[buf] then
+    if vim.bo[buf].buftype == 'mbuf' then
+      local ok, groups = pcall(api.nvim_buf_get_mbuf, buf, {})
+      if ok and groups then
+        local topline = vim.fn.line('w0', win) - 1
+        local botline = vim.fn.line('w$', win) + 1
+        local win_conceal = vim.wo[win].wrap and vim.wo[win].conceallevel > 0
+        for _, g in ipairs(groups) do
+          local src_buf = not g.is_virtual and g.buf or 0
+          if src_buf > 0 and TSHighlighter.active[src_buf] then
+            for _, sl in ipairs(g.slices or {}) do
+              local vis_start = math.max(sl.slice_start, topline)
+              local vis_end = math.min(sl.slice_end, botline)
+              if vis_start < vis_end then
+                if not buf_ranges[src_buf] then
+                  buf_ranges[src_buf] = {}
+                end
+                buf_conceal[src_buf] = buf_conceal[src_buf] or win_conceal
+                local src_start = sl.src_start + (vis_start - sl.slice_start)
+                local src_end = sl.src_start + (vis_end - sl.slice_start)
+                table.insert(buf_ranges[src_buf], { src_start, src_end })
+              end
+            end
+          end
+        end
+      end
+    elseif TSHighlighter.active[buf] then
       if not buf_ranges[buf] then
         buf_ranges[buf] = {}
       end
@@ -699,41 +724,6 @@ function TSHighlighter._on_start()
       -- last line that is at least partially visible.
       local botline = vim.fn.line('w$', win) + 1
       table.insert(buf_ranges[buf], { topline, botline })
-    elseif vim.bo[buf].buftype == 'mbuf' then
-      local ok, groups = pcall(api.nvim_buf_get_mbuf, buf)
-      if ok and groups then
-        local w0 = vim.fn.line('w0', win)
-        local wdollar = vim.fn.line('w$', win)
-        for _, g in ipairs(groups) do
-          if vim.api.nvim_buf_is_valid(g.buf) and vim.api.nvim_buf_is_loaded(g.buf) then
-            if not TSHighlighter.active[g.buf] then
-              pcall(vim.treesitter.start, g.buf)
-            end
-            local hl = TSHighlighter.active[g.buf]
-            if hl and #hl.tree:trees() == 0 then
-              pcall(function() hl.tree:parse() end)
-            end
-          end
-          if TSHighlighter.active[g.buf] then
-            if not buf_ranges[g.buf] then
-              buf_ranges[g.buf] = {}
-            end
-            buf_conceal[g.buf] = buf_conceal[g.buf]
-              or vim.wo[win].wrap and vim.wo[win].conceallevel > 0
-            for _, sl in ipairs(g.slices or {}) do
-              local m_start = sl[3] or sl[1]
-              local m_end = sl[4] or sl[2]
-              if not (m_end < w0 or m_start > wdollar) then
-                local vis_start = math.max(m_start, w0)
-                local vis_end = math.min(m_end, wdollar)
-                local src_start = sl[1] + (vis_start - m_start)
-                local src_end = sl[1] + (vis_end - m_start)
-                table.insert(buf_ranges[g.buf], { src_start - 1, src_end })
-              end
-            end
-          end
-        end
-      end
     end
   end
   for buf, ranges in pairs(buf_ranges) do
@@ -742,7 +732,7 @@ function TSHighlighter._on_start()
       table.sort(ranges, function(a, b)
         return a[1] < b[1]
       end)
-      if (highlighter._has_conceal and buf_conceal[buf]) or not highlighter.tree:trees()[1] then
+      if highlighter._has_conceal and buf_conceal[buf] then
         -- Conceal sets the 'wrap' layout, which must not wait for an async parse.
         highlighter.tree:parse(ranges)
       else

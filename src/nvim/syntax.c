@@ -305,12 +305,27 @@ void syn_set_timeout(proftime_T *tm)
   syn_tm = tm;
 }
 
-// Start the syntax recognition for a line.  This function is normally called
-// from the screen updating, once for each displayed line.
-// The buffer is remembered in syn_buf, because get_syntax_attr() doesn't get
-// it.  Careful: curbuf and curwin are likely to point to another buffer and
-// window.
-void syntax_start(win_T *wp, linenr_T lnum)
+static void slice_resolve_syntax(win_T *wp, linenr_T lnum, buf_T **buf_out,
+                                 synblock_T **block_out, linenr_T *lnum_out)
+{
+  if (buf_is_slice(wp->w_buffer)) {
+    buf_T *sb = NULL;
+    int sr = -1;
+    if (slice_get_source_row(wp->w_buffer, (int)lnum - 1, &sb, &sr) && sb != NULL) {
+      *buf_out = sb;
+      *block_out = &sb->b_s;
+      *lnum_out = (linenr_T)(sr + 1);
+      return;
+    }
+  }
+  *buf_out = wp->w_buffer;
+  *block_out = wp->w_s;
+  *lnum_out = lnum;
+}
+
+// Start the syntax recognition for a line with explicit buffer and synblock
+// (never aliasing `wp->w_s`).
+void syntax_start_buf(win_T *wp, buf_T *target_buf, synblock_T *target_block, linenr_T lnum)
 {
   synstate_T *last_valid = NULL;
   synstate_T *last_min_valid = NULL;
@@ -322,26 +337,15 @@ void syntax_start(win_T *wp, linenr_T lnum)
 
   current_sub_char = NUL;
 
-  buf_T *target_buf = wp->w_buffer;
-  if (buf_is_slice(wp->w_buffer)) {
-    for (size_t gi = 0; gi < kv_size(wp->w_buffer->b_slices->groups); gi++) {
-      buf_T *b = kv_A(wp->w_buffer->b_slices->groups, gi).src_buf;
-      if (b != NULL && &b->b_s == wp->w_s) {
-        target_buf = b;
-        break;
-      }
-    }
-  }
-
   // After switching buffers, invalidate current_state.
   // Also do this when a change was made, the current state may be invalid
   // then.
-  if (syn_block != wp->w_s
+  if (syn_block != target_block
       || syn_buf != target_buf
       || changedtick != buf_get_changedtick(syn_buf)) {
     invalidate_current_state();
     syn_buf = target_buf;
-    syn_block = wp->w_s;
+    syn_block = target_block;
   }
   changedtick = buf_get_changedtick(syn_buf);
   syn_win = wp;
@@ -738,12 +742,12 @@ static void save_chartab(char *chartab)
 
   // TODO(bfredl): what really now?
   memmove(chartab, syn_buf->b_chartab, (size_t)32);
-  memmove(syn_buf->b_chartab, syn_win->w_s->b_syn_chartab, (size_t)32);
+  memmove(syn_buf->b_chartab, syn_block->b_syn_chartab, (size_t)32);
 }
 
 static void restore_chartab(char *chartab)
 {
-  if (syn_win->w_s->b_syn_isk != empty_string_option) {
+  if (syn_block->b_syn_isk != empty_string_option) {
     memmove(syn_buf->b_chartab, chartab, (size_t)32);
   }
 }
@@ -1351,20 +1355,42 @@ static bool syn_stack_equal(synstate_T *sp)
 //          displayed line
 //          displayed line
 // lnum ->  line below window
+void syntax_start(win_T *wp, linenr_T lnum)
+{
+  buf_T *target_buf = wp->w_buffer;
+  synblock_T *target_block = wp->w_s;
+  linenr_T target_lnum = lnum;
+  slice_resolve_syntax(wp, lnum, &target_buf, &target_block, &target_lnum);
+  syntax_start_buf(wp, target_buf, target_block, target_lnum);
+}
+
 void syntax_end_parsing(win_T *wp, linenr_T lnum)
 {
   synstate_T *sp;
+  synblock_T *target_block = wp->w_s;
+  linenr_T target_lnum = lnum;
 
-  if (syn_block != wp->w_s) {
+  if (buf_is_slice(wp->w_buffer)) {
+    buf_T *sb = NULL;
+    int sr = -1;
+    if (lnum > 1 && slice_get_source_row(wp->w_buffer, (int)lnum - 2, &sb, &sr) && sb != NULL) {
+      target_block = &sb->b_s;
+      target_lnum = (linenr_T)(sr + 2);
+    } else {
+      return;
+    }
+  }
+
+  if (syn_block != target_block) {
     return;  // not the right window
   }
-  sp = syn_stack_find_entry(lnum);
-  if (sp != NULL && sp->sst_lnum < lnum) {
+  sp = syn_stack_find_entry(target_lnum);
+  if (sp != NULL && sp->sst_lnum < target_lnum) {
     sp = sp->sst_next;
   }
 
   if (sp != NULL && sp->sst_change_lnum != 0) {
-    sp->sst_change_lnum = lnum;
+    sp->sst_change_lnum = target_lnum;
   }
 }
 
@@ -1419,6 +1445,22 @@ bool syntax_check_changed(linenr_T lnum)
   }
 
   return retval;
+}
+
+/// Slice-aware wrapper around syntax_check_changed() for win_update().
+bool syntax_check_changed_win(win_T *wp, linenr_T lnum)
+{
+  if (!buf_is_slice(wp->w_buffer)) {
+    return syntax_check_changed(lnum);
+  }
+  buf_T *target_buf = wp->w_buffer;
+  synblock_T *target_block = wp->w_s;
+  linenr_T target_lnum = lnum;
+  slice_resolve_syntax(wp, lnum, &target_buf, &target_block, &target_lnum);
+  if (target_buf != syn_buf || target_block != syn_block || target_lnum != current_lnum + 1) {
+    return false;
+  }
+  return syntax_check_changed(target_lnum);
 }
 
 /// Finish the current line.
@@ -2733,8 +2775,8 @@ static bool syn_regexec(regmmatch_T *rmp, linenr_T lnum, colnr_T col, syn_time_T
       st->match++;
     }
   }
-  if (timed_out && !syn_win->w_s->b_syn_slow) {
-    syn_win->w_s->b_syn_slow = true;
+  if (timed_out && !syn_block->b_syn_slow) {
+    syn_block->b_syn_slow = true;
     msg(_("'redrawtime' exceeded, syntax highlighting disabled"), 0);
   }
 
@@ -3253,7 +3295,7 @@ static void syn_cmd_list(exarg_T *eap, int syncing)
   }
 
   msg_ext_set_kind("list_cmd");
-  if (!syntax_present(curwin)) {
+  if (!syntax_present_block(curwin->w_s)) {
     msg(_(msg_no_items), 0);
     return;
   }
@@ -5519,12 +5561,29 @@ void ex_ownsyntax(exarg_T *eap)
   }
 }
 
+bool syntax_present_block(const synblock_T *block)
+{
+  return block != NULL
+         && (block->b_syn_patterns.ga_len != 0
+             || block->b_syn_clusters.ga_len != 0
+             || block->b_keywtab.ht_used > 0
+             || block->b_keywtab_ic.ht_used > 0);
+}
+
 bool syntax_present(win_T *win)
 {
-  return win->w_s->b_syn_patterns.ga_len != 0
-         || win->w_s->b_syn_clusters.ga_len != 0
-         || win->w_s->b_keywtab.ht_used > 0
-         || win->w_s->b_keywtab_ic.ht_used > 0;
+  if (syntax_present_block(win->w_s)) {
+    return true;
+  }
+  if (buf_is_slice(win->w_buffer)) {
+    for (size_t i = 0; i < kv_size(win->w_buffer->b_slices->groups); i++) {
+      const buf_group_T *g = &kv_A(win->w_buffer->b_slices->groups, i);
+      if (!g->is_virtual && g->src_buf != NULL && syntax_present_block(&g->src_buf->b_s)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 static enum {
@@ -5642,10 +5701,16 @@ char *get_syntax_name(expand_T *xp, int idx)
 /// @param keep_state  keep state of char at "col"
 int syn_get_id(win_T *wp, linenr_T lnum, colnr_T col, int trans, bool *spellp, int keep_state)
 {
+  buf_T *target_buf = wp->w_buffer;
+  synblock_T *target_block = wp->w_s;
+  linenr_T target_lnum = lnum;
+  slice_resolve_syntax(wp, lnum, &target_buf, &target_block, &target_lnum);
+
   // When the position is not after the current position and in the same
   // line of the same window with the same buffer, need to restart parsing.
-  if (wp != syn_win || wp->w_buffer != syn_buf || lnum != current_lnum || col < current_col) {
-    syntax_start(wp, lnum);
+  if (wp != syn_win || target_buf != syn_buf || target_block != syn_block
+      || target_lnum != current_lnum || col < current_col) {
+    syntax_start_buf(wp, target_buf, target_block, target_lnum);
   } else if (col > current_col) {
     // next_match may not be correct when moving around, e.g. with the
     // "skip" expression in searchpair()
@@ -5719,17 +5784,21 @@ static int syn_cur_foldlevel(void)
 int syn_get_foldlevel(win_T *wp, linenr_T lnum)
 {
   int level = 0;
+  buf_T *target_buf = wp->w_buffer;
+  synblock_T *target_block = wp->w_s;
+  linenr_T target_lnum = lnum;
+  slice_resolve_syntax(wp, lnum, &target_buf, &target_block, &target_lnum);
 
   // Return quickly when there are no fold items at all.
-  if (wp->w_s->b_syn_folditems != 0
-      && !wp->w_s->b_syn_error
-      && !wp->w_s->b_syn_slow) {
-    syntax_start(wp, lnum);
+  if (target_block->b_syn_folditems != 0
+      && !target_block->b_syn_error
+      && !target_block->b_syn_slow) {
+    syntax_start_buf(wp, target_buf, target_block, target_lnum);
 
     // Start with the fold level at the start of the line.
     level = syn_cur_foldlevel();
 
-    if (wp->w_s->b_syn_foldlevel == SYNFLD_MINIMUM) {
+    if (target_block->b_syn_foldlevel == SYNFLD_MINIMUM) {
       // Find the lowest fold level that is followed by a higher one.
       int cur_level = level;
       int low_level = cur_level;
@@ -5783,7 +5852,7 @@ static void syntime_clear(void)
 {
   synpat_T *spp;
 
-  if (!syntax_present(curwin)) {
+  if (!syntax_present_block(curwin->w_s)) {
     msg(_(msg_no_items), 0);
     return;
   }
@@ -5821,7 +5890,7 @@ static int syn_compare_syntime(const void *v1, const void *v2)
 // Clear the syntax timing for the current buffer.
 static void syntime_report(void)
 {
-  if (!syntax_present(curwin)) {
+  if (!syntax_present_block(curwin->w_s)) {
     msg(_(msg_no_items), 0);
     return;
   }

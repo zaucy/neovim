@@ -259,6 +259,27 @@ function FoldInfo:do_foldupdate(bufnr)
       vim._foldupdate(win, srow, erow)
     end
   end
+  for _, win in ipairs(api.nvim_list_wins()) do
+    local wbuf = api.nvim_win_get_buf(win)
+    if wbuf ~= bufnr and vim.bo[wbuf].buftype == 'mbuf' and vim.wo[win].foldmethod == 'expr' then
+      local ok, groups = pcall(api.nvim_buf_get_mbuf, wbuf, {})
+      if ok and groups then
+        for _, g in ipairs(groups) do
+          if not g.is_virtual and g.buf == bufnr then
+            for _, sl in ipairs(g.slices or {}) do
+              local ov_s = math.max(srow, sl.src_start)
+              local ov_e = math.min(erow, sl.src_end)
+              if ov_s < ov_e then
+                local mb_s = sl.slice_start + (ov_s - sl.src_start)
+                local mb_e = sl.slice_start + (ov_e - sl.src_start)
+                vim._foldupdate(win, mb_s, mb_e)
+              end
+            end
+          end
+        end
+      end
+    end
+  end
 end
 
 --- Schedule a function only if bufnr is loaded.
@@ -417,6 +438,15 @@ end
 function M.foldexpr(lnum)
   lnum = lnum or vim.v.lnum
   local bufnr = api.nvim_get_current_buf()
+
+  if vim.bo[bufnr].buftype == 'mbuf' then
+    local ok, mapped = pcall(api.nvim_buf_map_pos, bufnr, { lnum - 1, 0 }, {})
+    if not ok or type(mapped) ~= 'table' or mapped.is_virtual or not mapped.buf or mapped.buf <= 0 then
+      return '0'
+    end
+    bufnr = mapped.buf
+    lnum = mapped.row + 1
+  end
 
   if not foldinfos[bufnr] then
     local foldinfo = FoldInfo.new(bufnr)

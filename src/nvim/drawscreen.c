@@ -678,7 +678,7 @@ int update_screen(void)
     buf_T *buf = wp->w_buffer;
     if (buf->b_mod_set) {
       if (buf->b_mod_tick_syn < display_tick
-          && syntax_present(wp)) {
+          && syntax_present_block(wp->w_s)) {
         syn_stack_apply_changes(buf);
         buf->b_mod_tick_syn = display_tick;
       }
@@ -686,6 +686,22 @@ int update_screen(void)
       if (buf->b_mod_tick_decor < display_tick) {
         decor_providers_invoke_buf(buf);
         buf->b_mod_tick_decor = display_tick;
+      }
+    }
+    if (buf_is_slice(buf)) {
+      for (size_t gi = 0; gi < kv_size(buf->b_slices->groups); gi++) {
+        buf_group_T *g = &kv_A(buf->b_slices->groups, gi);
+        buf_T *sb = g->is_virtual ? NULL : g->src_buf;
+        if (sb != NULL && sb->b_mod_set) {
+          if (sb->b_mod_tick_syn < display_tick && syntax_present_block(&sb->b_s)) {
+            syn_stack_apply_changes(sb);
+            sb->b_mod_tick_syn = display_tick;
+          }
+          if (sb->b_mod_tick_decor < display_tick) {
+            decor_providers_invoke_buf(sb);
+            sb->b_mod_tick_decor = display_tick;
+          }
+        }
       }
     }
   }
@@ -756,7 +772,16 @@ int update_screen(void)
   // Reset b_mod_set.  Going through all windows is probably faster than going
   // through all buffers (there could be many buffers).
   FOR_ALL_WINDOWS_IN_TAB(wp, curtab) {
-    wp->w_buffer->b_mod_set = false;
+    buf_T *buf = wp->w_buffer;
+    buf->b_mod_set = false;
+    if (buf_is_slice(buf)) {
+      for (size_t gi = 0; gi < kv_size(buf->b_slices->groups); gi++) {
+        buf_group_T *g = &kv_A(buf->b_slices->groups, gi);
+        if (!g->is_virtual && g->src_buf != NULL) {
+          g->src_buf->b_mod_set = false;
+        }
+      }
+    }
   }
 
   updating_screen = false;
@@ -1204,28 +1229,53 @@ void comp_col(void)
   set_vim_var_nr(VV_ECHOSPACE, sc_col - 1);
 }
 
+static int buf_signcols_update_max(buf_T *buf, bool init_autom)
+{
+  if (init_autom && !buf->b_signcols.autom) {
+    buf->b_signcols.autom = true;
+    buf_signcols_count_range(buf, 0, buf->b_ml.ml_line_count - 1, MAXLNUM, kFalse);
+  }
+  while (buf->b_signcols.max > 0 && buf->b_signcols.count[buf->b_signcols.max - 1] == 0) {
+    buf->b_signcols.max--;
+  }
+  return buf->b_signcols.max;
+}
+
+static int buf_signcols_effective_max(buf_T *buf, bool init_autom)
+{
+  int self_max = buf_signcols_update_max(buf, init_autom);
+  if (!buf_is_slice(buf)) {
+    return self_max;
+  }
+
+  int max_src = 0;
+  for (size_t gi = 0; gi < kv_size(buf->b_slices->groups); gi++) {
+    const buf_group_T *g = &kv_A(buf->b_slices->groups, gi);
+    if (!g->is_virtual && g->src_buf != NULL) {
+      int sm = buf_signcols_update_max(g->src_buf, init_autom);
+      if (sm > max_src) {
+        max_src = sm;
+      }
+    }
+  }
+  return MIN(SIGN_SHOW_MAX, self_max + max_src);
+}
+
 /// Redraw entire window "wp" if "auto" 'signcolumn' width has changed.
 static bool win_redraw_signcols(win_T *wp)
 {
   buf_T *buf = wp->w_buffer;
+  bool need_exact_max = (*wp->w_p_stc != NUL
+                         || (wp->w_maxscwidth > 1 && wp->w_minscwidth != wp->w_maxscwidth));
+  int eff_max = buf_signcols_effective_max(buf, need_exact_max);
 
-  if (!buf->b_signcols.autom
-      && (*wp->w_p_stc != NUL || (wp->w_maxscwidth > 1 && wp->w_minscwidth != wp->w_maxscwidth))) {
-    buf->b_signcols.autom = true;
-    buf_signcols_count_range(buf, 0, buf->b_ml.ml_line_count - 1, MAXLNUM, kFalse);
-  }
-
-  while (buf->b_signcols.max > 0 && buf->b_signcols.count[buf->b_signcols.max - 1] == 0) {
-    buf->b_signcols.max--;
-  }
-
-  int width = MIN(wp->w_maxscwidth, buf->b_signcols.max);
-  bool rebuild_stc = buf->b_signcols.max != buf->b_signcols.last_max && *wp->w_p_stc != NUL;
+  int width = MIN(wp->w_maxscwidth, eff_max);
+  bool rebuild_stc = eff_max != buf->b_signcols.last_max && *wp->w_p_stc != NUL;
 
   if (rebuild_stc) {
     wp->w_nrwidth_line_count = 0;
   } else if (wp->w_minscwidth == 0 && wp->w_maxscwidth == 1) {
-    width = buf_meta_total(buf, kMTMetaSignText) > 0;
+    width = buf_or_sources_have_meta(buf, kMTMetaSignText) > 0;
   }
 
   int scwidth = wp->w_scwidth;
@@ -1537,7 +1587,7 @@ static void win_update(win_T *wp)
       redraw_later(win, UPD_NOT_VALID);
     }
   }
-  buf->b_signcols.last_max = buf->b_signcols.max;
+  buf->b_signcols.last_max = buf_signcols_effective_max(buf, false);
 
   // Validate w_virtcol here as it can change the redraw type.
   validate_virtcol(wp);
@@ -1590,7 +1640,17 @@ static void win_update(win_T *wp)
         // Need to redraw lines above the change that may be included
         // in a pattern match.
         if (syntax_present(wp)) {
-          mod_top -= buf->b_s.b_syn_sync_linebreaks;
+          linenr_T sync_lb = buf->b_s.b_syn_sync_linebreaks;
+          if (buf_is_slice(buf)) {
+            for (size_t gi = 0; gi < kv_size(buf->b_slices->groups); gi++) {
+              const buf_group_T *g = &kv_A(buf->b_slices->groups, gi);
+              if (!g->is_virtual && g->src_buf != NULL
+                  && g->src_buf->b_s.b_syn_sync_linebreaks > sync_lb) {
+                sync_lb = g->src_buf->b_s.b_syn_sync_linebreaks;
+              }
+            }
+          }
+          mod_top -= sync_lb;
           mod_top = MAX(mod_top, 1);
         }
       }
@@ -2105,7 +2165,7 @@ static void win_update(win_T *wp)
                             && syntax_present(wp)
                             && ((foldmethodIsSyntax(wp)
                                  && hasAnyFolding(wp))
-                                || syntax_check_changed(lnum)))
+                                || syntax_check_changed_win(wp, lnum)))
                         // match in fixed position might need redraw
                         // if lines were inserted or deleted
                         || (wp->w_match_head != NULL
@@ -2656,8 +2716,8 @@ int number_width(win_T *wp)
     lnum = wp->w_view_height;
   } else {
     // cursor line shows absolute line number
-    lnum = wp->w_buffer->b_ml.ml_line_count;
     if (buf_is_slice(wp->w_buffer)) {
+      lnum = 0;
       for (size_t gi = 0; gi < kv_size(wp->w_buffer->b_slices->groups); gi++) {
         buf_group_T *g = &kv_A(wp->w_buffer->b_slices->groups, gi);
         if (!g->show_lnum) {
@@ -2670,6 +2730,11 @@ int number_width(win_T *wp)
           }
         }
       }
+      if (lnum == 0) {
+        lnum = 1;
+      }
+    } else {
+      lnum = wp->w_buffer->b_ml.ml_line_count;
     }
   }
 
@@ -2696,7 +2761,8 @@ int number_width(win_T *wp)
 
   // If 'signcolumn' is set to 'number' and there is a sign to display, then
   // the minimal width for the number column is 2.
-  if (n < 2 && buf_meta_total(wp->w_buffer, kMTMetaSignText) && wp->w_minscwidth == SCL_NUM) {
+  if (n < 2 && buf_or_sources_have_meta(wp->w_buffer, kMTMetaSignText)
+      && wp->w_minscwidth == SCL_NUM) {
     n = 2;
   }
 
@@ -2774,6 +2840,30 @@ void redraw_buf_line_later(buf_T *buf, linenr_T line, bool force)
       if (force && line > buf->b_ml.ml_line_count) {
         wp->w_redraw_bot = line;
       }
+    } else if (kv_size(buf->b_slice_observers) > 0 && buf_is_slice(wp->w_buffer)
+               && slice_has_source(wp->w_buffer, buf)) {
+      buf_T *sbuf = wp->w_buffer;
+      for (size_t gi = 0; gi < kv_size(sbuf->b_slices->groups); gi++) {
+        const buf_group_T *g = &kv_A(sbuf->b_slices->groups, gi);
+        if (g->is_virtual || g->src_buf != buf) {
+          continue;
+        }
+        for (size_t ii = 0; ii < kv_size(g->intervals); ii++) {
+          const buf_interval_T *it = &kv_A(g->intervals, ii);
+          if (line >= it->src_start && line <= it->src_end) {
+            linenr_T mb_line = it->slice_start + (line - it->src_start);
+            redrawWinline(wp, MIN(mb_line, sbuf->b_ml.ml_line_count));
+          } else if (force && line == it->src_end + 1) {
+            // Below-virt_lines on the last line of an interval draw before slice_end + 1
+            // (or as EOF filler when slice_end == ml_line_count).
+            linenr_T mb_next = it->slice_end + 1;
+            redrawWinline(wp, MIN(mb_next, sbuf->b_ml.ml_line_count));
+            if (mb_next > sbuf->b_ml.ml_line_count) {
+              wp->w_redraw_bot = mb_next;
+            }
+          }
+        }
+      }
     }
   }
 }
@@ -2808,6 +2898,25 @@ void redraw_buf_range_later(buf_T *buf, linenr_T first, linenr_T last)
   FOR_ALL_WINDOWS_IN_TAB(wp, curtab) {
     if (wp->w_buffer == buf) {
       redraw_win_range_later(wp, first, last);
+    } else if (kv_size(buf->b_slice_observers) > 0 && buf_is_slice(wp->w_buffer)
+               && slice_has_source(wp->w_buffer, buf)) {
+      buf_T *sbuf = wp->w_buffer;
+      for (size_t gi = 0; gi < kv_size(sbuf->b_slices->groups); gi++) {
+        const buf_group_T *g = &kv_A(sbuf->b_slices->groups, gi);
+        if (g->is_virtual || g->src_buf != buf) {
+          continue;
+        }
+        for (size_t ii = 0; ii < kv_size(g->intervals); ii++) {
+          const buf_interval_T *it = &kv_A(g->intervals, ii);
+          if (it->src_end >= first && it->src_start <= last) {
+            linenr_T ov_s = MAX(first, it->src_start);
+            linenr_T ov_e = MIN(last, it->src_end);
+            linenr_T mb_s = it->slice_start + (ov_s - it->src_start);
+            linenr_T mb_e = it->slice_start + (ov_e - it->src_start);
+            redraw_win_range_later(wp, mb_s, mb_e);
+          }
+        }
+      }
     }
   }
 }

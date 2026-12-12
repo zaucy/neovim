@@ -45,7 +45,6 @@
 #include "nvim/pos_defs.h"
 #include "nvim/sign.h"
 #include "nvim/sign_defs.h"
-#include "nvim/slice.h"
 #include "nvim/strings.h"
 #include "nvim/types_defs.h"
 #include "nvim/vim_defs.h"
@@ -249,21 +248,7 @@ static int buf_delete_signs(buf_T *buf, char *group, int id, linenr_T atlnum)
 
 bool buf_has_signs(const buf_T *buf)
 {
-  if (buf == NULL) {
-    return false;
-  }
-  if (buf_meta_total(buf, kMTMetaSignHL) + buf_meta_total(buf, kMTMetaSignText)) {
-    return true;
-  }
-  if (buf_is_slice(buf)) {
-    for (size_t i = 0; i < kv_size(buf->b_slices->groups); i++) {
-      buf_T *sb = kv_A(buf->b_slices->groups, i).src_buf;
-      if (sb != NULL && (buf_meta_total(sb, kMTMetaSignHL) + buf_meta_total(sb, kMTMetaSignText))) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return buf != NULL && (buf_meta_total(buf, kMTMetaSignHL) + buf_meta_total(buf, kMTMetaSignText));
 }
 
 /// List placed signs for "rbuf".  If "rbuf" is NULL do it for all buffers.
@@ -461,7 +446,7 @@ static int sign_define_by_name(char *name, char *icon, char *text, char *linehl,
         sh->cursorline_hl_id = (*sp)->sn_cul_hl;
         if (!did_redraw) {
           FOR_ALL_WINDOWS_IN_TAB(wp, curtab) {
-            if (buf_has_signs(wp->w_buffer)) {
+            if (buf_or_sources_have_signs(wp->w_buffer)) {
               redraw_buf_later(wp->w_buffer, UPD_NOT_VALID);
             }
           }

@@ -38,7 +38,12 @@ typedef enum {
   kVLOverflowAuto,     ///< Scroll with 'nowrap'; wrap with 'wrap'
 } VirtLineOverflow;
 
-typedef kvec_t(struct virt_line { VirtText line; int flags; VirtLineOverflow overflow; }) VirtLines;
+typedef kvec_t(struct virt_line {
+  VirtText line;
+  int flags;
+  VirtLineOverflow overflow;
+  buf_T *owner_buf;
+}) VirtLines;
 
 typedef uint16_t DecorPriority;
 typedef uint32_t DecorPriorityInternal;
