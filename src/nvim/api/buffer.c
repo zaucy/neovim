@@ -1743,7 +1743,7 @@ static bool str_eq_cstr(String s, const char *lit)
 /// @param[out] err Error details, if any
 /// @return New buffer handle, or 0 on error
 Buffer nvim_create_mbuf(Dict(create_mbuf) *opts, Error *err)
-  FUNC_API_SINCE(15)
+  FUNC_API_SINCE(16)
   FUNC_API_TEXTLOCK
 {
   Boolean listed = (opts != NULL && HAS_KEY(opts, create_mbuf, listed)) ? opts->listed : false;
@@ -1806,7 +1806,7 @@ Buffer nvim_create_mbuf(Dict(create_mbuf) *opts, Error *err)
 ///                 - `clamp`: (boolean, default false) clamp out-of-bounds live ranges.
 /// @param[out] err Error details, if any
 void nvim_buf_set_mbuf(Buffer buf, Array groups, Dict(set_mbuf) *opts, Error *err)
-  FUNC_API_SINCE(15)
+  FUNC_API_SINCE(16)
   FUNC_API_TEXTLOCK
 {
   buf_T *b = find_buffer_by_handle(buf, err);
@@ -2294,7 +2294,7 @@ error_cleanup:
 /// @param[out] err Error details, if any
 /// @return Array of canonical group dictionaries
 Array nvim_buf_get_mbuf(Buffer buf, Dict(empty) *opts FUNC_ATTR_UNUSED, Arena *arena, Error *err)
-  FUNC_API_SINCE(15)
+  FUNC_API_SINCE(16)
 {
   Array rv = ARRAY_DICT_INIT;
   buf_T *b = find_buffer_by_handle(buf, err);
@@ -2367,7 +2367,7 @@ Array nvim_buf_get_mbuf(Buffer buf, Dict(empty) *opts FUNC_ATTR_UNUSED, Arena *a
 /// @param[out] err  Error details, if any
 void nvim_buf_add_slice(Buffer buf, Object src, Integer start_row, Integer end_row,
                         Dict(add_slice) *opts, Error *err)
-  FUNC_API_SINCE(15)
+  FUNC_API_SINCE(16)
   FUNC_API_TEXTLOCK
 {
   buf_T *b = find_buffer_by_handle(buf, err);
@@ -2668,7 +2668,7 @@ void nvim_buf_add_slice(Buffer buf, Object src, Integer start_row, Integer end_r
 /// @param opts     Selector dictionary
 /// @param[out] err Error details, if any
 void nvim_buf_del_slice(Buffer buf, Dict(del_slice) *opts, Error *err)
-  FUNC_API_SINCE(15)
+  FUNC_API_SINCE(16)
   FUNC_API_TEXTLOCK
 {
   buf_T *b = find_buffer_by_handle(buf, err);
@@ -2861,7 +2861,7 @@ typedef struct {
 /// @param[out] err    Error details, if any
 void nvim_buf_resize_slice(Buffer buf, Integer row, Integer delta_start, Integer delta_end,
                            Dict(empty) *opts FUNC_ATTR_UNUSED, Error *err)
-  FUNC_API_SINCE(15)
+  FUNC_API_SINCE(16)
   FUNC_API_TEXTLOCK
 {
   buf_T *b = find_buffer_by_handle(buf, err);
@@ -3023,7 +3023,7 @@ void nvim_buf_resize_slice(Buffer buf, Integer row, Integer delta_start, Integer
 ///         `prev_src_end`, `next_src_start` (all row values 0-indexed, ends exclusive).
 Dict nvim_buf_get_slice_info(Buffer buf, Integer row, Dict(empty) *opts FUNC_ATTR_UNUSED,
                              Arena *arena, Error *err)
-  FUNC_API_SINCE(15)
+  FUNC_API_SINCE(16)
 {
   Dict rv = ARRAY_DICT_INIT;
   buf_T *b = find_buffer_by_handle(buf, err);
@@ -3118,7 +3118,7 @@ Dict nvim_buf_get_slice_info(Buffer buf, Integer row, Dict(empty) *opts FUNC_ATT
 /// @param[out] err Error details, if any
 /// @return Mapped position dict, array of dicts (when `reverse` and `all`), or `NIL`
 Object nvim_buf_map_pos(Buffer buf, Array pos, Dict(map_pos) *opts, Arena *arena, Error *err)
-  FUNC_API_SINCE(15)
+  FUNC_API_SINCE(16)
 {
   buf_T *b = find_buffer_by_handle(buf, err);
   if (!b) {
