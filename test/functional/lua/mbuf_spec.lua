@@ -1097,5 +1097,113 @@ describe('vim.mbuf Lua stdlib', function()
       eq({}, fn.maparg(']]', 'n', false, true))
       assert_alive()
     end)
+
+    it('supports priority_key, targeted ensure_loaded, refresh_ui, and large multi-slice async batches', function()
+      local paths = {}
+      local items = {}
+      for i = 1, 30 do
+        local p = make_temp_file({
+          ('f%d_0'):format(i),
+          ('f%d_1'):format(i),
+          ('f%d_2'):format(i),
+          ('f%d_3'):format(i),
+        }, '.txt')
+        paths[i] = p
+        items[i] = {
+          path = p,
+          id = 'grp_' .. i,
+          slices = { { 0, 1 }, { 2, 4 } },
+        }
+      end
+
+      local res = exec_lua(function(all_items, deep_path, target_path)
+        vim.mbuf.clear_cache()
+
+        -- 1. With sync_budget_ms = 0.01 and priority_key pointing at deep file #25,
+        -- file #25 is read synchronously BEFORE waiting while file #1 stays queued.
+        local m1 = vim.mbuf.open(all_items, {
+          win = false,
+          sync_budget_ms = 0.01,
+          priority_key = deep_path,
+          ui = false,
+        })
+        local deep_row = vim.api.nvim_buf_get_mbuf(m1, {})[25].slices[1].slice_start
+        local deep_line_immediate = vim.api.nvim_buf_get_lines(m1, deep_row, deep_row + 1, false)[1]
+
+        -- 2. Targeted ensure_loaded loads ONLY target_path immediately with 0 bufload
+        vim.mbuf.ensure_loaded(m1, target_path)
+        local tgt_row = vim.api.nvim_buf_get_mbuf(m1, {})[18].slices[2].slice_start
+        local tgt_line_immediate = vim.api.nvim_buf_get_lines(m1, tgt_row, tgt_row + 1, false)[1]
+        local still_loading_other = vim.mbuf.is_loading(m1)
+
+        -- 3. Large (>20) multi-slice async batch completes cleanly
+        local done_cb = false
+        local m2 = vim.mbuf.open(all_items, {
+          win = false,
+          sync_budget_ms = 0,
+          ui = false,
+          on_loaded = function()
+            done_cb = true
+          end,
+        })
+        -- Ensure wait() completes and invokes on_loaded cleanly
+        local ok_wait = vim.mbuf.wait(m2, 5000) and vim.mbuf.wait(m1, 5000)
+        local m2_last = vim.api.nvim_buf_get_lines(m2, -2, -1, false)[1]
+
+        -- 4. refresh_ui re-evaluates custom render_header in place without resetting hl_transform
+        local hdr_label = 'HDR_V1'
+        local m3 = vim.mbuf.create({
+          groups = {
+            { lines = { 'alpha', 'beta' }, path = 'a.txt' },
+          },
+          ui = {
+            render_header = function()
+              return { { { hdr_label, 'MultibufHeader' } } }
+            end,
+          },
+        })
+        vim.api.nvim_win_set_buf(0, m3)
+        vim.cmd('redraw!')
+        local xform_hits = 0
+        vim.mbuf.set_hl_transform(m3, function()
+          xform_hits = xform_hits + 1
+          return nil
+        end)
+        local hits_before = xform_hits
+        hdr_label = 'HDR_V2'
+        vim.mbuf.refresh_ui(m3, true)
+        vim.cmd('redraw!')
+
+        local ns_ui = vim.api.nvim_get_namespaces()['vim.mbuf.ui']
+        local marks = vim.api.nvim_buf_get_extmarks(m3, ns_ui, 0, -1, { details = true })
+        local saw_v2 = false
+        for _, m in ipairs(marks) do
+          local vl = m[4] and m[4].virt_lines
+          if vl and vl[1] and vl[1][1] and vl[1][1][1] == 'HDR_V2' then
+            saw_v2 = true
+          end
+        end
+
+        return {
+          deep_line = deep_line_immediate,
+          tgt_line = tgt_line_immediate,
+          still_loading_other = still_loading_other,
+          ok_wait = ok_wait,
+          done_cb = done_cb,
+          m2_last = m2_last,
+          saw_v2 = saw_v2,
+          xform_preserved = xform_hits > hits_before,
+        }
+      end, items, paths[25], paths[18])
+
+      eq('f25_0', res.deep_line)
+      eq('f18_2', res.tgt_line)
+      eq(true, res.still_loading_other)
+      eq(true, res.ok_wait)
+      eq(true, res.done_cb)
+      eq('f30_3', res.m2_last)
+      eq(true, res.saw_v2)
+      eq(true, res.xform_preserved)
+    end)
   end)
 end)

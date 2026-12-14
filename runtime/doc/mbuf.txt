@@ -277,6 +277,7 @@ vim.mbuf.open({items}, {opts})
                  • `sync`: (boolean, default false) Synchronously read all
                    unloaded files before returning.
                  • `sync_budget_ms`: Cold-read budget in milliseconds.
+                 • `priority_key`: `bufnr`, `path`, or `id` to prioritize first.
                  • `on_loaded`: `fun(buf: integer)` callback invoked when
                    async reads finish.
 
@@ -333,6 +334,12 @@ vim.mbuf.attach_ui({buf}, {opts})
 vim.mbuf.detach_ui({buf})
     Detaches lazy viewport chrome from {buf} and clears `vim.mbuf.ui`
     extmarks on it.
+
+                                                     *vim.mbuf.refresh_ui()*
+vim.mbuf.refresh_ui({buf}, {force})
+    Refreshes lazy viewport chrome for {buf} in place without detaching
+    `vim.mbuf.ui` or resetting highlight transforms. When {force} is `true`,
+    forces re-evaluation of cached header and divider signatures.
 
                                                         *vim.mbuf.promote()*
 vim.mbuf.promote({buf}, {row})
@@ -400,6 +407,13 @@ vim.mbuf.set_hl_transform({buf}, {fn})
                                                      *vim.mbuf.is_loading()*
 vim.mbuf.is_loading({buf})
     Returns `true` while {buf} has pending asynchronous |vim.uv| reads.
+
+                                                  *vim.mbuf.ensure_loaded()*
+vim.mbuf.ensure_loaded({buf}, {target})
+    Synchronously resolves pending asynchronous virtual slices matching
+    {target} (a file path, buffer handle, `{ start_row, end_row }` range, or
+    `nil` for all pending slices) without waiting on unrelated background
+    files and without triggering `bufload()`.
 
                                                            *vim.mbuf.wait()*
 vim.mbuf.wait({buf}, {timeout_ms})

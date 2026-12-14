@@ -55,6 +55,7 @@ local MIN_SYNC_SLICES = 12
 --- @field load_buffers? boolean Force `bufload` for unloaded `buf` items instead of virtual reads (default: false)
 --- @field sync? boolean Synchronously read all unloaded files before returning (default: false)
 --- @field sync_budget_ms? number Synchronous cold-read budget in ms (default: 4)
+--- @field priority_key? integer|string Prioritize loading around matching bufnr, path, or group id
 --- @field on_loaded? fun(buf: integer) Callback invoked when all async virtual reads complete
 
 --- @class vim.mbuf.FromQflistOpts : vim.mbuf.OpenOpts
@@ -582,6 +583,19 @@ function M.detach_ui(buf)
   ui.detach(target)
 end
 
+--- Refresh lazy viewport chrome UI for a multibuffer without tearing down state or transforms.
+--- @param buf? integer Multibuffer handle, or 0/nil for current buffer
+--- @param force? boolean Force re-rendering cached header/divider signatures
+function M.refresh_ui(buf, force)
+  local target = resolve_buf(buf)
+  if not is_valid_mbuf(target) then
+    error('vim.mbuf.refresh_ui: buffer is not a multibuffer (buftype=mbuf)', 2)
+  end
+  if ui.is_attached(target) then
+    ui.refresh(target, force == true)
+  end
+end
+
 --- Set or clear the per-multibuffer highlight transform callback for pickers/dimming.
 --- `fn(info)` may return `{ hl_fn = fun(hl_group): string?, base_hl = string? }`.
 --- @param buf? integer Multibuffer handle, or 0/nil for current buffer
@@ -843,7 +857,7 @@ local function apply_async_batch(buf, st, ready_paths)
   -- Match each pending item to its current group index in `cur_groups` (skipping any promoted/deleted group).
   local matched = {} --- @type { group_idx: integer, pending: vim.mbuf.PendingVirtualGroup, fentry: vim.mbuf.FileCacheEntry }[]
   local used_idx = {} --- @type table<integer, boolean>
-  local all_single = true
+  local can_patch_in_place = true
   for i = 1, #to_apply do
     local entry = to_apply[i]
     local p = entry.pending
@@ -883,8 +897,8 @@ local function apply_async_batch(buf, st, ready_paths)
     end
     if target_idx ~= nil then
       used_idx[target_idx] = true
-      if #p.intervals > 1 then
-        all_single = false
+      if #p.intervals > 1 and p.id == nil then
+        can_patch_in_place = false
       end
       matched[#matched + 1] = {
         group_idx = target_idx,
@@ -898,14 +912,14 @@ local function apply_async_batch(buf, st, ready_paths)
     return
   end
 
-  if all_single and #matched <= 16 then
+  if can_patch_in_place then
     for i = 1, #matched do
       local m = matched[i]
       local p = m.pending
       local vslices = build_virtual_slices_from_lines(m.fentry.lines, p.intervals)
-      local sl = vslices[1]
-      if sl then
-        pcall(api.nvim_buf_add_slice, buf, sl.lines, sl.start_row, -1, {
+      local first = vslices[1]
+      if first then
+        pcall(api.nvim_buf_add_slice, buf, first.lines, first.start_row, -1, {
           replace_group = m.group_idx,
           id = p.id,
           path = p.path,
@@ -913,10 +927,21 @@ local function apply_async_batch(buf, st, ready_paths)
           total_lines = m.fentry.total_lines,
           show_lnum = p.show_lnum,
         })
+        for si = 2, #vslices do
+          local sl = vslices[si]
+          pcall(api.nvim_buf_add_slice, buf, sl.lines, sl.start_row, -1, {
+            merge = true,
+            id = p.id,
+            path = p.path,
+            filetype = p.filetype,
+            total_lines = m.fentry.total_lines,
+            show_lnum = p.show_lnum,
+          })
+        end
       end
     end
   else
-    -- Batch replacement via single `nvim_buf_set_mbuf` (1 reindex + 1 redraw for 64-file batches)
+    -- Fallback only when a matched batch contains multi-slice groups without `id`
     local by_idx = {} --- @type table<integer, table>
     for i = 1, #matched do
       local m = matched[i]
@@ -1007,6 +1032,50 @@ function M.open(items, opts)
     end
   end
 
+  -- Build priority traversal order radiating outward from `opts.priority_key` (if any)
+  local prio_idx = nil --- @type integer?
+  local pk = opts.priority_key
+  if pk ~= nil then
+    local pk_path = nil --- @type string?
+    if type(pk) == 'string' and pk ~= '' then
+      pk_path = reader.normalize_path(pk)
+    elseif type(pk) == 'number' and pk > 0 and api.nvim_buf_is_valid(pk) then
+      local bname = api.nvim_buf_get_name(pk)
+      if bname ~= '' then
+        pk_path = reader.normalize_path(bname)
+      end
+    end
+    for i = 1, #normalized do
+      local e = normalized[i]
+      if
+        (type(pk) == 'number' and e.kind == 'live' and e.buf == pk)
+        or (pk_path ~= nil and e.path == pk_path)
+        or (type(pk) == 'string' and e.id == pk)
+      then
+        prio_idx = i
+        break
+      end
+    end
+  end
+
+  local visit_order = {} --- @type integer[]
+  if prio_idx then
+    visit_order[1] = prio_idx
+    local total = #normalized
+    for offset = 1, total - 1 do
+      if prio_idx + offset <= total then
+        visit_order[#visit_order + 1] = prio_idx + offset
+      end
+      if prio_idx - offset >= 1 then
+        visit_order[#visit_order + 1] = prio_idx - offset
+      end
+    end
+  else
+    for i = 1, #normalized do
+      visit_order[i] = i
+    end
+  end
+
   -- Pass 1: Grab already-cached file entries (zero I/O)
   local resolved_fentries = {} --- @type table<integer, vim.mbuf.FileCacheEntry>
   for i = 1, #normalized do
@@ -1033,7 +1102,7 @@ function M.open(items, opts)
     local deadline = sync_all and math.huge or (uv.hrtime() + budget_ms * 1e6)
     local resolved_slices = 0
 
-    for i = 1, #normalized do
+    for _, i in ipairs(visit_order) do
       local e = normalized[i]
       if e.kind ~= 'file' or resolved_fentries[i] then
         resolved_slices = resolved_slices + (e.intervals and #e.intervals or 1)
@@ -1050,7 +1119,7 @@ function M.open(items, opts)
   -- Assemble C group specifications (live + ready virtual + placeholder virtual)
   local c_groups = {} --- @type table[]
   local pending_by_path = {} --- @type table<string, vim.mbuf.PendingVirtualGroup[]>
-  local async_reqs = {} --- @type { path: string, max_end_row: integer? }[]
+  local unloaded_reqs = {} --- @type table<integer, { path: string, max_end_row: integer? }>
   local loading_count = 0
 
   for i = 1, #normalized do
@@ -1129,9 +1198,16 @@ function M.open(items, opts)
           pending_by_path[e.path] = plist
         end
         plist[#plist + 1] = pending
-        async_reqs[#async_reqs + 1] = { path = e.path, max_end_row = e.max_end_row }
+        unloaded_reqs[i] = { path = e.path, max_end_row = e.max_end_row }
         loading_count = loading_count + 1
       end
+    end
+  end
+
+  local async_reqs = {} --- @type { path: string, max_end_row: integer? }[]
+  for _, i in ipairs(visit_order) do
+    if unloaded_reqs[i] then
+      async_reqs[#async_reqs + 1] = unloaded_reqs[i]
     end
   end
 
@@ -1215,7 +1291,9 @@ function M.open(items, opts)
           st.loading_count = 0
         end
         if st.on_loaded and is_valid_mbuf(buf) then
-          pcall(st.on_loaded, buf)
+          local cb = st.on_loaded
+          st.on_loaded = nil
+          pcall(cb, buf)
         end
       end,
       function()
@@ -1224,8 +1302,10 @@ function M.open(items, opts)
     )
   elseif st.on_loaded then
     vim.schedule(function()
-      if states[buf] == st and is_valid_mbuf(buf) then
-        pcall(st.on_loaded, buf)
+      if states[buf] == st and st.on_loaded and is_valid_mbuf(buf) then
+        local cb = st.on_loaded
+        st.on_loaded = nil
+        pcall(cb, buf)
       end
     end)
   end
@@ -1644,6 +1724,79 @@ function M.is_loading(buf)
     return false
   end
   return st.loading_count > 0 or st.active_jobs > 0
+end
+
+--- Synchronously resolve specific pending async virtual slices without disturbing unrelated
+--- background async reads (and without triggering `bufload`).
+--- @param buf? integer Multibuffer handle, or 0/nil for current buffer
+--- @param target? integer|string|{ start_row: integer, end_row: integer } Target bufnr, path, 0-indexed row range, or nil for all
+function M.ensure_loaded(buf, target)
+  local target_buf = resolve_buf(buf)
+  if not is_valid_mbuf(target_buf) then
+    return
+  end
+  local st = states[target_buf]
+  if not st or st.loading_count <= 0 or next(st.pending_by_path) == nil then
+    return
+  end
+
+  local paths_to_load = {} --- @type string[]
+  local seen = {} --- @type table<string, boolean>
+  local function add_norm_path(np)
+    if np and st.pending_by_path[np] and not seen[np] then
+      seen[np] = true
+      paths_to_load[#paths_to_load + 1] = np
+    end
+  end
+
+  if target == nil then
+    for np in pairs(st.pending_by_path) do
+      add_norm_path(np)
+    end
+  elseif type(target) == 'string' then
+    add_norm_path(reader.normalize_path(target))
+  elseif type(target) == 'number' then
+    if target > 0 and api.nvim_buf_is_valid(target) then
+      local bname = api.nvim_buf_get_name(target)
+      if bname ~= '' then
+        add_norm_path(reader.normalize_path(bname))
+      end
+    end
+  elseif type(target) == 'table' then
+    local lc = api.nvim_buf_line_count(target_buf)
+    if lc > 0 then
+      local sr = math.max(0, target.start_row or 0)
+      local er = math.min(lc - 1, target.end_row or sr)
+      local row = sr
+      while row <= er do
+        local ok, info = pcall(api.nvim_buf_get_slice_info, target_buf, row, {})
+        if not ok or not info or info.slice_end == nil then
+          break
+        end
+        if info.is_virtual and info.path then
+          add_norm_path(info.path)
+        end
+        row = math.max(row + 1, info.slice_end)
+      end
+    end
+  end
+
+  if #paths_to_load > 0 then
+    apply_async_batch(target_buf, st, paths_to_load)
+  end
+
+  if st.loading_count <= 0 then
+    if st.async_job then
+      st.async_job.cancel()
+      st.async_job = nil
+    end
+    st.active_jobs = 0
+    if st.on_loaded and is_valid_mbuf(target_buf) then
+      local cb = st.on_loaded
+      st.on_loaded = nil
+      pcall(cb, target_buf)
+    end
+  end
 end
 
 --- Wait up to `timeout_ms` (default 5000ms) for all async virtual-slice reads in `buf` to finish.
