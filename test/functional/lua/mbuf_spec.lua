@@ -262,17 +262,23 @@ describe('vim.mbuf Lua stdlib', function()
       command('hi MultibufRegionEven NONE')
       command('hi MultibufRegionOdd guibg=Gray90')
 
-      local p1 = make_temp_file({
-        'top_hidden',
-        'alpha_one',
-        'alpha_two',
-        'mid_hidden_a',
-        'mid_hidden_b',
-        'mid_hidden_c',
-        'alpha_three',
-        'bot_hidden_a',
-        'bot_hidden_b',
-      }, '.txt')
+      local p1 = 'Xtest_mbuf_hdr.txt'
+      t.write_file(
+        p1,
+        table.concat({
+          'top_hidden',
+          'alpha_one',
+          'alpha_two',
+          'mid_hidden_a',
+          'mid_hidden_b',
+          'mid_hidden_c',
+          'alpha_three',
+          'bot_hidden_a',
+          'bot_hidden_b',
+        }, '\n') .. '\n',
+        true
+      )
+      table.insert(temp_files, p1)
       local b1 = fn.bufadd(p1)
       fn.bufload(b1)
       local base = fn.fnamemodify(p1, ':~:.')
@@ -327,9 +333,10 @@ describe('vim.mbuf Lua stdlib', function()
 
       -- Modify line 1 -> header dynamically shows [+] badge in MultibufHeaderModified!
       api.nvim_buf_set_lines(mbuf, 0, 1, false, { 'alpha_ONE' })
-      local hdr_tail = (' '):rep(math.max(0, W - (#base + 2) - 4))
+      local hdr_tail_len = math.max(0, W - (#base + 2) - 4)
+      local hdr_tail = hdr_tail_len > 0 and ('{1:' .. (' '):rep(hdr_tail_len) .. '}') or ''
       screen:expect(([[
-        {1: %s }{2:[+] }{1:%s}|
+        {1: %s }{2:[+] }%s|
         {3:%s}|
         ^alpha_ONE                                                       |
         alpha_two                                                       |
